@@ -91,9 +91,11 @@ export function createReviewAutoRereview({
   reviewPool = null,
   reviewStore,
   executionStore,
+  adjudicationStore = null,
   intakeStore = null,
   nativeServices = () => ({}),
   canAct = () => ({ allowed: true }),
+  checkStageReady = null,
   deliver = null,
   exec = execFileAsync,
 } = {}) {
@@ -121,7 +123,7 @@ export function createReviewAutoRereview({
 
   async function sendBriefing(reviewId, { signal } = {}) {
     return deliverReviewBriefing({
-      reviewStore, reviewId, exec,
+      reviewStore, adjudicationStore, reviewId, exec,
       deliver: async args => {
         const current = reviewStore.getById(args.reviewId ?? reviewId)
         const blocked = executionGate(executionStore.getById(current?.executionId))
@@ -185,6 +187,8 @@ export function createReviewAutoRereview({
     if (!latest.fixRequest) return { reviewId, outcome: 'skipped', reason: 'fix-not-delivered', round: latest.round }
     const blocked = gate(record)
     if (blocked.blocked) return { reviewId, outcome: blocked.skipped ? 'skipped' : blocked.paused ? 'paused' : 'refused', reason: blocked.reason, round: latest.round }
+    const stageGate = typeof checkStageReady === 'function' ? checkStageReady({ issueKey: record.issueKey, spaceId: record.spaceId, stage: 'review' }) : null
+    if (stageGate && stageGate.ready === false) return { reviewId, outcome: 'deferred', reason: 'REQUIRED_ACCEPTANCE_PENDING', stageReadiness: stageGate, round: latest.round }
 
     let candidate
     try {
@@ -218,6 +222,8 @@ export function createReviewAutoRereview({
     if (!qualified.ok) return { reviewId, outcome: 'refused', reason: qualified.reason, detail: qualified.detail ?? null, round: latest.round, candidateCommit: candidate.head }
     const recheck = gate(resolved.record)
     if (recheck.blocked) return { reviewId, outcome: recheck.skipped ? 'skipped' : recheck.paused ? 'paused' : 'refused', reason: recheck.reason, round: latest.round, candidateCommit: candidate.head }
+    const stageRecheck = typeof checkStageReady === 'function' ? checkStageReady({ issueKey: resolved.record.issueKey, spaceId: resolved.record.spaceId, stage: 'review' }) : null
+    if (stageRecheck && stageRecheck.ready === false) return { reviewId, outcome: 'deferred', reason: 'REQUIRED_ACCEPTANCE_PENDING', stageReadiness: stageRecheck, round: latest.round, candidateCommit: candidate.head }
     const settledAfter = settleGate(executionStore.getById(record.executionId))
     if (!settledAfter.ok) return { reviewId, outcome: 'skipped', reason: settledAfter.reason, round: latest.round, candidateCommit: candidate.head }
 

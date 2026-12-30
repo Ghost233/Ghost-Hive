@@ -1,6 +1,6 @@
 {
   "name": "dsh-ghost-hive",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "description": "Single-repository and multi-repository Ghost Hive spaces with Web space settings, manual workspace binding, read-only issue ownership resolution, and batched multi-repository iteration planning with owner handoff, in-flight scope adjustment, external change review, and local replanning of taken-over issues.",
@@ -77,12 +77,13 @@
     }
   },
   "engines": {
-    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1"
+    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1 || 0.4.0-rc.2"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-auxiliary-model": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
-    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
-    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1",
-    "@deepseek-ai/dsh-typert-protocol": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1"
+    "@deepseek-ai/dsh-auxiliary-model": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1 || 0.4.0-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1 || 0.4.0-rc.2",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1 || 0.4.0-rc.2",
+    "@deepseek-ai/dsh-scope": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1 || 0.4.0-rc.2",
+    "@deepseek-ai/dsh-typert-protocol": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1 || 0.4.0-rc.2"
   }
 }

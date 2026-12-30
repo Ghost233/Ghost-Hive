@@ -215,7 +215,7 @@ test('a failing verdict auto-sends once to the executor, tracks receipt and star
   assert.equal(scene.sessionController.prompts[0].sessionId, 'session-executor')
   assert.equal(scene.sessionController.prompts[0].deliveryId, first.autoFix.deliveryId)
   assert.match(scene.sessionController.prompts[0].text, /HIVE-REVIEW-FIX/)
-  assert.match(scene.sessionController.prompts[0].text, /round=1\/4 repair=1\/3 executor=session-executor/)
+  assert.match(scene.sessionController.prompts[0].text, /round=1\/3 repair=1\/2 executor=session-executor/)
   assert.equal(scene.sessionController.prompts[0].sessionId !== scene.reviewer.sessionId, true)
   const record1 = scene.record(reviewId)
   assert.equal(record1.status, 'fix-requested')
@@ -323,10 +323,10 @@ test('pause, permission loss, unauthorized intake and exhausted rounds never pus
   }
   assert.equal(result.loopStopped, true)
   assert.equal(result.record.status, 'adjudication-required')
-  assert.equal(exhaustedScene.sessionController.prompts.length, 3)
+  assert.equal(exhaustedScene.sessionController.prompts.length, MAX_REVIEW_ROUNDS - 1)
   const finalRecord = exhaustedScene.record(exhaustedStart.record.id)
   assert.equal(finalRecord.rounds[MAX_REVIEW_ROUNDS - 1].autoFix.status, 'stopped')
-  assert.equal(exhaustedScene.executionStore.getById(exhaustedScene.executionId).deliveries.length, 3)
+  assert.equal(exhaustedScene.executionStore.getById(exhaustedScene.executionId).deliveries.length, MAX_REVIEW_ROUNDS - 1)
 })
 
 test('unknown receipts stay unconfirmed without resend and later native evidence reconciles; rejected receipts release the seat and never retry', async (t) => {

@@ -20,7 +20,7 @@ registerHooks({
 const { Context } = await import('@deepseek-ai/cordis')
 const { SkillRegistry } = await import('@deepseek-ai/dsh-skill')
 const {
-  MANAGER_ROLE_SKILL, OWNER_ROLE_SKILL, ROLE_SKILL_NAMES, SKILLS_ROOT,
+  MANAGER_ROLE_SKILL, OWNER_ROLE_SKILL, REVIEWER_ROLE_SKILL, ROLE_SKILL_NAMES, SKILLS_ROOT,
   loadRoleSkills, registerRoleSkills, installRoleSkills,
 } = await import('../../plugin/dsh-ghost-hive/lib/skills/role-skills.js')
 const { ROLE_PROTOCOL, roleSkillPointer, managerProtocolLines, ownerProtocolLines } = await import('../../plugin/dsh-ghost-hive/lib/skills/role-protocol.js')
@@ -33,11 +33,12 @@ function nativeRegistry() {
   return ctx
 }
 
-test('role Skill files ship for manager and owner with bounded, actionable protocols', () => {
+test('role Skill files ship for manager, owner and reviewer with bounded, actionable protocols', () => {
   assert.equal(MANAGER_ROLE_SKILL, 'hive-manager')
   assert.equal(OWNER_ROLE_SKILL, 'hive-repo-owner')
-  assert.deepEqual(ROLE_SKILL_NAMES, { manager: 'hive-manager', owner: 'hive-repo-owner' })
-  for (const role of ['manager', 'owner']) {
+  assert.equal(REVIEWER_ROLE_SKILL, 'hive-reviewer')
+  assert.deepEqual(ROLE_SKILL_NAMES, { manager: 'hive-manager', owner: 'hive-repo-owner', reviewer: 'hive-reviewer' })
+  for (const role of Object.keys(ROLE_SKILL_NAMES)) {
     const file = path.join(SKILLS_ROOT, ROLE_SKILL_NAMES[role], 'SKILL.md')
     assert.ok(fs.existsSync(file), `missing Skill file for ${role}`)
     const text = fs.readFileSync(file, 'utf8')
@@ -84,6 +85,7 @@ test('shared protocol exposes three deterministic routing boundaries without cha
   assert.match(ROLE_PROTOCOL.userDecision, /扩[大]?.*授权|权限|范围/)
   assert.match(roleSkillPointer('manager'), /hive-manager.*不改变权限/)
   assert.match(roleSkillPointer('owner'), /hive-repo-owner.*内置职责协议/)
+  assert.match(roleSkillPointer('reviewer'), /hive-reviewer.*不改变权限/)
   assert.throws(() => roleSkillPointer('executor'), /unknown Hive role/)
   assert.deepEqual(managerProtocolLines(), [ '主管协议：', ...managerProtocolLines().slice(1) ])
   assert.equal(managerRolePointer(), roleSkillPointer('manager'))
@@ -97,10 +99,9 @@ test('shared protocol exposes three deterministic routing boundaries without cha
   assert.ok(OWNER_ROLE_GUIDANCE_VERSION >= 2)
 })
 
-test('loadRoleSkills returns two native SkillDefinition registrations with no executor/reviewer side effects', () => {
+test('loadRoleSkills returns the native registrations for management and review', () => {
   const skills = loadRoleSkills()
-  assert.equal(skills.length, 2)
-  assert.deepEqual(skills.map(item => item.name), ['hive-manager', 'hive-repo-owner'])
+  assert.deepEqual(skills.map(item => item.name), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
   for (const skill of skills) {
     assert.equal(skill.source, 'bundled')
     assert.deepEqual(skill.invocation, { modelInvocable: true, userInvocable: true })
@@ -112,12 +113,12 @@ test('loadRoleSkills returns two native SkillDefinition registrations with no ex
   }
 })
 
-test('native Cordis SkillRegistry registers, lists and loads both role skills on demand, then disposes cleanly', async () => {
+test('native Cordis SkillRegistry registers, lists and loads role skills on demand, then disposes cleanly', async () => {
   const ctx = nativeRegistry()
   const disposers = registerRoleSkills(ctx.skills)
-  assert.equal(disposers.length, 2)
+  assert.equal(disposers.length, 3)
   const listed = await ctx.skills.list({ cwd: '/tmp' })
-  assert.deepEqual(listed.map(item => item.name), ['hive-manager', 'hive-repo-owner'])
+  assert.deepEqual(listed.map(item => item.name), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
   assert.ok(listed.every(item => item.provider === 'runtime'))
   assert.ok(listed.every(item => item.source === 'bundled'))
   assert.ok(listed.every(item => item.invocation.modelInvocable && item.invocation.userInvocable))
@@ -133,6 +134,64 @@ test('native Cordis SkillRegistry registers, lists and loads both role skills on
   assert.deepEqual(await ctx.skills.list({ cwd: '/tmp' }), [])
 })
 
+test('the registered main reviewer links both packaged specialist guides by its resource base', async () => {
+  const ctx = nativeRegistry()
+  const disposers = registerRoleSkills(ctx.skills)
+  try {
+    const reviewer = await ctx.skills.get('hive-reviewer', { cwd: '/tmp' })
+    const root = path.join(SKILLS_ROOT, 'hive-reviewer')
+    assert.equal(reviewer.resourceBase.path, root)
+    for (const guide of ['references/requirements.md', 'references/code.md']) {
+      assert.ok(reviewer.content.includes(`](${guide})`))
+      assert.match(fs.readFileSync(path.join(root, guide), 'utf8'), /^# .+/)
+    }
+    assert.match(reviewer.content, /只有可确认宿主给子会话继承只读权限时才委派/)
+  } finally {
+    for (const dispose of disposers) dispose()
+  }
+})
+
+test('the registered reviewer resolves factual disagreements before deduplication and records the evidence', async () => {
+  const ctx = nativeRegistry()
+  const disposers = registerRoleSkills(ctx.skills)
+  try {
+    const { content } = await ctx.skills.get('hive-reviewer', { cwd: '/tmp' })
+    assert.match(content, /逐条核对.*影响.*结论.*事实主张.*推断.*可核实前提/)
+    assert.match(content, /区分.*本次差异.*完整固定候选.*未改动的实现与测试/)
+    assert.match(content, /有冲突时.*先核实.*再按根因合并重复意见/)
+    assert.match(content, /追问.*仍无法核实.*`uncovered`.*暂缓采纳或驳回/)
+    assert.match(content, /`basis`.*被否定的具体主张.*理由.*可核对的反证位置/)
+  } finally {
+    for (const dispose of disposers) dispose()
+  }
+})
+
+test('the registered reviewer submits only native test references', async () => {
+  const ctx = nativeRegistry()
+  const disposers = registerRoleSkills(ctx.skills)
+  try {
+    const { content } = await ctx.skills.get('hive-reviewer', { cwd: '/tmp' })
+    assert.match(content, /`tests`.*只填 `{ commandDigest, nativeSeq }`/)
+    assert.match(content, /完整.*精确的 `command`.*`nativeSeq`/)
+    assert.match(content, /`exitCode` 仅供核对.*省略该字段/)
+    assert.match(content, /勿照抄整个读回对象或编造引用/)
+  } finally {
+    for (const dispose of disposers) dispose()
+  }
+})
+
+test('the registered reviewer reads prior rounds through the read-only tool', async () => {
+  const ctx = nativeRegistry()
+  const disposers = registerRoleSkills(ctx.skills)
+  try {
+    const { content } = await ctx.skills.get('hive-reviewer', { cwd: '/tmp' })
+    assert.match(content, /复审.*先用 `hive_tools\(group="records"\)` 加载记录组，再用 `hive_read_work_records` 读回上轮评论与驳回依据/)
+    assert.match(content, /`hive_record_work`.*写入.*不用于读取/)
+  } finally {
+    for (const dispose of disposers) dispose()
+  }
+})
+
 test('installRoleSkills uses ctx.get/ctx.inject native lifecycle and tolerates a missing optional skills service', async () => {
   const ctx = nativeRegistry()
   let injected = 0
@@ -145,8 +204,8 @@ test('installRoleSkills uses ctx.get/ctx.inject native lifecycle and tolerates a
   const binding = installRoleSkills(ctx)
   assert.equal(injected, 1)
   assert.equal(binding.installed(), true)
-  assert.deepEqual(binding.skills(), ['hive-manager', 'hive-repo-owner'])
-  assert.equal((await ctx.skills.list({ cwd: '/tmp' })).length, 2)
+  assert.deepEqual(binding.skills(), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
+  assert.equal((await ctx.skills.list({ cwd: '/tmp' })).length, 3)
   binding.dispose()
   binding.dispose()
   assert.deepEqual(await ctx.skills.list({ cwd: '/tmp' }), [])
@@ -202,18 +261,18 @@ test('#205 red/regression: Cordis skills service reload cleans old registrations
   const binding = installRoleSkills(ctx)
   assert.equal(injectCalls, 1)
   assert.equal(binding.installed(), true)
-  assert.deepEqual([...s1.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner'])
+  assert.deepEqual([...s1.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
   // Replace skills service: old service registrations must be disposed and new service populated.
   provideSkills(s2)
   assert.equal(injectCalls, 1, 'Cordis reuses the registered inject callback on service replacement')
   assert.deepEqual([...s1.registered.keys()], [], 'old skills service registrations cleaned on reload')
-  assert.deepEqual([...s2.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner'], 'reloaded skills service receives both role skills')
+  assert.deepEqual([...s2.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
   assert.equal(binding.installed(), true)
   // A second reload still works (no permanent lock) and plugin teardown releases current registrations.
   const s3 = fakeService()
   provideSkills(s3)
   assert.deepEqual([...s2.registered.keys()], [])
-  assert.deepEqual([...s3.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner'])
+  assert.deepEqual([...s3.registered.keys()].sort(), ['hive-manager', 'hive-repo-owner', 'hive-reviewer'])
   for (const dispose of [...pluginCleanups].reverse()) dispose()
   assert.deepEqual([...s3.registered.keys()], [], 'plugin disposal releases current role skill registrations')
   assert.equal(binding.installed(), false)

@@ -126,19 +126,16 @@ async function main() {
     // Static native-session list stands in for the Host rows here; the real
     // Host lineage is exercised by scripts/run-adjudication-host-check.mjs.
     const sessionRows = [
-      { sessionId: 'session-reviewer', parentSessionId: undefined },
       { sessionId: 'session-adjudicator', parentSessionId: undefined },
       { sessionId: 'session-exec-fork-37', parentSessionId: 'session-executor-37' },
-      { sessionId: 'session-reviewer-fork', parentSessionId: 'session-reviewer' },
+      { sessionId: 'session-reviewer-fork', parentSessionId: 'session-reviewer-37' },
     ]
     const sessionController = { async list() { return { items: sessionRows.map(row => ({ ...row })) } } }
-    const reviewer = { sessionId: 'session-reviewer' }
     const adjudicator = { sessionId: 'session-adjudicator' }
-    const requirements = {
-      source: 'https://github.com/acme-org/service/issues/37',
-      title: 'T31 independent adjudication',
+    const requirementsFor = intake => ({
+      source: intake.url, title: intake.title,
       body: '不得添加需求未要求的上限；失败时必须保留现场；必须覆盖既有导出；测试必须真实断言。',
-    }
+    })
 
     // Every conclusion gets its own isolated execution/candidate fixture.
     const fixtures = []
@@ -183,7 +180,9 @@ async function main() {
       executionStore.releaseSeat(acquired.record.id, { reason: 'settled:latest-root-turn-ended' })
       const candidate = await commitBroken(worktree, `feat: broken candidate for issue ${number}`)
       sessionRows.push({ sessionId: executorSession, parentSessionId: undefined })
-      fixtures.push({ number, worktree, branch, base, intake, executionId: acquired.record.id, executorSession, candidate })
+      const reviewer = { sessionId: `session-reviewer-${number}` }
+      sessionRows.push(reviewer)
+      fixtures.push({ number, worktree, branch, base, intake, executionId: acquired.record.id, executorSession, reviewer, candidate })
     }
     check('A02', '六个夹具各自隔离：独立工作树、分支、执行登记与候选提交', '6 fixtures, distinct heads on registered branches',
       fixtures.map(item => ({ number: item.number, branch: item.branch, head: item.candidate.slice(0, 9) })),
@@ -234,9 +233,10 @@ async function main() {
       const test = await runTests(fixture.worktree, env)
       return { sessionId: fixture.executorSession, seq: nativeSeq, command, exitCode: test.exitCode, cwd: fs.realpathSync(fixture.worktree), head, headBefore: head, statusBefore: '' }
     }
-    /** Run one stopped review on one fixture: initial review plus three failed repair re-reviews. */
+    /** Run one stopped review on one fixture: initial review plus two failed repair re-reviews. */
     async function runStoppedReview(fixture) {
-      const started = await startIndependentReview({ space, intake: fixture.intake, executionStore, reviewStore, adjudicationStore, sessionController, executionId: fixture.executionId, reviewer, requirements })
+      const { reviewer } = fixture
+      const started = await startIndependentReview({ space, intake: fixture.intake, executionStore, reviewStore, adjudicationStore, sessionController, executionId: fixture.executionId, reviewer, requirements: requirementsFor(fixture.intake) })
       let result = null
       for (let round = 1; round <= MAX_REVIEW_ROUNDS; round += 1) {
         const head = await git(fixture.worktree, ['rev-parse', 'HEAD'], env)
@@ -259,7 +259,7 @@ async function main() {
       return startAdjudication({ space, intake: fixture.intake, executionStore, reviewStore, adjudicationStore, sessionController, reviewId: fixture.reviewId, adjudicator })
     }
     async function tryStartReview(fixture) {
-      return startIndependentReview({ space, intake: fixture.intake, executionStore, reviewStore, adjudicationStore, sessionController, executionId: fixture.executionId, reviewer, requirements }).then(() => 'accepted').catch(error => error.code)
+      return startIndependentReview({ space, intake: fixture.intake, executionStore, reviewStore, adjudicationStore, sessionController, executionId: fixture.executionId, reviewer: fixture.reviewer, requirements: requirementsFor(fixture.intake) }).then(() => 'accepted').catch(error => error.code)
     }
 
     mark('fixture 37: stopped loop, reopen guards, misjudgment')
@@ -267,14 +267,14 @@ async function main() {
     const review37 = await runStoppedReview(f37)
     f37.reviewId = review37.reviewId
     const last37 = review37.result
-    check('A04', '初审与三轮修复复审均未通过即停止，证据为真实测试退出码，不自动放行', 'adjudication-required, 4 rounds, exit 1, no release',
+    check('A04', '初审与两轮修复复审均未通过即停止，证据为真实测试退出码，不自动放行', 'adjudication-required, 3 rounds, exit 1, no release',
       { status: last37.record.status, rounds: last37.record.rounds.length, loopStopped: last37.loopStopped, release: last37.release, testExit: last37.round.tests[0].exitCode },
-      last37.record.status === 'adjudication-required' && last37.record.rounds.length === 4 && last37.loopStopped === true && last37.release === false && last37.round.tests[0].exitCode !== 0)
+      last37.record.status === 'adjudication-required' && last37.record.rounds.length === 3 && last37.loopStopped === true && last37.release === false && last37.round.tests[0].exitCode !== 0)
     const blockedSame = await tryStartReview(f37)
     check('A05', '同一现场（相同候选）不得换会话重新开审', 'REVIEW_SCENE_REOPEN_BLOCKED', blockedSame, blockedSame === 'REVIEW_SCENE_REOPEN_BLOCKED')
     const opened37 = await startAdj(f37)
     const negatives = {}
-    for (const who of ['session-executor-37', 'session-reviewer', 'session-exec-fork-37', 'session-reviewer-fork']) {
+    for (const who of ['session-executor-37', 'session-reviewer-37', 'session-exec-fork-37', 'session-reviewer-fork']) {
       try { await startAdjudication({ space, intake: f37.intake, executionStore, reviewStore, adjudicationStore, sessionController, reviewId: f37.reviewId, adjudicator: { sessionId: who } }); negatives[who] = 'accepted' } catch (error) { negatives[who] = error.code }
     }
     check('A06', '裁定者独立于原双方：执行者、审查者及其分支均被宿主血缘拒绝', 'four ADJUDICATOR_NOT_INDEPENDENT',
@@ -284,19 +284,19 @@ async function main() {
     const blockedPending = await tryStartReview(f37)
     check('A07', '未决裁定（in-progress）+ 新候选仍堵住重新开审；既有轮次保留', 'REVIEW_ADJUDICATION_PENDING, rounds kept',
       { blockedPending, rounds: reviewStore.getById(f37.reviewId).rounds.length },
-      blockedPending === 'REVIEW_ADJUDICATION_PENDING' && reviewStore.getById(f37.reviewId).rounds.length === 4)
+      blockedPending === 'REVIEW_ADJUDICATION_PENDING' && reviewStore.getById(f37.reviewId).rounds.length === 3)
     const misjudged = await submitAdjudication({
       space, adjudicationStore, reviewStore, adjudicationId: opened37.record.id, adjudicatorSessionId: adjudicator.sessionId,
       conclusion: 'misjudged',
       items: [
         { round: 1, findingId: 'f37-finding-r1-f1', summary: '第 1 轮「需求遗漏」拦截不成立', basis: '工单正文只要求失败现场保留；审查者把未要求的验收项当成遗漏（对照工单正文原文）。' },
-        { round: 4, findingId: 'f37-finding-r4-f1', summary: '第 4 轮同一拦截仍不成立', basis: '四轮拦截描述相同，均超出工单正文；候选未实现需求另行处理，不在误审裁定放行范围。' },
+        { round: 3, findingId: 'f37-finding-r3-f1', summary: '第 3 轮同一拦截仍不成立', basis: '三轮拦截描述相同，均超出工单正文；候选未实现需求另行处理，不在误审裁定放行范围。' },
       ],
-      evidence: '对照工单正文与四轮审查台账：被拦截项均要求工单未写的内容，属误审；只记录纠正依据，不放行、不改需求、不重置轮次。',
+      evidence: '对照工单正文与三轮审查台账：被拦截项均要求工单未写的内容，属误审；只记录纠正依据，不放行、不改需求、不重置轮次。',
     })
     check('A08', '误审只记录纠正依据；审查保持停止、轮次不变、无放行无合入授权', 'concluded, review untouched, merge false',
       { status: misjudged.record.status, items: misjudged.record.items.length, reviewStatus: misjudged.review.status, rounds: misjudged.review.rounds.length, release: misjudged.releaseAuthorized, merge: misjudged.mergeAuthorized, gate: reviewMergeGate(misjudged.review).allowed },
-      misjudged.record.status === 'concluded' && misjudged.record.conclusion === 'misjudged' && misjudged.review.status === 'adjudication-required' && misjudged.review.rounds.length === 4 && misjudged.releaseAuthorized === false && misjudged.mergeAuthorized === false && reviewMergeGate(misjudged.review).allowed === false)
+      misjudged.record.status === 'concluded' && misjudged.record.conclusion === 'misjudged' && misjudged.review.status === 'adjudication-required' && misjudged.review.rounds.length === 3 && misjudged.releaseAuthorized === false && misjudged.mergeAuthorized === false && reviewMergeGate(misjudged.review).allowed === false)
     const redecide = await startAdj(f37).then(() => 'accepted').catch(error => error.code)
     check('A09', '已终局裁定的审查不得重复裁定（不重置、不重审）', 'ADJUDICATION_ALREADY_CONCLUDED', redecide, redecide === 'ADJUDICATION_ALREADY_CONCLUDED')
 
@@ -306,12 +306,12 @@ async function main() {
     f38.reviewId = review38.reviewId
     const opened38 = await startAdj(f38)
     const returnItems = [
-      { round: 4, findingId: 'f38-finding-r4-f1', summary: '失败现场保留缺失属实且四轮未修复', basis: '对照工单正文验收项、四轮候选与真实测试输出：onFailure 持续抛错，属漏修。' },
+      { round: 3, findingId: 'f38-finding-r3-f1', established: true, requiredInIssue: true, blocking: true, summary: '失败现场保留缺失属实且三轮未修复', basis: '对照工单正文验收项、三轮候选与真实测试输出：onFailure 持续抛错，属漏修。' },
     ]
     const deliveriesBefore = deliveries.length
     const returnFirst = await submitAdjudication({
       space, adjudicationStore, reviewStore, adjudicationId: opened38.record.id, adjudicatorSessionId: adjudicator.sessionId,
-      conclusion: 'missed-fix', items: returnItems, evidence: '四轮台账与原生测试证据一致，问题属实且未修复。', deliveryId: 'return-38', deliver,
+      conclusion: 'missed-fix', items: returnItems, evidence: '三轮台账与原生测试证据一致，问题属实且未修复。', deliveryId: 'return-38', deliver,
     }).then(value => ({ ok: true, value })).catch(error => ({ ok: false, code: error.code }))
     const record38 = () => adjudicationStore.getById(opened38.record.id)
     check('A10', '稳定键与待核实先于外部效果持久化；未知回执不落定', 'attempts [pending, unknown], RETURN_NOT_ACCEPTED',
@@ -323,22 +323,22 @@ async function main() {
     const deliverCallsBefore = deliveries.length
     const wrongKey = await submitAdjudication({
       space, adjudicationStore, reviewStore, adjudicationId: opened38.record.id, adjudicatorSessionId: adjudicator.sessionId,
-      conclusion: 'missed-fix', items: returnItems, evidence: '四轮台账与原生测试证据一致，问题属实且未修复。', deliveryId: 'return-38-other', deliver,
+      conclusion: 'missed-fix', items: returnItems, evidence: '三轮台账与原生测试证据一致，问题属实且未修复。', deliveryId: 'return-38-other', deliver,
     }).then(() => 'accepted').catch(error => error.code)
     check('A11', '异键在任何外部效果之前拒绝（发送计数不变）', 'RETURN_DELIVERY_KEY_MISMATCH, no new send',
       { wrongKey, sent: deliveries.length - deliverCallsBefore },
       wrongKey === 'RETURN_DELIVERY_KEY_MISMATCH' && deliveries.length === deliverCallsBefore)
     const missed = await submitAdjudication({
       space, adjudicationStore, reviewStore, adjudicationId: opened38.record.id, adjudicatorSessionId: adjudicator.sessionId,
-      conclusion: 'missed-fix', items: returnItems, evidence: '四轮台账与原生测试证据一致，问题属实且未修复。', deliveryId: 'return-38', deliver,
+      conclusion: 'missed-fix', items: returnItems, evidence: '三轮台账与原生测试证据一致，问题属实且未修复。', deliveryId: 'return-38', deliver,
     })
     const returnDeliveries = deliveries.slice(deliveriesBefore)
-    check('A12', '同键未知只经原生回执路径重入；accepted 落定 returned，轮次不重置', 'returned, accepted receipt, rounds still 4',
+    check('A12', '同键未知只经原生回执路径重入；accepted 落定 returned，轮次不重置', 'returned, accepted receipt, rounds still 3',
       { status: missed.record.status, delivery: missed.record.delivery, sent: returnDeliveries.length, rounds: missed.review.rounds.length, attempts: missed.record.returnAttempts.map(item => item.outcome) },
       missed.record.status === 'returned' && missed.record.delivery.outcome === 'accepted' && missed.record.delivery.sessionId === 'session-executor-38'
         && returnDeliveries.length === 2 && returnDeliveries.every(item => item.sessionId === 'session-executor-38')
         && fs.existsSync(path.join(rawDir, 'return-delivery-return-38.md')) && /HIVE-ADJUDICATION-RETURN/.test(fs.readFileSync(path.join(rawDir, 'return-delivery-return-38.md'), 'utf8'))
-        && missed.review.rounds.length === 4 && missed.mergeAuthorized === false)
+        && missed.review.rounds.length === 3 && missed.mergeAuthorized === false)
     const blockedSameAfterDecision = await tryStartReview(f38)
     check('A13', '终局裁定后回到同一候选重开仍以同一现场拒绝', 'REVIEW_SCENE_REOPEN_BLOCKED', blockedSameAfterDecision, blockedSameAfterDecision === 'REVIEW_SCENE_REOPEN_BLOCKED')
 
@@ -353,8 +353,8 @@ async function main() {
     const infeasible = await submitAdjudication({
       space, adjudicationStore, reviewStore, adjudicationId: opened39.record.id, adjudicatorSessionId: adjudicator.sessionId,
       conclusion: 'infeasible',
-      items: [{ round: 4, findingId: null, summary: '按现有依赖无法满足「失败现场保留」验收项', basis: '四轮实现均受同一运行时约束阻断；工单正文要求与该约束冲突，需要仓库负责人调整方案或需求。' }],
-      evidence: '对照工单正文、四轮候选与真实测试输出：方案在当前仓库约束下不可行，交对应仓库负责人。',
+      items: [{ round: 3, findingId: null, summary: '按现有依赖无法满足「失败现场保留」验收项', basis: '三轮实现均受同一运行时约束阻断；工单正文要求与该约束冲突，需要仓库负责人调整方案或需求。' }],
+      evidence: '对照工单正文、三轮候选与真实测试输出：方案在当前仓库约束下不可行，交对应仓库负责人。',
       handoffDeliver,
     })
     const ownerHandoffs = handoffs.slice(handoffsBefore)
@@ -390,12 +390,12 @@ async function main() {
     const undecidable = await submitAdjudication({
       space, adjudicationStore, reviewStore, adjudicationId: opened41.record.id, adjudicatorSessionId: adjudicator.sessionId,
       conclusion: 'undecidable',
-      items: [{ round: 4, findingId: null, summary: '证据不足以区分漏修与需求歧义', basis: '原生测试输出与工单正文读法互相矛盾且均不可核实，无法在四类结论间取舍。' }],
-      evidence: '已核对四轮台账与全部原生测试事件；证据不足以裁定，交用户决定，审查保持停止。',
+      items: [{ round: 3, findingId: null, summary: '证据不足以区分漏修与需求歧义', basis: '原生测试输出与工单正文读法互相矛盾且均不可核实，无法在四类结论间取舍。' }],
+      evidence: '已核对三轮台账与全部原生测试事件；证据不足以裁定，交用户决定，审查保持停止。',
     })
     check('A16', '无法裁定时交用户，审查继续停止', 'undecidable, review stays stopped',
       { status: undecidable.record.status, reviewStatus: undecidable.review.status, rounds: undecidable.review.rounds.length },
-      undecidable.record.status === 'undecidable' && undecidable.review.status === 'adjudication-required' && undecidable.review.rounds.length === 4)
+      undecidable.record.status === 'undecidable' && undecidable.review.status === 'adjudication-required' && undecidable.review.rounds.length === 3)
     const retry = await startAdj(f41)
     check('A17', '无法裁定是唯一可再次裁定的结论', 'second in-progress adjudication on fixture 41',
       { retryStatus: retry.record.status, total: adjudicationStore.list().length },
@@ -418,7 +418,7 @@ async function main() {
     const pendingOwner = await submitAdjudication({
       space, adjudicationStore, reviewStore, adjudicationId: opened42.record.id, adjudicatorSessionId: adjudicator.sessionId,
       conclusion: 'infeasible',
-      items: [{ round: 4, findingId: null, summary: '按现有依赖无法满足验收项', basis: '四轮实现均受同一约束阻断。' }],
+      items: [{ round: 3, findingId: null, summary: '按现有依赖无法满足验收项', basis: '三轮实现均受同一约束阻断。' }],
       evidence: '方案在当前仓库约束下不可行，但尚未登记负责人会话，保留待交。',
       handoffDeliver,
     })
@@ -436,7 +436,7 @@ async function main() {
         reviews: reviewsFinal.map(item => ({ status: item.status, rounds: item.rounds.length, mergeAuthorized: item.mergeAuthorized })),
         adjudications: adjudicationsFinal.map(item => ({ status: item.status, conclusion: item.conclusion, handoff: item.handoff?.status ?? null, mergeAuthorized: item.mergeAuthorized, releaseAuthorized: item.releaseAuthorized })),
       },
-      reviewsFinal.length === 6 && reviewsFinal.every(item => item.status === 'adjudication-required' && item.rounds.length === 4 && item.mergeAuthorized === false)
+      reviewsFinal.length === 6 && reviewsFinal.every(item => item.status === 'adjudication-required' && item.rounds.length === 3 && item.mergeAuthorized === false)
         && adjudicationsFinal.length === 7 && adjudicationsFinal.every(item => item.mergeAuthorized === false && item.releaseAuthorized === false)
         && adjudicationsFinal.some(item => item.status === 'concluded') && adjudicationsFinal.some(item => item.status === 'returned')
         && adjudicationsFinal.filter(item => item.status === 'escalated').length === 3 && adjudicationsFinal.some(item => item.status === 'undecidable')

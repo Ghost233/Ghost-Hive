@@ -1034,7 +1034,11 @@ export async function createGitHubSubIssue({
   exec = execFileAsync, repoPath, originUrl = null, parentRef, title, body = '',
   env = process.env, ghPath = 'gh' } = {}) {
   const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: parentRef.host, originUrl, env, ghPath })
-  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法创建拆分后的正式子单。' + routeReason)
+  if (helperConfigured && !route) {
+    const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法创建拆分后的正式子单。' + routeReason)
+    error.preWrite = true
+    throw error
+  }
   const repo = `${parentRef.host}/${parentRef.owner}/${parentRef.repo}`
   let response
   try {
@@ -1055,30 +1059,229 @@ export async function createGitHubSubIssue({
     throw new IssueIntakeError('ISSUE_CREATE_INVALID', '创建工单返回的链接无效、不属于原仓库或指向父单本身，未建立父子关系。')
   }
   const createdIssue = { ref: childRef, url: childRef.url }
-  const idsQuery = `query($owner:String!,$repo:String!,$issue:Int!,$sub:Int!){repository(owner:$owner,name:$repo){parent:issue(number:$issue){id} child:issue(number:$sub){id}}}`
-  let idsResponse
   try {
-    idsResponse = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + idsQuery, '-F', 'owner=' + parentRef.owner, '-F', 'repo=' + parentRef.repo, '-F', 'issue=' + parentRef.number, '-F', 'sub=' + childRef.number], {
-      env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
-    })
-    if (idsResponse?.code) throw new Error('gh exit ' + idsResponse.code)
-    const parsed = JSON.parse(String(idsResponse?.stdout ?? ''))
-    const parentId = parsed?.data?.repository?.parent?.id
-    const childId = parsed?.data?.repository?.child?.id
-    if (typeof parentId !== 'string' || !parentId || typeof childId !== 'string' || !childId) throw new Error('missing issue node ids')
-    const linkMutation = `mutation($issueId:ID!,$subIssueId:ID!){addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){issue{number subIssues{totalCount}}}}`
+    const { firstId: parentId, secondId: childId } = await fetchSameRepoIssueNodeIds({ exec, cleanEnv, ghPath, firstRef: parentRef, secondRef: childRef })
+    const linkMutation = 'mutation($issueId:ID!,$subIssueId:ID!){addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){issue{number subIssues{totalCount}}}}'
     const linkResponse = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + linkMutation, '-F', 'issueId=' + parentId, '-F', 'subIssueId=' + childId], {
       env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
     })
     if (linkResponse?.code) throw new Error('gh exit ' + linkResponse.code)
     const linked = JSON.parse(String(linkResponse?.stdout ?? ''))
+    if (Array.isArray(linked?.errors) && linked.errors.length > 0) {
+      throw new Error(linked.errors.map(item => item?.message).filter(Boolean).join('; ') || 'addSubIssue GraphQL error')
+    }
     if (!linked?.data?.addSubIssue?.issue) throw new Error('addSubIssue returned no issue')
-  } catch {
-    const error = new IssueIntakeError('ISSUE_SUBISSUE_LINK_FAILED', `正式子单 ${childRef.key} 已创建，但关联为原父单的原生子单失败；未把它纳入授权范围，需核对后重试。`)
+  } catch (cause) {
+    const detail = [cause?.stderr, cause?.message].filter(v => typeof v === 'string' && v.trim()).join(' ').replace(/\s+/g, ' ').trim().slice(0, 180)
+    const error = new IssueIntakeError('ISSUE_SUBISSUE_LINK_FAILED', `正式子单 ${childRef.key} 已创建，但关联为原父单的原生子单失败；未把它纳入授权范围，需核对后重试。${detail ? '（' + detail + '）' : ''}`)
     error.createdIssue = createdIssue
+    error.cause = cause
     throw error
   }
   return { ...createdIssue, linked: true, parentKey: parentRef.key }
+}
+
+async function fetchSameRepoIssueNodeIds({ exec, cleanEnv, ghPath, firstRef, secondRef }) {
+  if (firstRef.repoKey !== secondRef.repoKey) throw new Error('cross-repo node id query forbidden')
+  const idsQuery = 'query($owner:String!,$repo:String!,$issue:Int!,$sub:Int!){repository(owner:$owner,name:$repo){parent:issue(number:$issue){id} child:issue(number:$sub){id}}}'
+  const idsResponse = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + idsQuery, '-F', 'owner=' + firstRef.owner, '-F', 'repo=' + firstRef.repo, '-F', 'issue=' + firstRef.number, '-F', 'sub=' + secondRef.number], {
+    env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
+  })
+  if (idsResponse?.code) throw new Error('gh exit ' + idsResponse.code)
+  const parsed = JSON.parse(String(idsResponse?.stdout ?? ''))
+  const firstId = parsed?.data?.repository?.parent?.id
+  const secondId = parsed?.data?.repository?.child?.id
+  if (typeof firstId !== 'string' || !firstId || typeof secondId !== 'string' || !secondId) throw new Error('missing issue node ids')
+  return { firstId, secondId }
+}
+
+/** Link an existing same-repository issue as a native sub-issue of parentRef without editing parent text. */
+export async function linkGitHubSubIssue({
+  exec = execFileAsync, repoPath, originUrl = null, parentRef, childRef, env = process.env, ghPath = 'gh',
+} = {}) {
+  if (!parentRef || !childRef || parentRef.repoKey !== childRef.repoKey || parentRef.number === childRef.number) {
+    throw new IssueIntakeError('ISSUE_SUBISSUE_LINK_INVALID', '原生父子关联仅支持同仓不同工单。')
+  }
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: parentRef.host, originUrl, env, ghPath })
+  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法建立原生父子关系。' + routeReason)
+  try {
+    const { firstId: parentId, secondId: childId } = await fetchSameRepoIssueNodeIds({ exec, cleanEnv, ghPath, firstRef: parentRef, secondRef: childRef })
+    const linkMutation = 'mutation($issueId:ID!,$subIssueId:ID!){addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){issue{number subIssues{totalCount}}}}'
+    const linkResponse = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + linkMutation, '-F', 'issueId=' + parentId, '-F', 'subIssueId=' + childId], {
+      env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
+    })
+    if (linkResponse?.code) throw new Error('gh exit ' + linkResponse.code)
+    const linked = JSON.parse(String(linkResponse?.stdout ?? ''))
+    if (Array.isArray(linked?.errors) && linked.errors.length > 0) {
+      throw new Error(linked.errors.map(item => item?.message).filter(Boolean).join('; ') || 'addSubIssue GraphQL error')
+    }
+    if (!linked?.data?.addSubIssue?.issue) throw new Error('addSubIssue returned no issue')
+  } catch (error) {
+    const wrapped = new IssueIntakeError('ISSUE_SUBISSUE_LINK_FAILED', `关联原生子单 ${childRef.key} 到 ${parentRef.key} 失败；未将其视为已完成关联。`)
+    wrapped.cause = error
+    throw wrapped
+  }
+  return { linked: true, parentKey: parentRef.key, childKey: childRef.key }
+}
+
+/** Add a native GitHub blocked-by dependency (issueRef is blocked by blockingRef). */
+export async function addGitHubIssueDependency({
+  exec = execFileAsync, repoPath, originUrl = null, issueRef, blockingRef, env = process.env, ghPath = 'gh',
+} = {}) {
+  if (!issueRef || !blockingRef || issueRef.repoKey !== blockingRef.repoKey || issueRef.number === blockingRef.number) {
+    throw new IssueIntakeError('ISSUE_DEPENDENCY_LINK_INVALID', '原生阻塞依赖关联仅支持同仓不同工单。')
+  }
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: issueRef.host, originUrl, env, ghPath })
+  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法建立原生阻塞依赖。' + routeReason)
+  try {
+    const { firstId: issueId, secondId: blockingIssueId } = await fetchSameRepoIssueNodeIds({ exec, cleanEnv, ghPath, firstRef: issueRef, secondRef: blockingRef })
+    const mutation = 'mutation($issueId:ID!,$blockingIssueId:ID!){addBlockedBy(input:{issueId:$issueId,blockingIssueId:$blockingIssueId}){issue{number blockedBy{totalCount}} blockingIssue{number}}}'
+    const response = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + mutation, '-F', 'issueId=' + issueId, '-F', 'blockingIssueId=' + blockingIssueId], {
+      env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
+    })
+    if (response?.code) throw new Error('gh exit ' + response.code)
+    const parsed = JSON.parse(String(response?.stdout ?? ''))
+    if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+      throw new Error(parsed.errors.map(item => item?.message).filter(Boolean).join('; ') || 'addBlockedBy GraphQL error')
+    }
+    if (!parsed?.data?.addBlockedBy?.issue || !parsed?.data?.addBlockedBy?.blockingIssue) throw new Error('addBlockedBy returned incomplete payload')
+  } catch (error) {
+    const wrapped = new IssueIntakeError('ISSUE_DEPENDENCY_LINK_FAILED', `为 ${issueRef.key} 建立前置阻塞依赖 ${blockingRef.key} 失败；未将其视为已完成依赖关联。`)
+    wrapped.cause = error
+    throw wrapped
+  }
+  return { linked: true, issueKey: issueRef.key, blockingKey: blockingRef.key }
+}
+
+/** Remove a native GitHub blocked-by dependency (issueRef is no longer blocked by blockingRef). */
+export async function removeGitHubIssueDependency({
+  exec = execFileAsync, repoPath, originUrl = null, issueRef, blockingRef, env = process.env, ghPath = 'gh',
+} = {}) {
+  if (!issueRef || !blockingRef || issueRef.repoKey !== blockingRef.repoKey || issueRef.number === blockingRef.number) {
+    throw new IssueIntakeError('ISSUE_DEPENDENCY_UNLINK_INVALID', '移除原生阻塞依赖仅支持同仓不同工单。')
+  }
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: issueRef.host, originUrl, env, ghPath })
+  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法移除原生阻塞依赖。' + routeReason)
+  try {
+    const { firstId: issueId, secondId: blockingIssueId } = await fetchSameRepoIssueNodeIds({ exec, cleanEnv, ghPath, firstRef: issueRef, secondRef: blockingRef })
+    const mutation = 'mutation($issueId:ID!,$blockingIssueId:ID!){removeBlockedBy(input:{issueId:$issueId,blockingIssueId:$blockingIssueId}){issue{number blockedBy{totalCount}} blockingIssue{number}}}'
+    const response = await exec(ghPath, ['api', 'graphql', '-f', 'query=' + mutation, '-F', 'issueId=' + issueId, '-F', 'blockingIssueId=' + blockingIssueId], {
+      env: cleanEnv, timeout: 10_000, maxBuffer: 256 * 1024,
+    })
+    if (response?.code) throw new Error('gh exit ' + response.code)
+    const parsed = JSON.parse(String(response?.stdout ?? ''))
+    if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+      throw new Error(parsed.errors.map(item => item?.message).filter(Boolean).join('; ') || 'removeBlockedBy GraphQL error')
+    }
+    if (!parsed?.data?.removeBlockedBy?.issue || !parsed?.data?.removeBlockedBy?.blockingIssue) throw new Error('removeBlockedBy returned incomplete payload')
+  } catch (error) {
+    const wrapped = new IssueIntakeError('ISSUE_DEPENDENCY_UNLINK_FAILED', `移除 ${issueRef.key} 对 ${blockingRef.key} 的前置阻塞依赖失败；未将其视为已解绑。`)
+    wrapped.cause = error
+    throw wrapped
+  }
+  return { unlinked: true, issueKey: issueRef.key, blockingKey: blockingRef.key }
+}
+
+/** Read one page of native blocking issues (downstream issues blocked by ref). */
+export async function readGitHubBlockingIssuesPage({
+  exec = execFileAsync, repoPath, originUrl = null, ref, after = null, first = 50,
+  env = process.env, ghPath = 'gh',
+} = {}) {
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env, ghPath })
+  if (helperConfigured && !route) {
+    throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法读取下游阻塞关系。' + routeReason)
+  }
+  const pageSize = Math.max(1, Math.min(100, Number.isSafeInteger(first) ? first : 50))
+  const query = `query($owner:String!,$repo:String!,$number:Int!,$first:Int!,$after:String){
+  repository(owner:$owner,name:$repo){ issue(number:$number){ number updatedAt blocking(first:$first,after:$after){
+    totalCount pageInfo{hasNextPage endCursor} nodes{number title state url createdAt}
+  } } }
+}`
+  const args = ['api', 'graphql', '-f', 'query=' + query, '-F', 'owner=' + ref.owner, '-F', 'repo=' + ref.repo,
+    '-F', 'number=' + ref.number, '-F', 'first=' + pageSize]
+  if (after) args.push('-F', 'after=' + after)
+  let response
+  try {
+    response = await exec(ghPath, args, { env: cleanEnv, timeout: 10_000, maxBuffer: 512 * 1024 })
+  } catch (error) {
+    const failure = classifyGithubFailure(error)
+    const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
+    const wrapped = new IssueIntakeError('ISSUE_READ_FAILED', `读取 GitHub 下游阻塞分页失败${code}；未改写下游依赖。`)
+    wrapped.githubState = failure
+    wrapped.remoteUnavailable = failure === 'unavailable'
+    throw wrapped
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_READ_FAILED', `读取 GitHub 下游阻塞分页失败（gh 退出码 ${response.code}）。`)
+  let parsed
+  try { parsed = JSON.parse(String(response?.stdout ?? '')) } catch {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '下游阻塞分页返回的不是有效 JSON。')
+  }
+  if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+    throw new IssueIntakeError('ISSUE_READ_FAILED', parsed.errors.map(item => item?.message).filter(Boolean).join('; ') || '下游阻塞分页返回 GraphQL 错误。')
+  }
+  const issue = parsed?.data?.repository?.issue
+  if (!issue || issue.number !== ref.number || !issue.blocking || !Number.isSafeInteger(issue.blocking.totalCount) || issue.blocking.totalCount < 0) {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '下游阻塞分页缺少一致的工单身份或总数。')
+  }
+  const nodes = Array.isArray(issue.blocking.nodes) ? issue.blocking.nodes : []
+  const items = nodes.map(normalizeLinkedIssue).filter(Boolean)
+  const pageInfo = {
+    hasNextPage: issue.blocking.pageInfo?.hasNextPage === true,
+    endCursor: typeof issue.blocking.pageInfo?.endCursor === 'string' && issue.blocking.pageInfo.endCursor ? issue.blocking.pageInfo.endCursor : null,
+  }
+  if (pageInfo.hasNextPage && (!pageInfo.endCursor || pageInfo.endCursor === after)) {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '下游阻塞分页游标没有前进，停止以免漏读下游。')
+  }
+  return { items, totalCount: issue.blocking.totalCount, pageInfo }
+}
+
+/** Read one page of same-repository issues ordered newest-first for lost-receipt split reconciliation. */
+export async function listGitHubRepoIssuesPage({
+  exec = execFileAsync, repoPath, originUrl = null, ref, after = null, first = 50,
+  env = process.env, ghPath = 'gh',
+} = {}) {
+  const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env, ghPath })
+  if (helperConfigured && !route) throw new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法核对同仓既有工单。' + routeReason)
+  const size = Number.isInteger(first) && first > 0 ? Math.min(first, 100) : 50
+  const query = after
+    ? 'query($owner:String!,$repo:String!,$first:Int!,$after:String!){repository(owner:$owner,name:$repo){issues(first:$first,after:$after,orderBy:{field:CREATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title state url body createdAt parent{number url title state}}}}}'
+    : 'query($owner:String!,$repo:String!,$first:Int!){repository(owner:$owner,name:$repo){issues(first:$first,orderBy:{field:CREATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title state url body createdAt parent{number url title state}}}}}'
+  const args = ['api', 'graphql', '-f', 'query=' + query, '-F', 'owner=' + ref.owner, '-F', 'repo=' + ref.repo, '-F', 'first=' + size]
+  if (after) args.push('-F', 'after=' + after)
+  let response
+  try {
+    response = await exec(ghPath, args, { env: cleanEnv, timeout: 10_000, maxBuffer: 1024 * 1024 })
+  } catch (error) {
+    const wrapped = new IssueIntakeError('ISSUE_READ_FAILED', '核对同仓工单分页失败，无法确认此前建单是否成功。')
+    wrapped.cause = error
+    throw wrapped
+  }
+  if (response?.code) throw new IssueIntakeError('ISSUE_READ_FAILED', `核对同仓工单分页失败（gh 退出码 ${response.code}）。`)
+  let parsed
+  try { parsed = JSON.parse(String(response?.stdout ?? '')) } catch {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '核对同仓工单分页返回的不是有效 JSON。')
+  }
+  if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+    throw new IssueIntakeError('ISSUE_READ_FAILED', parsed.errors.map(item => item?.message).filter(Boolean).join('; ') || '核对同仓工单分页返回 GraphQL 错误。')
+  }
+  const conn = parsed?.data?.repository?.issues
+  if (!conn || !Array.isArray(conn.nodes)) {
+    throw new IssueIntakeError('ISSUE_READ_INVALID', '核对同仓工单分页缺少有效 nodes 列表。')
+  }
+  const items = conn.nodes.map(node => {
+    const normalized = normalizeLinkedIssue(node)
+    if (!normalized || normalized.repoKey !== ref.repoKey) return null
+    return {
+      ...normalized,
+      body: typeof node?.body === 'string' ? node.body : '',
+      parent: normalizeLinkedIssue(node?.parent),
+    }
+  }).filter(Boolean)
+  const pageInfo = {
+    hasNextPage: conn.pageInfo?.hasNextPage === true,
+    endCursor: typeof conn.pageInfo?.endCursor === 'string' && conn.pageInfo.endCursor ? conn.pageInfo.endCursor : null,
+  }
+  return { items, pageInfo }
 }
 
 /** Create one standalone issue in the explicitly named target repository with the host gh adapter. */
@@ -1111,7 +1314,7 @@ export async function createGitHubIssue({ exec = execFileAsync, repoPath, origin
 }
 
 /** Close one issue in its own repository with the host gh adapter. Callers must read back the issue state. */
-export async function closeGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, env = process.env, ghPath = 'gh' } = {}) {
+export async function closeGitHubIssue({ exec = execFileAsync, repoPath, originUrl = null, ref, reason = null, env = process.env, ghPath = 'gh' } = {}) {
   const { env: cleanEnv, route, helperConfigured, reason: routeReason } = await resolveGitHubCommandEnv({ exec, repoPath, host: ref.host, originUrl, env, ghPath })
   if (helperConfigured && !route) {
     const error = new IssueIntakeError('AUTH_ROUTE_UNSUPPORTED', '现有凭据路由不受支持，未回退到进程环境账号，无法关闭原单。' + routeReason)
@@ -1119,9 +1322,11 @@ export async function closeGitHubIssue({ exec = execFileAsync, repoPath, originU
     throw error
   }
   const repo = `${ref.host}/${ref.owner}/${ref.repo}`
+  const closeArgs = ['issue', 'close', String(ref.number), '--repo', repo]
+  if (typeof reason === 'string' && reason.trim()) closeArgs.push('--reason', reason.trim())
   let response
   try {
-    response = await exec(ghPath, ['issue', 'close', String(ref.number), '--repo', repo], { env: cleanEnv, timeout: 20_000, maxBuffer: 256 * 1024 })
+    response = await exec(ghPath, closeArgs, { env: cleanEnv, timeout: 20_000, maxBuffer: 256 * 1024 })
   } catch (error) {
     const code = typeof error?.code === 'number' ? `（gh 退出码 ${error.code}）` : ''
     throw new IssueIntakeError('ISSUE_CLOSE_FAILED', `关闭原单失败${code}；回执不明，需核对原单状态。`)

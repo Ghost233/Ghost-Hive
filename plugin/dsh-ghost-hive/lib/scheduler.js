@@ -6,9 +6,10 @@
 import { collectReadyQueue, orderReadyQueue, partitionReadyQueue, spaceLifecycleHold, withPriorityClass } from './ready-queue.js'
 import fs from 'node:fs'
 import path from 'node:path'
-import { heldFromExecutions, normalizeCapacity, normalizeReviewCapacity, planCapacity, DEFAULT_CAPACITY, DEFAULT_REVIEW_CAPACITY } from './capacity.js'
+import { heldFromExecutions, uniqueHeldLeases, hasUnknownDeliveryReceipt, normalizeCapacity, normalizeReviewCapacity, planCapacity, DEFAULT_CAPACITY, DEFAULT_REVIEW_CAPACITY } from './capacity.js'
 import { modelLimitGateOf, modelLimitEvidenceOf, sharedModelLimitGate, sharedModelLimitStateOf, modelLimitSourceKeyOf } from './model-limits.js'
 import { issueBatchStartAuthorization } from './batch-authorization.js'
+import { isSummaryIntake } from './owner/convert.js'
 
 export class SchedulerError extends Error {
   constructor(code, message) {
@@ -31,7 +32,7 @@ export function recordHasDeliveredDelivery(record) {
 
 /** unknown proves a prompt was recorded; it blocks re-send but never lifts a block. */
 export function recordHasUnknownDelivery(record) {
-  return Array.isArray(record?.deliveries) && record.deliveries.some(delivery => delivery?.status === 'unknown')
+  return hasUnknownDeliveryReceipt(record)
 }
 
 /** A round that demonstrably reached the native session is finished for automatic backfill. */
@@ -87,6 +88,7 @@ export function openCapacityBackfill({
   capacity = DEFAULT_CAPACITY,
   paused = false,
   resourcesOf = () => [],
+  resourceConflict = null,
   resolveSpace = record => ({ id: record.spaceId, name: record.spaceName }),
   spaceLifecycle = () => 'active',
   isCompleted = recordHasObservedDelivery,
@@ -100,6 +102,10 @@ export function openCapacityBackfill({
   isBusinessCandidate = () => true,
   authorizationOf = null,
   admissionOf = null,
+  participationsOf = null,
+  isSessionWaiting = null,
+  isExcludedSession = null,
+  isParticipantHeld = null,
 } = {}) {
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new SchedulerError('INTAKE_STORE_REQUIRED', '补位入口需要接管存储。')
   if (!executionStore || typeof executionStore.list !== 'function' || typeof executionStore.getByIssue !== 'function') throw new SchedulerError('EXECUTION_STORE_REQUIRED', '补位入口需要执行登记存储。')
@@ -154,10 +160,10 @@ export function openCapacityBackfill({
       if (plan.action === 'answer-waiting') { skipped.push({ key, issueKey: key, reason: plan.reason ?? 'answer-waiting' }); continue }
       if (inFlight.has(key)) { skipped.push({ key, issueKey: key, reason: 'dispatching' }); continue }
       if (record.startIntent?.requested !== true) { skipped.push({ key, issueKey: key, reason: 'unauthorized' }); continue }
-      if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled' || record.hold?.active === true || record.queue?.hold) { skipped.push({ key, issueKey: key, reason: 'revoked-or-held' }); continue }
+      if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled' || isSummaryIntake(record) || record.hold?.active === true || record.queue?.hold) { skipped.push({ key, issueKey: key, reason: 'revoked-or-held' }); continue }
       const lifecycle = typeof spaceLifecycle === 'function' ? (spaceLifecycle(record.spaceId) ?? 'active') : 'active'
       if (lifecycle !== 'active') { skipped.push({ key, issueKey: key, reason: 'space-lifecycle', detail: spaceLifecycleHold(lifecycle) }); continue }
-      candidates.push({ ...entry, manualPriority: 0, unlockCount: 0, resume: true, startRequested: true, authorized: true, ready: true, dispatchable: true, resources: resourcesOf(entry), resumePlan: plan, answerPlan: plan })
+      candidates.push({ ...entry, ...(execution?.sessionId ? { sessionId: execution.sessionId } : {}), manualPriority: 0, unlockCount: 0, resume: true, startRequested: true, authorized: true, ready: true, dispatchable: true, resources: resourcesOf(entry), resumePlan: plan, answerPlan: plan })
     }
     return { candidates, skipped, plannedKeys }
   }
@@ -312,7 +318,7 @@ export function openCapacityBackfill({
             const latest = freshRecords.find(item => item.id === record.id && item.spaceId === record.spaceId
               && item.repoKey === record.repoKey && item.number === record.number)
             if (!latest || latest.takeover?.state !== 'taken-over' || latest.issueState === 'CLOSED'
-              || latest.scope?.state === 'cancelled' || latest.hold?.active === true || latest.queue?.hold) return null
+              || latest.scope?.state === 'cancelled' || isSummaryIntake(latest) || latest.hold?.active === true || latest.queue?.hold) return null
             // Per-ticket handoff authority: a newer, disjoint batch in the same
             // space neither revokes nor replaces this ticket's handoff. A newer
             // batch that DOES include this ticket (same-ticket replacement) and a
@@ -352,33 +358,56 @@ export function openCapacityBackfill({
           waitingRelease: entry.waitingRelease === true || Boolean(execution?.safeWait && execution.safeWait.active === false && execution.safeWait.resolvedAt && !execution.safeWait.consumedAt),
         })
         : entry
-      candidates.push({ ...laneEntry, resources: resourcesOf(entry), ...(resumePlan ? { resumePlan } : {}) })
+      const declaredResources = resourcesOf(entry)
+      const hostConflict = typeof resourceConflict === 'function'
+        ? resourceConflict({ entry, record, execution, resources: declaredResources })
+        : null
+      if (hostConflict) {
+        skipped.push({ key: entry.key, issueKey: entry.key, reason: 'exclusive', detail: '独占资源 ' + hostConflict.resourceId + ' 已被空间 ' + hostConflict.holderSpaceId + '（' + hostConflict.holderIssueKey + '）占用' })
+        continue
+      }
+      candidates.push({ ...laneEntry, resources: declaredResources, ...(resumePlan ? { resumePlan } : {}) })
     }
     // resumePlan enrichment above can move candidates into higher lanes; re-sort
     // with the same ordering function so planCapacity sees true lane precedence.
     return { records, byKey, candidates: [...answerSet.candidates, ...orderReadyQueue(candidates)], skipped }
   }
 
+  function currentHeld() {
+    const participations = typeof participationsOf === 'function' ? participationsOf() : []
+    return [
+      ...heldFromExecutions(executionStore.list(), { participations, isSessionWaiting, isExcludedSession, isParticipantHeld }),
+      ...reservations.values(),
+    ]
+  }
+
   function reserve(options = {}) {
     const { byKey, candidates, skipped } = collectCandidates(options)
-    // Occupancy always counts every real held seat plus non-overlapping
+    // Occupancy always counts every real active session seat plus non-overlapping
     // reservations. Anti-resend (completed/blocked) never returns a seat; only a
-    // native release does. Candidates are de-duplicated against these seats by key.
-    const held = [...heldFromExecutions(executionStore.list()), ...reservations.values()]
+    // native release or waiting/sleeping state does.
+    const held = currentHeld()
     // Pause only stops NEW grants: the configured limit stays visible in the
     // snapshot and held seats keep running until their own lifecycle releases
     // them. planCapacity(0) therefore grants nothing while paused.
     const plan = planCapacity({ capacity: pausedFlag ? 0 : limit, held, candidates })
     for (const entry of plan.granted) {
-      reservations.set(entry.issueKey, { leaseId: 'reservation-' + entry.issueKey, slotId: entry.slot.slotId, issueKey: entry.issueKey, spaceId: entry.spaceId, resources: entry.resources ?? [] })
+      reservations.set(entry.issueKey, {
+        leaseId: 'reservation-' + entry.issueKey,
+        slotId: entry.slot.slotId,
+        issueKey: entry.issueKey,
+        spaceId: entry.spaceId,
+        ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+        resources: entry.resources ?? [],
+      })
     }
     return { plan, byKey, skipped: [...skipped, ...plan.skipped] }
   }
 
 
   function snapshot() {
-    const held = [...heldFromExecutions(executionStore.list()), ...reservations.values()]
-    const unique = new Map(held.map(lease => [lease.issueKey, lease]))
+    const held = currentHeld()
+    const unique = uniqueHeldLeases(held)
     return { capacity: limit, paused: pausedFlag, occupied: unique.size, free: Math.max(0, limit - unique.size), reservations: [...reservations.values()], inFlight: [...inFlight.keys()] }
   }
 
@@ -457,7 +486,7 @@ export function openCapacityBackfill({
      */
     preview() {
       const { candidates, skipped } = collectCandidates({ readOnly: true })
-      const held = [...heldFromExecutions(executionStore.list()), ...reservations.values()]
+      const held = currentHeld()
       const plan = planCapacity({ capacity: pausedFlag ? 0 : limit, held, candidates })
       return {
         capacity: limit,
@@ -658,17 +687,29 @@ export function openReviewPool({ filePath = null, capacity = DEFAULT_REVIEW_CAPA
      * never enters this path, so old work cannot displace a newer candidate or
      * an active review.
      */
-    async replaceQueued({ workKey, kind, spaceId = null, ready = true, authorized = true, ...rest } = {}) {
+    async replaceQueued({ workKey, kind, spaceId = null, ready = true, authorized = true, replaceIf = null, ...rest } = {}) {
       if (typeof workKey !== 'string' || workKey === '') throw new SchedulerError('WORK_KEY_REQUIRED', '审查工作缺少 workKey。')
       reviewRank(kind)
       const existing = document.entries.find(entry => entry.workKey === workKey && ['queued', 'starting', 'running'].includes(entry.status))
       if (!existing) return this.submit({ workKey, kind, spaceId, ready, authorized, ...rest })
-      if (existing.status !== 'queued' || existing.auto !== true) {
+      if (existing.status !== 'queued' || existing.auto !== true || (typeof replaceIf === 'function' && !replaceIf(publicEntry(existing)))) {
         return { entry: publicEntry(existing), duplicate: true, replaced: false, started: [] }
       }
       const sequence = existing.sequence
       const enqueuedAt = existing.enqueuedAt
-      Object.assign(existing, { ...rest, workKey, kind, spaceId, ready, authorized, sequence, enqueuedAt, status: 'queued', updatedAt: new Date().toISOString() })
+      const { auto, ...fields } = rest
+      if (auto === false) {
+        delete existing.auto
+        delete existing.executionId
+        delete existing.candidate
+        delete existing.pendingReviewerSessionId
+        delete existing.requeuedAt
+      }
+      Object.assign(existing, {
+        ...fields,
+        ...(auto === true ? { auto: true } : {}),
+        workKey, kind, spaceId, ready, authorized, sequence, enqueuedAt, status: 'queued', updatedAt: new Date().toISOString(),
+      })
       clearDeferral(existing)
       delete existing.lastAttemptAt
       delete existing.startReceipt
@@ -678,12 +719,14 @@ export function openReviewPool({ filePath = null, capacity = DEFAULT_REVIEW_CAPA
       return { entry: publicEntry(existing), duplicate: false, replaced: true, started }
     },
     /** Clear durable defer markers for queued work before a controlled retry. */
-    retryDeferred({ autoOnly = false, spaceId = null } = {}) {
+    retryDeferred({ autoOnly = false, spaceId = null, workKey = null, reasonCode = null } = {}) {
       let cleared = 0
       for (const entry of document.entries) {
         if (entry.status !== 'queued' || entry.deferred !== true) continue
         if (autoOnly && entry.auto !== true) continue
         if (spaceId !== null && entry.spaceId !== spaceId) continue
+        if (workKey !== null && entry.workKey !== workKey) continue
+        if (reasonCode !== null && entry.deferReasonCode !== reasonCode) continue
         clearDeferral(entry)
         cleared += 1
       }

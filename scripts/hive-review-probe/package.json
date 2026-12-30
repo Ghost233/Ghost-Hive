@@ -14,9 +14,9 @@
     }
   },
   "engines": {
-    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1"
+    "dsh": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-rc.2"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1"
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.4 || 0.4.0-alpha.1 || 0.4.0-rc.2"
   }
 }

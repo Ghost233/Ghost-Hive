@@ -8,9 +8,12 @@ const USAGE = [
   '　　/hive-cleanup-auth preview <host/owner/repo#编号>',
   '　　/hive-cleanup-auth approve <host/owner/repo#编号>',
   '　　/hive-cleanup-auth execute <host/owner/repo#编号>',
+  '　　/hive-cleanup-auth preview-idle <host/owner/repo#编号>',
+  '　　/hive-cleanup-auth approve-idle <host/owner/repo#编号>',
+  '　　/hive-cleanup-auth execute-idle <host/owner/repo#编号>',
   '　　/hive-cleanup-auth reject|revoke <host/owner/repo#编号>',
-  'approve 在当前只读预览（planDigest）与当前策略修订上记录一次性人工授权（默认 30 分钟有效）；现场或策略变化后须重新预览批准。',
-  '执行前重算现场，未交付/在用/归属不明/脏工作树一律保留；原生会话仅长期空闲且关联工作全部结束的执行、审查、仲裁会话可归档（置顶保留、等待中、普通会话排除）。',
+  'approve / approve-idle 在当前只读预览（planDigest）与当前策略修订上记录一次性人工授权（默认 30 分钟有效）；现场或策略变化后须重新预览批准。',
+  '执行前重算现场，未交付（delivered 模式）/未保存（idle 模式）/在用/写权未交回/在途回执/活跃参与者/归属不明/脏工作树一律保留；idle 模式不归档原生会话。',
 ].join('\n')
 
 export function parseCleanupAuthorizationCommand(rawInput) {
@@ -19,14 +22,18 @@ export function parseCleanupAuthorizationCommand(rawInput) {
   if (text === '' || text === 'help') return { action: 'help' }
   const [verb, ...rest] = text.split(/\s+/)
   if (verb === 'show' || verb === 'pending') return rest.length === 0 ? { action: verb } : { error: `「${verb}」不接受参数。` }
-  if (['preview', 'approve', 'execute', 'reject', 'revoke'].includes(verb)) {
+  if (['preview', 'approve', 'execute', 'preview-idle', 'approve-idle', 'execute-idle', 'reject', 'revoke'].includes(verb)) {
     if (rest.length !== 1 || !isStartTaskKey(rest[0])) return { error: `格式：/hive-cleanup-auth ${verb} <完整 host/owner/repo#编号>` }
     return { action: verb, issueKey: rest[0] }
   }
   return { error: `未知子命令：${verb}\n${USAGE}` }
 }
 
-export function createCleanupAuthorizationCommandHandler({ store, grantStore, previewForReference, executeForReference, now = () => Date.now() }) {
+export function createCleanupAuthorizationCommandHandler({
+  store, grantStore, previewForReference, executeForReference,
+  previewIdleForReference = null, executeIdleForReference = null,
+  now = () => Date.now(),
+}) {
   const guide = 'Agent 只能指引：请由你在输入框直接输入 /hive-cleanup-auth …，模型不能修改或代替确认。'
   return async function handleCleanupAuthorization({ rawInput, agent } = {}) {
     const parsed = parseCleanupAuthorizationCommand(rawInput)
@@ -66,29 +73,44 @@ export function createCleanupAuthorizationCommandHandler({ store, grantStore, pr
         return { kind: 'success', text: lines.join('\n') }
       }
       const ref = parsed.issueKey
-      if (parsed.action === 'preview') {
-        const p = await previewForReference({ reference: ref, agent })
+      const isIdle = parsed.action.endsWith('-idle')
+      const verb = isIdle ? parsed.action.slice(0, -'-idle'.length) : parsed.action
+      const previewFn = isIdle ? previewIdleForReference : previewForReference
+      const executeFn = isIdle ? executeIdleForReference : executeForReference
+      const approveVerb = isIdle ? 'approve-idle' : 'approve'
+      const executeVerb = isIdle ? 'execute-idle' : 'execute'
+      const previewVerb = isIdle ? 'preview-idle' : 'preview'
+      const modeLabel = isIdle ? '开放工单闲置工作树' : '交付后'
+      if (verb === 'preview' || verb === 'approve' || verb === 'execute') {
+        if ((verb === 'execute' ? typeof executeFn : typeof previewFn) !== 'function') {
+          return { kind: 'error', text: `当前宿主未接入${modeLabel}清理入口（${parsed.action}）。` }
+        }
+      }
+      if (verb === 'preview') {
+        const p = await previewFn({ reference: ref, agent })
         const lines = [
-          `清理预览（只读） · ${ref} · planDigest=${p.planDigest}`,
-          `交付核实：${p.plan.delivery.settled ? '已整体核实' : '未整体核实'} · 可回收 ${p.summary.reclaimable.length} · 保留 ${p.summary.preserved.length} · 已不存在 ${p.summary.absent.length}`,
+          `${modeLabel}清理预览（只读） · ${ref} · planDigest=${p.planDigest}`,
+          `${isIdle ? '可回收核实' : '交付核实'}：${p.plan.delivery.settled ? (isIdle ? '提交已保存且全部使用者已退出' : '已整体核实') : (isIdle ? '未满足全部闲置安全条件' : '未整体核实')} · 可回收 ${p.summary.reclaimable.length} · 保留 ${p.summary.preserved.length} · 已不存在 ${p.summary.absent.length}`,
           ...p.summary.reclaimable.map(item => `· 可清理 ${item.kind} ${item.issueKey}${item.branch ? '（' + item.branch + '）' : ''}`),
           ...p.summary.preserved.map(item => `· 保留 ${item.kind} ${item.issueKey}：${item.reasons.map(r => r.code).join(', ')}`),
           `当前清理策略判定：${p.authorizationSummary.effect}（${p.authorizationSummary.reason}，mode=${p.authorizationSummary.mode}）`,
-          `长期空闲可归档会话：${p.summary.sessions.archivable.length} 个；保留候选：${p.summary.sessions.preserved.length} 个（仅归档执行/审查/仲裁角色会话，排除等待中、置顶保留与普通会话）`,
-          `下一步：/hive-cleanup-auth approve ${ref} 后执行 /hive-cleanup-auth execute ${ref}`,
+          isIdle
+            ? '会话处理：开放工单闲置回收保留全部原生会话。'
+            : `长期空闲可归档会话：${p.summary.sessions.archivable.length} 个；保留候选：${p.summary.sessions.preserved.length} 个（仅归档执行/审查/仲裁角色会话，排除等待中、置顶保留与普通会话）`,
+          `下一步：/hive-cleanup-auth ${approveVerb} ${ref} 后执行 /hive-cleanup-auth ${executeVerb} ${ref}`,
           guide,
         ]
         return { kind: 'success', text: lines.join('\n') }
       }
-      if (parsed.action === 'approve') {
+      if (verb === 'approve') {
         if (!agent?.session?.id) return { kind: 'error', text: '必须在当前原生主会话中由用户直接输入命令确认清理授权。' }
-        const p = await previewForReference({ reference: ref, agent })
+        const p = await previewFn({ reference: ref, agent })
         const resolved = resolveActionPolicy(store.policy(), { repoKey: p.plan.mainKey, issueKey: ref, spaceId: p.plan.spaceId }, 'cleanup')
         if (resolved.forbidden) return { kind: 'error', text: `当前策略明确禁止清理（来源 ${resolved.forbiddenSourceRule}）；禁止优先，不能记录人工授权。` }
         const grant = grantStore.recordGrant({
           issueKey: ref, repoKey: p.plan.mainKey, spaceId: p.plan.spaceId,
           planDigest: p.planDigest, policyRevision: store.revision(),
-          source: { kind: 'native-slash-command', command: 'hive-cleanup-auth approve', sessionId: agent.session.id },
+          source: { kind: 'native-slash-command', command: `hive-cleanup-auth ${approveVerb}`, sessionId: agent.session.id },
         })
         grantStore.recordReceipt?.({
           action: 'cleanup', phase: 'approve', issueKey: ref, repoKey: p.plan.mainKey, spaceId: p.plan.spaceId,
@@ -96,18 +118,18 @@ export function createCleanupAuthorizationCommandHandler({ store, grantStore, pr
           policyRevision: store.revision(), sessionId: agent.session.id, grantId: grant.id,
         })
         return { kind: 'success', text: [
-          `已记录 ${ref} 的一次性人工清理授权（仅绑定当前预览 ${grant.planDigest.slice(0, 16)}… 与策略修订 ${grant.policyRevision}，到期 ${grant.expiresAt}）。`,
-          `现场或策略变化、策略禁止时该授权自动失效。执行：/hive-cleanup-auth execute ${ref}`,
+          `已记录 ${ref} 的${modeLabel}一次性人工清理授权（仅绑定当前预览 ${grant.planDigest.slice(0, 16)}… 与策略修订 ${grant.policyRevision}，到期 ${grant.expiresAt}）。`,
+          `现场或策略变化、策略禁止时该授权自动失效。执行：/hive-cleanup-auth ${executeVerb} ${ref}`,
           guide,
         ].join('\n') }
       }
-      if (parsed.action === 'execute') {
-        const r = await executeForReference({ reference: ref, agent })
+      if (verb === 'execute') {
+        const r = await executeFn({ reference: ref, agent })
         if (r.status === 'not-authorized') {
-          return { kind: 'success', text: `${ref} 清理未授权（${r.decision.effect}：${r.decision.reason}），现场未清理、会话未归档。\n可先运行 /hive-cleanup-auth preview ${ref} 查看，再 approve 或调整清理策略。\n${guide}` }
+          return { kind: 'success', text: `${ref} ${modeLabel}清理未授权（${r.decision.effect}：${r.decision.reason}），现场未清理、会话未归档。\n可先运行 /hive-cleanup-auth ${previewVerb} ${ref} 查看，再 ${approveVerb} 或调整清理策略。\n${guide}` }
         }
         return { kind: 'success', text: [
-          `${ref} 清理完成判定：${r.status}（授权依据 ${r.decision.reason} · ${DISPLAY_MODE[r.decision.mode] ?? r.decision.mode} · 策略修订 ${r.decision.policyRevision}）。`,
+          `${ref} ${modeLabel}清理完成判定：${r.status}（授权依据 ${r.decision.reason} · ${DISPLAY_MODE[r.decision.mode] ?? r.decision.mode} · 策略修订 ${r.decision.policyRevision}）。`,
           `资源：回收 ${r.reclaimed.length} · 保留 ${r.preserved.length} · 已不存在 ${r.absent.length}`,
           `会话：原生归档 ${r.sessions.archived.length} · 保留 ${r.sessions.preserved.length}（历史保留）`,
           guide,

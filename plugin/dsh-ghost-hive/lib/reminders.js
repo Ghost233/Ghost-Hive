@@ -13,6 +13,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { deriveIssueEvents, majorFactsOf, supervisionEvents, REMINDER_LANES } from './events.js'
 import { buildTimelines, planTimelineAlert, representativeMaterial } from './timeline.js'
+import { isSummaryIntake } from './owner/convert.js'
 import { HISTORY_RETENTION_MS, filterHistoryEvents, isHistoryExpired } from './retention.js'
 import { spaceLifecycleOf } from './store.js'
 import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
@@ -192,7 +193,8 @@ function registryWorkspacesFor(registry, sessionId) {
   } catch { return null }
 }
 
-function isArchivedSession(registry, sessionId) {
+export function isArchivedSession(registry, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return false
   try {
     const ids = registry?.archivedSessionIds
     if (Array.isArray(ids)) return ids.includes(sessionId)
@@ -484,7 +486,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
       const record = matches[0]
       const intake = intakeStore.listTakeovers().find(item => item.spaceId === spaceId && item.repoKey === record.repoKey && item.number === record.number)
       if (record.authorizationStop?.active || record.manualGate?.active || record.autoResendBlocked || ['failed', 'cancelled'].includes(record.status)
-          || intake?.startIntent?.revoked || intake?.scope?.state === 'cancelled' || intake?.issueState === 'CLOSED' || intake?.hold?.active || intake?.queue?.hold) {
+          || intake?.startIntent?.revoked || intake?.scope?.state === 'cancelled' || intake?.issueState === 'CLOSED' || isSummaryIntake(intake) || intake?.hold?.active || intake?.queue?.hold) {
         return { ok: false, status: 'unavailable', lifecycle, reason: 'executor stopped or ticket inactive: ' + ref.text }
       }
       const sessionId = resolveCurrentRoleSession({ store, executionStore, intakeStore, space, role: 'executor', ticket: ref.text })
@@ -794,7 +796,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
         if (!REMINDER_LANES.has(event.lane)) continue
         event.major = majorFactsOf(event)
         if (event.type === 'model-limit') {
-          if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled') continue
+          if (record.issueState === 'CLOSED' || record.scope?.state === 'cancelled' || isSummaryIntake(record)) continue
           const previous = directAlerts.get(event.id)
           if (!previous || String(event.at ?? '') > String(previous.event.at ?? '')) directAlerts.set(event.id, { event, record })
           continue
@@ -810,7 +812,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
         for (const event of filterHistoryEvents(supervisionEvents(entry), nowMs)) {
           if (!REMINDER_LANES.has(event.lane)) continue
           const record = intakeByKey.get(event.issueKey)
-          if (!record || record.issueState === 'CLOSED' || record.scope?.state === 'cancelled') continue
+          if (!record || record.issueState === 'CLOSED' || record.scope?.state === 'cancelled' || isSummaryIntake(record)) continue
           event.major = event.major ?? majorFactsOf(event)
           events.push({ event, record })
           directAlerts.set(event.id, { event, record, supervision: true })

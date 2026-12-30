@@ -43,25 +43,129 @@ function resourcesOf(entry) {
   return [...new Set(list.map(textOf).filter(Boolean))]
 }
 
+const WAITING_OR_SLEEPING_STATUSES = new Set(['sleeping', 'dormant', 'waiting'])
+const ACTIVE_PARTICIPANT_STATUSES = new Set(['assigned', 'dispatching', 'dispatch-unknown'])
+
+/** Unknown delivery receipts always keep their seat conservatively and block re-dispatch. */
+export function hasUnknownDeliveryReceipt(record) {
+  return Array.isArray(record?.deliveries) && record.deliveries.some(delivery => delivery?.status === 'unknown')
+}
+
 /**
- * Held seats from persisted execution records: only the latest seat, only while
- * held. Resources travel with the seat so exclusive conflicts are explicit.
+ * Pure waiting-input means the runtime gate explicitly proved pending input
+ * with NO running work (no active turn/root/child/job/compaction/queue) and NO
+ * unknown delivery receipt. Never release by the waiting-input label alone.
  */
-export function heldFromExecutions(executions) {
-  const held = []
+export function isPureWaitingExecution(record) {
+  if (!record || record.status !== 'waiting-input') return false
+  if (hasUnknownDeliveryReceipt(record)) return false
+  if (record.running === true || record.runningWork === true) return false
+  return record.pureWaitingInput === true
+}
+
+function isWaitingOrSleeping(entry, statusValue, isSessionWaiting, issueKey) {
+  if (statusValue === 'waiting-verification' || entry?.status === 'dispatching' || entry?.status === 'dispatch-unknown' || hasUnknownDeliveryReceipt(entry)) {
+    return false
+  }
+  if (entry?.running === true || entry?.runningWork === true) return false
+  if (statusValue === 'waiting-input') {
+    return entry?.pureWaitingInput === true
+  }
+  if (WAITING_OR_SLEEPING_STATUSES.has(statusValue)) return true
+  if (entry?.safeWait?.active === true) return true
+  if (entry?.registeredWait?.active === true) return true
+  const sessionId = textOf(entry?.sessionId)
+  return Boolean(sessionId && typeof isSessionWaiting === 'function' && isSessionWaiting(sessionId, entry, issueKey) === true)
+}
+
+export function leaseOccupancyKey(lease) {
+  const sessionId = textOf(lease?.sessionId)
+  if (sessionId) return 'session:' + sessionId
+  const issueKey = issueKeyOf(lease)
+  return issueKey ? 'issue:' + issueKey : null
+}
+
+/**
+ * Deduplicate held leases by active sessionId when present (falling back to
+ * issueKey for legacy seat-only records), merging exclusive resources.
+ */
+export function uniqueHeldLeases(held) {
+  const unique = new Map()
+  for (const lease of Array.isArray(held) ? held : []) {
+    const key = leaseOccupancyKey(lease)
+    const issueKey = issueKeyOf(lease)
+    if (!key || !issueKey) continue
+    const resources = resourcesOf(lease)
+    const existing = unique.get(key)
+    if (existing) {
+      const merged = [...new Set([...existing.resources, ...resources])]
+      existing.resources = merged
+      continue
+    }
+    unique.set(key, {
+      ...lease,
+      issueKey,
+      sessionId: textOf(lease?.sessionId),
+      resources,
+    })
+  }
+  return unique
+}
+
+/**
+ * Held seats from persisted execution records (plus optional formal
+ * participation records): only active non-waiting, non-sleeping sessions count,
+ * review/adjudication sessions are excluded, and multiple issues sharing one
+ * session occupy exactly one slot.
+ */
+export function heldFromExecutions(executions, { participations = [], isSessionWaiting = null, isExcludedSession = null, isParticipantHeld = null } = {}) {
+  const raw = []
   for (const record of Array.isArray(executions) ? executions : []) {
     const seat = record?.seats?.at(-1)
     const issueKey = textOf(record?.issueKey)
     if (!issueKey || seat?.status !== 'held') continue
-    held.push({
+    if (isWaitingOrSleeping(record, record?.status, isSessionWaiting, issueKey)) continue
+    const sessionId = textOf(record?.sessionId)
+    if (sessionId && typeof isExcludedSession === 'function' && isExcludedSession(sessionId) === true) continue
+    raw.push({
       leaseId: textOf(seat.id),
       slotId: textOf(seat.slotId),
       issueKey,
       spaceId: textOf(record.spaceId),
+      sessionId,
+      kind: 'execution',
       resources: resourcesOf(seat),
     })
   }
-  return held
+  for (const issueRecord of Array.isArray(participations) ? participations : []) {
+    const issueKey = textOf(issueRecord?.issueKey)
+    if (!issueKey) continue
+    const spaceId = textOf(issueRecord?.spaceId)
+    for (const assignment of Array.isArray(issueRecord?.assignments) ? issueRecord.assignments : []) {
+      if (assignment?.kind !== 'participant') continue
+      const active = ACTIVE_PARTICIPANT_STATUSES.has(assignment?.status)
+      const retained = !active
+        && (assignment?.status === 'reported' || assignment?.status === 'waiting')
+        && typeof isParticipantHeld === 'function'
+        && isParticipantHeld(assignment, issueRecord) === true
+      if (!active && !retained) continue
+      const sessionId = textOf(assignment?.sessionId)
+      if (!sessionId) continue
+      if (!retained && isWaitingOrSleeping(assignment, assignment?.waitState, isSessionWaiting, issueKey)) continue
+      if (typeof isExcludedSession === 'function' && isExcludedSession(sessionId) === true) continue
+      const assignmentId = textOf(assignment?.assignmentId) ?? sessionId
+      raw.push({
+        leaseId: assignmentId,
+        slotId: 'participant-' + assignmentId,
+        issueKey,
+        spaceId,
+        sessionId,
+        kind: 'participant',
+        resources: [],
+      })
+    }
+  }
+  return [...uniqueHeldLeases(raw).values()]
 }
 
 /**
@@ -89,24 +193,23 @@ function candidateGate(candidate) {
  */
 export function planCapacity({ capacity = DEFAULT_CAPACITY, held = [], candidates = [] } = {}) {
   const seats = normalizeCapacity(capacity)
-  const occupiedByIssue = new Map()
-  for (const lease of Array.isArray(held) ? held : []) {
-    const issueKey = issueKeyOf(lease)
-    if (!issueKey || occupiedByIssue.has(issueKey)) continue
-    occupiedByIssue.set(issueKey, { ...lease, issueKey, resources: resourcesOf(lease) })
-  }
+  const occupiedByKey = uniqueHeldLeases(held)
   const owners = new Map()
-  for (const [issueKey, lease] of occupiedByIssue) {
-    for (const resource of lease.resources) if (!owners.has(resource)) owners.set(resource, issueKey)
+  const seatedIssues = new Set()
+  const seatedSessions = new Set()
+  for (const lease of occupiedByKey.values()) {
+    seatedIssues.add(lease.issueKey)
+    if (lease.sessionId) seatedSessions.add(lease.sessionId)
+    for (const resource of lease.resources) if (!owners.has(resource)) owners.set(resource, lease.issueKey)
   }
-  const occupied = occupiedByIssue.size
+  const occupied = occupiedByKey.size
   const free = Math.max(0, seats - occupied)
   const granted = []
   const skipped = []
   const covered = []
-  const seated = new Set(occupiedByIssue.keys())
   for (const candidate of Array.isArray(candidates) ? candidates : []) {
     const issueKey = issueKeyOf(candidate)
+    const sessionId = textOf(candidate?.sessionId)
     const base = { key: textOf(candidate?.key) ?? issueKey, issueKey, spaceId: textOf(candidate?.spaceId) }
     if (!issueKey) {
       skipped.push({ ...base, reason: 'invalid', detail: '缺少工单键' })
@@ -118,8 +221,12 @@ export function planCapacity({ capacity = DEFAULT_CAPACITY, held = [], candidate
       continue
     }
     const collaborationOf = textOf(candidate?.collaborationOf)
-    if (seated.has(issueKey) || (collaborationOf && seated.has(collaborationOf))) {
-      covered.push({ ...base, covers: seated.has(issueKey) ? issueKey : collaborationOf })
+    if (seatedIssues.has(issueKey) || (collaborationOf && seatedIssues.has(collaborationOf))) {
+      covered.push({ ...base, covers: seatedIssues.has(issueKey) ? issueKey : collaborationOf })
+      continue
+    }
+    if (sessionId && seatedSessions.has(sessionId)) {
+      covered.push({ ...base, covers: sessionId })
       continue
     }
     const resources = resourcesOf(candidate)
@@ -137,11 +244,13 @@ export function planCapacity({ capacity = DEFAULT_CAPACITY, held = [], candidate
       status: 'granted',
       spaceId: base.spaceId,
       issueKey,
+      ...(sessionId ? { sessionId } : {}),
       resources,
       expiresAt: null,
     }
     granted.push({ ...candidate, key: base.key, issueKey, spaceId: base.spaceId, slot })
-    seated.add(issueKey)
+    seatedIssues.add(issueKey)
+    if (sessionId) seatedSessions.add(sessionId)
     for (const resource of resources) if (!owners.has(resource)) owners.set(resource, issueKey)
   }
   return {
@@ -151,7 +260,7 @@ export function planCapacity({ capacity = DEFAULT_CAPACITY, held = [], candidate
     inUse: occupied + granted.length,
     remaining: Math.max(0, seats - occupied - granted.length),
     backfilled: granted.length,
-    held: [...occupiedByIssue.values()],
+    held: [...occupiedByKey.values()],
     granted,
     skipped,
     covered,

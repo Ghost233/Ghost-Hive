@@ -12,8 +12,9 @@ import { assertWorkspaceRoot, inspectRepository, validateDevBranch } from './ins
 import { SPACE_COLORS, SPACE_ICONS, spaceLifecycleOf } from './store.js'
 import { boardQueueOf, buildBoardSnapshot, BOARD_SUPERVISION_UNAVAILABLE } from './board.js'
 import { stopManagedIssue, continueManagedIssue } from './board-control.js'
+import { hasUnknownResourceWakeReceipt } from './exclusive-resources.js'
 import { readModelCatalog, validateRoleSelection, resolveServiceSelection, SERVICE_MODELS } from './model-settings.js'
-import { buildTaskDetail } from './task-detail.js'
+import { buildTaskDetail, executionForSpace } from './task-detail.js'
 import { buildInboxSnapshot, buildDeliveryInbox, ruleDeliveryView } from './inbox.js'
 import { resolveSpaceManagerTarget } from './reminders.js'
 import { collectNativePendingQuestions, managedQuestionTargets } from './inbox/native-questions.js'
@@ -197,6 +198,46 @@ function visibleSpacesOf(service) {
   return list.call(service.store)
 }
 
+function readCapacitySnapshot(capacityService) {
+  try {
+    const snap = typeof capacityService?.backfill?.snapshot === 'function'
+      ? capacityService.backfill.snapshot()
+      : null
+    if (snap && Number.isSafeInteger(snap.occupied)) return snap
+  } catch { /* fall through to seat-ledger fallback or unknown */ }
+  return null
+}
+
+function readSeatParticipations(participationStore, allIntakes) {
+  if (!participationStore) return { participations: [], readable: true }
+  if (typeof participationStore.listIssues === 'function') {
+    try {
+      const list = participationStore.listIssues()
+      if (Array.isArray(list)) return { participations: list, readable: true }
+    } catch {
+      return { participations: [], readable: false }
+    }
+    return { participations: [], readable: false }
+  }
+  if (typeof participationStore.getIssue === 'function') {
+    const list = []
+    const seen = new Set()
+    for (const record of allIntakes) {
+      const issueKey = `${record.repoKey}#${record.number}`
+      if (seen.has(issueKey)) continue
+      seen.add(issueKey)
+      try {
+        const entry = participationStore.getIssue(issueKey)
+        if (entry) list.push(entry)
+      } catch {
+        return { participations: [], readable: false }
+      }
+    }
+    return { participations: list, readable: true }
+  }
+  return { participations: [], readable: false }
+}
+
 function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers?.() ?? [], visibleSpaces = visibleSpacesOf(service)) {
   const allExecutions = typeof service.executionStore?.list === 'function' ? service.executionStore.list() : []
   const allWorkRecords = typeof service.workRecordStore?.list === 'function' ? service.workRecordStore.list() : []
@@ -223,8 +264,7 @@ function buildInboxView(service, allIntakes = service.intakeStore?.listTakeovers
   const allSupervision = typeof service.supervisionEntries === 'function' ? service.supervisionEntries() ?? [] : []
   const visibleIssueKeys = new Set(intakes.map(record => record.repoKey + '#' + record.number))
   const supervisionEntries = visibleSpaceIds === null ? allSupervision : allSupervision.filter(entry => visibleIssueKeys.has(entry.issueKey))
-  let capacitySnapshot = null
-  try { capacitySnapshot = typeof service.capacityService?.backfill?.snapshot === 'function' ? service.capacityService.backfill.snapshot() : null } catch { capacitySnapshot = null }
+  const capacitySnapshot = readCapacitySnapshot(service.capacityService)
   // 与看板/#55 相同的可信总管规则：同一空间唯一已登记主会话，且仍在所属工作区。
   const managerBySpace = new Map()
   try {
@@ -481,7 +521,7 @@ function answerContinuationOf(service) {
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
@@ -495,6 +535,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.registry = workspaceRegistry
     this.intakeStore = intakeStore
     this.executionStore = executionStore
+    this.worktreeStore = worktreeStore
     this.capacityService = capacityService
     this.onboardingStore = onboardingStore
     this.modelSettings = modelSettings
@@ -508,6 +549,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.mainSettleStore = mainSettleStore
     this.executionPrStore = executionPrStore
     this.reviewStore = reviewStore
+    this.adjudicationStore = adjudicationStore
     this.mergeStore = mergeStore
     this.supervisionConfig = supervisionConfig
     this.diagnosisConfig = diagnosisConfig
@@ -519,6 +561,8 @@ export class HiveRemoteService extends TypertRemoteService {
     this.discovery = discovery
     this.startAuthorizationStore = startAuthorizationStore
     this.workRecordStore = workRecordStore
+    this.participationStore = participationStore
+    this.exclusiveResourceStore = exclusiveResourceStore
     this.exchange = exchange
     this.coalesce = coalesce
     this.suggestionService = suggestions
@@ -575,8 +619,61 @@ export class HiveRemoteService extends TypertRemoteService {
       const visibleSpaceIds = visibleSpaces === null ? null : new Set(visibleSpaces.map(space => space.id))
       const intakes = visibleSpaceIds === null ? allIntakes : allIntakes.filter(record => visibleSpaceIds.has(record.spaceId))
       const executions = visibleSpaceIds === null ? allExecutions : allExecutions.filter(record => visibleSpaceIds.has(record.spaceId))
-      let capacitySnapshot = null
-      try { capacitySnapshot = typeof this.capacityService?.backfill?.snapshot === 'function' ? this.capacityService.backfill.snapshot() : null } catch { capacitySnapshot = null }
+      const participations = new Map()
+      if (typeof this.participationStore?.getIssue === 'function') {
+        for (const record of intakes) {
+          const issueKey = `${record.repoKey}#${record.number}`
+          try {
+            const entry = this.participationStore.getIssue(issueKey)
+            if (entry && entry.spaceId === record.spaceId) {
+              participations.set(JSON.stringify([record.spaceId ?? null, issueKey]), entry)
+            }
+          } catch { /* unreadable entry degrades honestly */ }
+        }
+      }
+      const allWorkRecords = typeof this.workRecordStore?.list === 'function' ? this.workRecordStore.list() : []
+      const workRecords = visibleSpaceIds === null ? allWorkRecords : allWorkRecords.filter(item => visibleSpaceIds.has(item?.spaceId))
+      const allReviews = typeof this.reviewStore?.list === 'function' ? this.reviewStore.list() : []
+      const reviews = visibleSpaceIds === null ? allReviews : allReviews.filter(item => visibleSpaceIds.has(item?.spaceId))
+      const allPrs = typeof this.executionPrStore?.list === 'function' ? this.executionPrStore.list() : []
+      const executionPrs = visibleSpaceIds === null ? allPrs : allPrs.filter(item => visibleSpaceIds.has(item?.spaceId))
+      const capacitySnapshot = readCapacitySnapshot(this.capacityService)
+      let seatParticipations = null
+      let seatResourceStore = null
+      let occupancyUnknown = false
+      if (capacitySnapshot === null) {
+        const seatPart = readSeatParticipations(this.participationStore, allIntakes)
+        seatParticipations = seatPart.participations
+        occupancyUnknown = !seatPart.readable
+        if (!occupancyUnknown && this.exclusiveResourceStore) {
+          if (typeof this.exclusiveResourceStore.listActive !== 'function') {
+            occupancyUnknown = true
+          } else {
+            try {
+              const active = this.exclusiveResourceStore.listActive()
+              if (Array.isArray(active)) seatResourceStore = { listActive: () => active }
+              else occupancyUnknown = true
+            } catch {
+              occupancyUnknown = true
+            }
+          }
+        } else if (!occupancyUnknown && this.capacityService?.resources != null) {
+          // Exclusive resources are enabled behind capacityService, so without a readable
+          // resource ledger we cannot prove reported/waiting participants released their holds.
+          const hasIndeterminableHold = !this.participationStore || seatPart.participations.some(issue =>
+            (issue?.assignments ?? []).some(a =>
+              a?.kind === 'participant'
+              && (a.waitState === 'waiting'
+                || ((a.status === 'reported' || a.status === 'waiting') && !hasUnknownResourceWakeReceipt(a)))))
+          if (hasIndeterminableHold) occupancyUnknown = true
+        }
+      }
+      const hasLocalExclusion = typeof this.reviewStore?.hasSession === 'function' || typeof this.adjudicationStore?.hasSession === 'function'
+      const isExcludedSession = typeof this.capacityService?.isExcludedSession === 'function'
+        ? sessionId => this.capacityService.isExcludedSession(sessionId) === true
+        : hasLocalExclusion
+          ? sessionId => this.reviewStore?.hasSession?.(sessionId) === true || this.adjudicationStore?.hasSession?.(sessionId) === true
+          : null
       // Native running state and registered model: presence in agents.list() only
       // proves registration this run, so the board also reads each agent's live
       // status (idle agents are not active members) and its resolved model route.
@@ -586,19 +683,29 @@ export class HiveRemoteService extends TypertRemoteService {
         if (agents && typeof agents.get === 'function' && typeof agents.list === 'function') {
           sessionStates = new Map()
           const seen = new Set()
+          const recordSession = (sessionId) => {
+            if (typeof sessionId !== 'string' || seen.has(sessionId)) return
+            seen.add(sessionId)
+            const agent = agents.get(sessionId)
+            if (!agent) return
+            let model = null
+            try { model = agent.model?.current?.()?.model ?? null } catch { model = null }
+            sessionStates.set(sessionId, { status: agent.status ?? null, model })
+          }
           for (const record of executions) {
             for (const entry of [...(record.sessions ?? []), ...(record.sessionId ? [{ sessionId: record.sessionId }] : [])]) {
-              if (typeof entry?.sessionId !== 'string' || seen.has(entry.sessionId)) continue
-              seen.add(entry.sessionId)
-              const agent = agents.get(entry.sessionId)
-              if (!agent) continue
-              let model = null
-              try { model = agent.model?.current?.()?.model ?? null } catch { model = null }
-              sessionStates.set(entry.sessionId, { status: agent.status ?? null, model })
+              recordSession(entry?.sessionId)
+            }
+          }
+          for (const entry of participations.values()) {
+            for (const assignment of entry.assignments ?? []) {
+              if (assignment?.kind === 'participant') recordSession(assignment.sessionId)
             }
           }
         }
       } catch { sessionStates = null }
+      let pendingItems = []
+      try { pendingItems = buildInboxView(this, intakes, visibleSpaces).pending ?? [] } catch { pendingItems = [] }
       const snapshot = buildBoardSnapshot({
         queueSources: readyQueueSources(this.store, this.intakeStore),
         spaces: visibleSpaces ?? (typeof this.store?.listSpaces === 'function' ? this.store.listSpaces() : []),
@@ -608,6 +715,16 @@ export class HiveRemoteService extends TypertRemoteService {
         sessionStates,
         supervisionStatus: supervisionInfoOf(this),
         seatExecutions: allExecutions,
+        seatParticipations,
+        exclusiveResourceStore: seatResourceStore,
+        isExcludedSession,
+        occupancyUnknown,
+        reviews,
+        executionPrs,
+        pendingItems,
+        participations,
+        workRecords,
+        canActSpace: typeof this.canActSpace === 'function' ? this.canActSpace : null,
       })
       // T43b: a claimed manager session only stays a hand-off target while it is
       // still a member of the space's bound native workspace (#19/#49 registry).
@@ -621,15 +738,21 @@ export class HiveRemoteService extends TypertRemoteService {
           const id = managers.get(space.id)
           if (id && !isSessionArchived(this.registry, id)) space.managerSessionId = id
         }
+        const invalidKeys = new Set()
         for (const row of snapshot.rows) {
           if (!row.manager) continue
           if (managers.get(row.spaceId) !== row.manager.sessionId) {
             row.manager = null
             row.managerUnavailable = true
+            invalidKeys.add(JSON.stringify([row.spaceId ?? null, row.key ?? null]))
           }
+        }
+        for (const todo of snapshot.userTodos ?? []) {
+          if (invalidKeys.has(JSON.stringify([todo.spaceId ?? null, todo.key ?? null]))) { todo.manager = null; todo.managerUnavailable = true }
         }
       } catch {
         for (const row of snapshot.rows) { row.manager = null; row.managerUnavailable = true }
+        for (const todo of snapshot.userTodos ?? []) { todo.manager = null; todo.managerUnavailable = true }
       }
       // Scheduling is independent of queue occupancy and supervision.
       try { snapshot.schedulingPhase = this.lifecycle?.snapshot()?.phase ?? null } catch { snapshot.schedulingPhase = null }
@@ -1123,12 +1246,48 @@ export class HiveRemoteService extends TypertRemoteService {
       if (key === '' || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
         throw new Error('请提供完整仓库键 repoKey 与正整数工单编号。')
       }
-      const intakes = typeof this.intakeStore?.listTakeovers === 'function' ? this.intakeStore.listTakeovers() : []
-      const record = intakes.find(item => item.repoKey === key && item.number === issueNumber)
+      const visibleSpaces = visibleSpacesOf(this)
+      const visibleSpaceIds = visibleSpaces === null ? null : new Set(visibleSpaces.map(space => space.id))
+      const allIntakes = typeof this.intakeStore?.listTakeovers === 'function' ? this.intakeStore.listTakeovers() : []
+      const visibleIntakes = visibleSpaceIds === null ? allIntakes : allIntakes.filter(item => visibleSpaceIds.has(item.spaceId))
+      let record = visibleIntakes.find(item => item.repoKey === key && item.number === issueNumber) ?? null
+      let detailSpaces = visibleSpaces ?? this.store.listSpaces()
+      let detailIntakes = visibleIntakes
+      // Per-key lookup prefers visible spaces; only when no visible match exists
+      // may it read a verifiable archived space without mixing any other space.
+      if (!record && visibleSpaceIds !== null && typeof this.store?.listSpaces === 'function') {
+        const allSpaces = this.store.listSpaces({ includeArchived: true })
+        const archivedSpaces = (Array.isArray(allSpaces) ? allSpaces : []).filter(space =>
+          space && !visibleSpaceIds.has(space.id) && spaceLifecycleOf(space) === 'archived')
+        const archivedSpaceIds = new Set(archivedSpaces.map(space => space.id))
+        const archivedMatch = allIntakes.find(item =>
+          item.repoKey === key && item.number === issueNumber && archivedSpaceIds.has(item.spaceId)) ?? null
+        if (archivedMatch) {
+          record = archivedMatch
+          const matchedSpace = archivedSpaces.find(space => space.id === archivedMatch.spaceId)
+          detailSpaces = matchedSpace ? [matchedSpace] : []
+          detailIntakes = allIntakes.filter(item => item.spaceId === archivedMatch.spaceId)
+        }
+      }
       if (!record) throw new Error(`工单 ${key}#${issueNumber} 尚未被 Hive 接管，没有可呈现的详情。`)
-      const executions = typeof this.executionStore?.list === 'function' ? this.executionStore.list() : []
+      const allExecutions = typeof this.executionStore?.list === 'function' ? this.executionStore.list() : []
+      const hasSpace = typeof record.spaceId === 'string' && record.spaceId.trim() !== ''
+      const executions = hasSpace ? allExecutions.filter(item => item?.spaceId === record.spaceId) : []
       const issueKey = `${key}#${issueNumber}`
-      const execution = executions.find(item => item.issueKey === issueKey) ?? null
+      const execution = executionForSpace(executions, record.spaceId, issueKey)
+      let participation = null
+      if (hasSpace && typeof this.participationStore?.getIssue === 'function') {
+        try {
+          const rawPart = this.participationStore.getIssue(issueKey)
+          if (rawPart && rawPart.spaceId === record.spaceId) participation = rawPart
+        } catch { participation = null }
+      }
+      const rawWorkRecords = hasSpace && typeof this.workRecordStore?.list === 'function'
+        ? this.workRecordStore.list({ spaceId: record.spaceId, issueKey })
+        : []
+      const workRecords = hasSpace
+        ? (Array.isArray(rawWorkRecords) ? rawWorkRecords : []).filter(item => item?.spaceId === record.spaceId && item?.issueKey === issueKey)
+        : []
       // Native members under the CURRENT execution session only: the verified
       // sessionController.list parentSessionId ownership. Failures and absent
       // controllers degrade to no children, never to invented members.
@@ -1153,27 +1312,32 @@ export class HiveRemoteService extends TypertRemoteService {
         sessionIds.push(execution.sessionId)
         for (const entry of execution.sessions ?? []) sessionIds.push(entry?.sessionId)
       }
+      for (const assignment of participation?.assignments ?? []) {
+        if (assignment?.kind === 'participant') sessionIds.push(assignment.sessionId)
+      }
       for (const child of nativeChildren) sessionIds.push(child.sessionId)
-      for (const other of intakes) {
+      for (const other of detailIntakes) {
         if (other.parentKey !== issueKey && `${other.repoKey}#${other.number}` !== (record.parentKey ?? '')) continue
         sessionIds.push(other.mainSessionId, other.takeover?.sessionId)
       }
       const sessionStates = liveSessionStates(this.ctx, sessionIds)
-      const { queueByKey } = boardQueueOf(intakes, executions, readyQueueSources(this.store, this.intakeStore))
+      const { queueByKey } = boardQueueOf(detailIntakes, executions, readyQueueSources(this.store, this.intakeStore))
       const queueEntry = queueByKey.get(issueKey) ?? null
       return buildTaskDetail({
-        spaces: this.store.listSpaces(),
+        spaces: detailSpaces,
         record,
-        intakes,
+        intakes: detailIntakes,
         executions,
         sessionStates,
         nativeChildren,
         queueEntry,
-        executionPrs: typeof this.executionPrStore?.list === 'function' ? this.executionPrStore.list() : [],
-        reviews: typeof this.reviewStore?.list === 'function' ? this.reviewStore.list() : [],
-        integrationMerges: typeof this.mergeStore?.list === 'function' ? this.mergeStore.list() : [],
-        finalCandidates: typeof this.candidateStore?.list === 'function' ? this.candidateStore.list() : [],
-        mainDeliveries: typeof this.mainSettleStore?.list === 'function' ? this.mainSettleStore.list() : [],
+        participation,
+        workRecords,
+        executionPrs: (typeof this.executionPrStore?.list === 'function' ? this.executionPrStore.list() : []).filter(item => item?.spaceId === record.spaceId),
+        reviews: (typeof this.reviewStore?.list === 'function' ? this.reviewStore.list() : []).filter(item => item?.spaceId === record.spaceId),
+        integrationMerges: (typeof this.mergeStore?.list === 'function' ? this.mergeStore.list() : []).filter(item => item?.spaceId === record.spaceId),
+        finalCandidates: (typeof this.candidateStore?.list === 'function' ? this.candidateStore.list() : []).filter(item => item?.spaceId === record.spaceId),
+        mainDeliveries: (typeof this.mainSettleStore?.list === 'function' ? this.mainSettleStore.list() : []).filter(item => item?.spaceId === record.spaceId),
       })
     } catch (error) { throw toRemoteError(error) }
   }
@@ -1228,6 +1392,7 @@ export class HiveRemoteService extends TypertRemoteService {
       return await continueManagedIssue({
         executionStore: this.executionStore,
         intakeStore: this.intakeStore,
+        worktreeStore: this.worktreeStore,
         ...this.nativeServices(),
         repoKey, number, signal,
         afterSettled: async () => {
@@ -1869,6 +2034,6 @@ for (const method of REMOTE_EXPORTS) {
   })
 }
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, capacityService, onboardingStore, modelSettings, supervisionConfig, diagnosisConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, exchange, coalesce, suggestions, scheduling })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, scheduling = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, worktreeStore, capacityService, onboardingStore, modelSettings, supervisionConfig, diagnosisConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, adjudicationStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, participationStore, exclusiveResourceStore, exchange, coalesce, suggestions, scheduling })
 }

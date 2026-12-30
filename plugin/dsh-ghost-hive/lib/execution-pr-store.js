@@ -59,7 +59,7 @@ function validateDocument(document) {
     if (record.integrated !== false) invalid('integrated must stay false')
     if (record.mergeAuthorized !== false) invalid('merge authority must never be granted by PR creation')
     if (!Number.isSafeInteger(record.attempts) || record.attempts < 0) invalid('invalid attempts')
-    if (record.lastWritePhase !== null && record.lastWritePhase !== 'push' && record.lastWritePhase !== 'create') invalid('invalid last write phase')
+    if (record.lastWritePhase !== null && record.lastWritePhase !== 'push' && record.lastWritePhase !== 'create' && record.lastWritePhase !== 'update') invalid('invalid last write phase')
     if (record.lastError !== null && (typeof record.lastError !== 'object' || !isNonEmptyString(record.lastError.code))) invalid('invalid lastError')
     if (!isNonEmptyString(record.createdAt)) invalid('missing createdAt')
     const key = `${record.executionId}\u0000${record.candidateCommit}`
@@ -92,6 +92,17 @@ export function openExecutionPrStore(filePath) {
     findByExecutionCandidate(executionId, candidateCommit) {
       const record = document.pullRequests.find(item => item.executionId === executionId && item.candidateCommit === candidateCommit)
       return record ? structuredClone(record) : undefined
+    },
+    findBySharedDelivery(spaceId, repoKey, deliveryKey) {
+      if (!isNonEmptyString(deliveryKey)) return undefined
+      const matches = document.pullRequests.filter(item =>
+        item.spaceId === spaceId
+        && item.repoKey === repoKey
+        && item.sharedDelivery?.key === deliveryKey)
+      const created = matches.filter(item => item.status === 'created').at(-1)
+      if (created) return structuredClone(created)
+      const pendingWithPr = matches.filter(item => item.status === 'pending-verification' && item.pr !== null).at(-1)
+      return pendingWithPr ? structuredClone(pendingWithPr) : undefined
     },
     /**
      * Record one pending-verification version before any remote write can land.

@@ -109,7 +109,7 @@ export function buildStandaloneResultInstruction({ record, round, audience, fina
     `审查者会话 ${record.reviewer.sessionId} 独立于原执行会话 ${record.executorSessionId}；本次结果只回传，不改变工单归属、不接替空间主管，也不授予其他仓库操作权。`,
   ]
   if (final && record.status === 'adjudication-required') {
-    lines.push('初审及三轮修复复审均未通过，循环已停止；请由本仓负责人按独立裁定流程处理，不自动重开或放行。')
+    lines.push('含初审连续三次正式不通过（初审及两轮修复复审），循环已停止；请由本仓负责人按独立裁定流程处理，不自动重开或放行。')
   } else if (passed) {
     lines.push('审查通过只放行交付；合入仍须仓库规则与用户针对该固定候选的明确批准。后续交付由本仓负责人管理。')
   } else {

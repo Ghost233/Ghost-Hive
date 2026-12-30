@@ -388,7 +388,7 @@ export function createManagedPollService(options = {}) {
       mainSettleStore: options.mainSettleStore ?? null,
       integrationMergeStore: options.integrationMergeStore ?? null,
     })
-    const factTarget = classifyTarget({ record, current, events, eventsError, accountLogin, closeReceipt })
+    const factTarget = classifyTarget({ record, current, events, eventsError, accountLogin, closeReceipt, intakeRecords: intakeStore.listTakeovers?.() ?? [record] })
     factTarget.observed = observedOf(current, factTarget.close)
     const factFingerprint = fingerprintTargets([factTarget])
     const factItems = factTarget.items ?? []

@@ -1,0 +1,4 @@
+- insert:
+    - id: hive-timeline-isolation-probe
+      name: '@local/hive-timeline-isolation-probe'
+      config: {}

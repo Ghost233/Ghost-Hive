@@ -245,7 +245,10 @@ test('the same candidate review retries its briefing and never resends an accept
   assert.ok(deliveries[0].instruction.includes(scene.requirements.body))
   assert.ok(deliveries[0].instruction.includes(await scene.head()))
   assert.match(deliveries[0].instruction, new RegExp(`只依据受验版本 ${await scene.head()}`))
-  assert.match(deliveries[0].instruction, /hive_submit_review_round.*获准.*hive_record_work.*role=reviewer.*reviewId/)
+  assert.match(deliveries[0].instruction, /scope、uncovered、nextSteps 为字符串数组，basis 为字符串/)
+  assert.match(deliveries[0].instruction, /hive_submit_review_round 会逐轮自动追加脱敏 Issue 评论.*不得再手工复制正式评论/)
+  assert.match(deliveries[0].instruction, /审批待决\/被拒或回执未知时不得重试或重复发帖/)
+  assert.match(deliveries[0].instruction, /hive_record_work（必填 reference、title、summary；另带 role=reviewer、kind=note、node=review、原 reviewId 与 round、evidence: \[\{url, label\?\}\]）/)
   assert.ok(deliveries[0].instruction.includes('HIVE-RESULT {"tool":"hive_submit_review_round","args":'))
   assert.match(deliveries[0].instruction, /reviewId.*axes.*checked.*findings.*tests.*commandDigest/)
   assert.match(deliveries[0].instruction, new RegExp(`git show ${await scene.head()}:<路径>`))
@@ -265,6 +268,38 @@ test('a review cannot pass while an axis is unchecked', async (t) => {
   axes.regression = { checked: false, evidence: '' }
   await assert.rejects(scene.submit(started.record.id, { axes }), (error) => error.code === 'REVIEW_AXES_INCOMPLETE' && /regression/.test(error.message))
   assert.equal(scene.record(started.record.id).rounds.length, 0)
+})
+
+test('initial briefing identifies the pinned candidate and verified plan entries for read-only delegation', async t => {
+  const scene = await makeScene(t)
+  const head = await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
+  const { record } = await scene.start()
+  const commentUrl = id => `${scene.requirements.source}#issuecomment-${id}`
+  const workRecordStore = {
+    list(filter) {
+      assert.deepEqual(filter, { issueKey: record.issueKey, spaceId: record.spaceId })
+      return [
+        { status: 'verified', kind: 'plan', baseline: { comment: { url: commentUrl(1) } } },
+        { status: 'verified', category: 'plan_adjustment', planLinked: true, receipt: { url: commentUrl(2) } },
+        { status: 'unverified', category: 'plan_adjustment', planLinked: true, receipt: { url: commentUrl(3) } },
+        { status: 'verified', category: 'outcome', planLinked: true, receipt: { url: commentUrl(4) } },
+      ]
+    },
+  }
+  await deliverReviewBriefing({
+    reviewStore: scene.reviewStore, workRecordStore, reviewId: record.id,
+    deliver: async ({ sessionId, instruction }) => {
+      for (const cue of [head, scene.base, scene.worktree, scene.requirements.source, scene.requirements.body,
+        commentUrl(1), commentUrl(2), 'hive-reviewer', `hive_read_review（reviewId=${record.id}）`]) {
+        assert.ok(instruction.includes(cue), `briefing missing ${cue}`)
+      }
+      assert.ok(!instruction.includes(commentUrl(3)))
+      assert.ok(!instruction.includes(commentUrl(4)))
+      assert.match(instruction, /subagent 并行委派需求审查和代码审查/)
+      assert.match(instruction, /只有可确认宿主给子会话继承只读权限时才委派/)
+      return { sessionId, outcome: 'accepted' }
+    },
+  })
 })
 
 test('reviewer independence comes from the Host session lineage, not a passed parent id', async (t) => {
@@ -490,7 +525,7 @@ test('findings locate over-restriction, requirement omission, invalid test and r
   assert.deepEqual(first.round.skills, ['code-review'])
   assert.match(first.fixInstruction, /HIVE-REVIEW-FIX/)
   assert.match(first.fixInstruction, /不得修改需求/)
-  assert.match(first.fixInstruction, /round=1\/4 repair=1\/3/)
+  assert.match(first.fixInstruction, /round=1\/3 repair=1\/2/)
 
   const delivered = await scene.deliverFix(started.record.id)
   assert.equal(delivered.fixRequest.sessionId, 'session-executor')
@@ -563,7 +598,7 @@ test('a rewritten candidate outside the original start point is refused on resub
   await assert.rejects(resubmitForReview({ reviewStore: scene.reviewStore, reviewId: started.record.id }), (error) => error.code === 'CANDIDATE_BASE_MISMATCH')
 })
 
-test('the third failed repair re-review stops the loop and no fifth verdict is accepted', async (t) => {
+test('the third failed formal review stops the loop and no fourth verdict is accepted', async (t) => {
   const scene = await makeScene(t)
   await commitFile(scene.worktree, 'feature.js', 'export const value = 0\n', 'feat: candidate')
   const started = await scene.start()
@@ -624,6 +659,69 @@ test('corrupt, duplicated or merge-authorized persisted reviews fail closed', as
   assert.throws(() => openReviewStore(file), /invalid review store/)
 })
 
+test('three consecutive formal failures trigger adjudication even with different findings, while non-formal errors and duplicate receipts do not count', async (t) => {
+  assert.equal(MAX_REPAIR_ROUNDS, 2)
+  assert.equal(MAX_REVIEW_ROUNDS, 3)
+  const scene = await makeScene(t)
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 0\n', 'feat: candidate')
+  const started = await scene.start()
+
+  // Incomplete axes (no formal conclusion) must not count as a failed round.
+  const incompleteAxes = completedAxes()
+  incompleteAxes.regression = { checked: false, evidence: '' }
+  await assert.rejects(
+    scene.submit(started.record.id, { axes: incompleteAxes, findings: [], tests: [{ command: 'node --test' }], nativeTestRuns: [await scene.nativeRun({ exitCode: 0 })] }),
+    error => error.code === 'REVIEW_AXES_INCOMPLETE',
+  )
+  assert.equal(scene.record(started.record.id).rounds.length, 0)
+
+  // Unverified test run (technical/evidence failure) must not count as a failed round.
+  await assert.rejects(
+    scene.submit(started.record.id, { findings: [], tests: [{ command: 'node --test' }], nativeTestRuns: [] }),
+    error => error.code === 'TEST_EVIDENCE_UNVERIFIED',
+  )
+  assert.equal(scene.record(started.record.id).rounds.length, 0)
+
+  // Round 1 (initial): fail with requirement-omission.
+  const r1 = await failingRound(scene, started.record.id, '初审需求遗漏')
+  assert.equal(r1.round.round, 1)
+  assert.equal(r1.remainingRepairRounds, 2)
+  assert.equal(r1.loopStopped, false)
+  // Duplicate submission while awaiting fix must not increment rounds.
+  await assert.rejects(failingRound(scene, started.record.id, '重复回执'), error => error.code === 'REVIEW_NOT_IN_REVIEW')
+  assert.equal(scene.record(started.record.id).rounds.length, 1)
+
+  // Round 2 (repair 1): fail with a DIFFERENT category/finding.
+  await scene.deliverFix(started.record.id, { deliveryId: 'fix-1' })
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'fix: r1')
+  await resubmitForReview({ reviewStore: scene.reviewStore, reviewId: started.record.id })
+  const r2 = await scene.submit(started.record.id, {
+    findings: [{ category: 'regression', summary: '复审出现回归', evidence: '旧用例失败', location: 'feature.js:2' }],
+    tests: [{ command: 'node --test' }],
+    nativeTestRuns: [await scene.nativeRun({ exitCode: 1 })],
+  })
+  assert.equal(r2.round.round, 2)
+  assert.equal(r2.remainingRepairRounds, 1)
+  assert.equal(r2.loopStopped, false)
+
+  // Round 3 (repair 2): fail with yet another DIFFERENT finding -> stops the loop.
+  await scene.deliverFix(started.record.id, { deliveryId: 'fix-2' })
+  await commitFile(scene.worktree, 'feature.js', 'export const value = 2\n', 'fix: r2')
+  await resubmitForReview({ reviewStore: scene.reviewStore, reviewId: started.record.id })
+  const r3 = await scene.submit(started.record.id, {
+    findings: [{ category: 'spec-deviation', summary: '二修仍偏离规格', evidence: '接口参数不一致', location: 'feature.js:3' }],
+    tests: [{ command: 'node --test' }],
+    nativeTestRuns: [await scene.nativeRun({ exitCode: 1 })],
+  })
+  assert.equal(r3.round.round, 3)
+  assert.equal(r3.remainingRepairRounds, 0)
+  assert.equal(r3.loopStopped, true)
+  assert.equal(r3.record.status, 'adjudication-required')
+  assert.equal(r3.adjudication.required, true)
+  assert.equal(r3.record.rounds.length, 3)
+  await assert.rejects(failingRound(scene, started.record.id, '第四轮不应接受'), error => error.code === 'REVIEW_NOT_IN_REVIEW')
+})
+
 test('a fix instruction names the original executor and every located finding', async (t) => {
   const scene = await makeScene(t)
   await commitFile(scene.worktree, 'feature.js', 'export const value = 1\n', 'feat: candidate')
@@ -633,5 +731,6 @@ test('a fix instruction names the original executor and every located finding', 
   assert.match(instruction, /executor=session-executor/)
   assert.match(instruction, /feature\.js:1/)
   assert.match(instruction, /缺少失败路径/)
+  assert.match(instruction, /本轮主审确认的清单修复根因/)
   assert.match(instruction, /审查通过不等于获得合入授权/)
 })

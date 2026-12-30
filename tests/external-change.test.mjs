@@ -307,3 +307,347 @@ test('dependency removal and truncation need confirmation instead of silently ac
   assert.equal(truncated.review.items.some(item => item.kind === 'dependency-truncated'), true)
   fs.rmSync(root, { recursive: true, force: true })
 })
+
+function makeExecutorSplitEntry(ref, parentRef, spaceId, nowIso, { title = '子单 ' + ref.number, replacesKey = null, source = 'executor-authorized-split', parent = undefined, state = 'OPEN', created = true } = {}) {
+  const issue = issueFor(ref, {
+    title,
+    body: '子单正文 ' + ref.number,
+    state,
+    closedAt: state === 'CLOSED' ? nowIso : null,
+    parent: parent === undefined ? { ...parentRef, state: 'OPEN' } : parent,
+    blockedBy: [],
+    blockedByTotal: 0,
+  })
+  return {
+    issue,
+    entry: {
+      ref,
+      issue,
+      inheritedStart: true,
+      created,
+      splitMeta: {
+        source,
+        originTicketKey: parentRef.key,
+        originPlanStepId: 'S4',
+        dedupeKey: 'k-' + ref.number,
+        ...(replacesKey ? { replacesKey } : {}),
+      },
+      item: {
+        key: ref.key,
+        repoKey: ref.repoKey,
+        owner: ref.owner,
+        repo: ref.repo,
+        number: ref.number,
+        title,
+        state,
+        url: ref.url,
+        role: 'child',
+        summary: false,
+        parentKey: parentRef.key,
+        iterationKey: parentRef.key,
+        included: true,
+        dependencies: [],
+        dependenciesMissing: [],
+        dependencyDetails: [],
+        dependencyBlockers: [],
+        artifactRequirements: [],
+        dependencyConditions: [],
+        baseBlockers: [],
+        missing: [],
+        reason: null,
+        queue: { ready: true, readyAt: nowIso, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },
+        relation: 'owner-split',
+        ownerSplit: true,
+        inheritedStart: true,
+        authorization: {
+          source,
+          authorized: true,
+          inheritedStart: true,
+          baselineAt: nowIso,
+          originSessionId: 'exec-1',
+          originSpaceId: spaceId,
+          scope: { rootKey: parentRef.key, parentKey: parentRef.key, repoKey: parentRef.repoKey },
+          ownerSplit: true,
+        },
+        relationAddedAt: nowIso,
+        addedBy: 'alice',
+      },
+    },
+  }
+}
+
+test('registered executor split children and replaced old child are not flagged as external additions (round27 regression)', async () => {
+  const { root, space, intakeStore, listSpaces, workspaceRegistry } = setup()
+  const r12 = parseIssueReference('acme-org/service-alpha#12')
+  const r14 = parseIssueReference('acme-org/service-alpha#14')
+  const r15 = parseIssueReference('acme-org/service-alpha#15')
+  const r16 = parseIssueReference('acme-org/service-alpha#16')
+  const nowIso = '2026-12-29T01:00:00Z'
+  const issues = new Map([[r12.key, issueFor(r12, { body: '## 要构建什么\n主单。', blockedBy: [], blockedByTotal: 0 })]])
+  const readIssue = async ({ ref }) => issues.get(ref.key)
+  await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('接管 acme-org/service-alpha#12 并开工'), reference: 'acme-org/service-alpha#12' })
+
+  const c14 = makeExecutorSplitEntry(r14, r12, space.id, nowIso, { title: 'G3 子项A（将被替换）' })
+  const c15 = makeExecutorSplitEntry(r15, r12, space.id, nowIso, { title: 'G3 子项B（保留）' })
+  issues.set(r14.key, c14.issue)
+  issues.set(r15.key, c15.issue)
+  intakeStore.applyOwnerSplit({ space, rootRef: r12, parentKey: r12.key, entries: [c14.entry, c15.entry], sessionId: 'exec-1', now: nowIso, keepParentExecutable: true })
+
+  const c16 = makeExecutorSplitEntry(r16, r12, space.id, '2026-12-29T01:05:00Z', { title: 'G3 子项C（替代A）', replacesKey: r14.key })
+  issues.set(r16.key, c16.issue)
+  intakeStore.applySplitReplacement({ space, rootRef: r12, parentKey: r12.key, oldRef: r14, newEntry: c16.entry, sessionId: 'exec-1', now: '2026-12-29T01:05:00Z', reason: 'replace A with C' })
+  issues.set(r14.key, issueFor(r14, { title: 'G3 子项A（将被替换）', state: 'CLOSED', closedAt: '2026-12-29T01:05:00Z', parent: { ...r12, state: 'OPEN' }, blockedBy: [], blockedByTotal: 0 }))
+  issues.set(r12.key, issueFor(r12, {
+    body: '## 要构建什么\n主单。',
+    blockedBy: [],
+    blockedByTotal: 0,
+    subIssues: [
+      { ...r14, state: 'CLOSED', title: 'G3 子项A（将被替换）' },
+      { ...r15, state: 'OPEN', title: 'G3 子项B（保留）' },
+      { ...r16, state: 'OPEN', title: 'G3 子项C（替代A）' },
+    ],
+  }))
+
+  const clean = await executeExternalChangeCheck({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('核对 acme-org/service-alpha#12 外部变更'), reference: 'acme-org/service-alpha#12' })
+  assert.equal(clean.review.decision, 'continue', JSON.stringify(clean.review.items))
+  assert.equal(clean.review.items.some(item => item.kind === 'sub-issue-added'), false)
+  assert.equal(clean.heldKeys.length, 0)
+  assert.equal(intakeStore.getTakeover(r12).hold, undefined)
+
+  // Mixed real external child + same-number cross-repo child: only those two are flagged.
+  const ext99 = parseIssueReference('acme-org/service-alpha#99')
+  const cross14 = parseIssueReference('other-org/service-alpha#14')
+  issues.set(r12.key, issueFor(r12, {
+    body: '## 要构建什么\n主单。',
+    blockedBy: [],
+    blockedByTotal: 0,
+    subIssues: [
+      { ...r14, state: 'CLOSED', title: 'G3 子项A（将被替换）' },
+      { ...r15, state: 'OPEN', title: 'G3 子项B（保留）' },
+      { ...r16, state: 'OPEN', title: 'G3 子项C（替代A）' },
+      { ...ext99, state: 'OPEN', title: '外部新增' },
+      { ...cross14, state: 'OPEN', title: '跨仓同号' },
+    ],
+  }))
+  const mixed = await executeExternalChangeCheck({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('核对 acme-org/service-alpha#12 外部变更'), reference: 'acme-org/service-alpha#12' })
+  assert.equal(mixed.review.decision, 'wait-for-confirmation')
+  const addedSummaries = mixed.review.items.filter(item => item.kind === 'sub-issue-added').map(item => item.summary)
+  assert.equal(addedSummaries.length, 2, JSON.stringify(addedSummaries))
+  assert.equal(addedSummaries.some(s => s.includes(ext99.key)), true)
+  assert.equal(addedSummaries.some(s => s.includes(cross14.key)), true)
+  assert.equal(addedSummaries.some(s => s.includes(r14.key) || s.includes(r15.key) || s.includes(r16.key)), false)
+  assert.equal(mixed.heldKeys.includes(r12.key), true)
+
+  // External removal of registered split native sub-issue link is caught.
+  issues.set(r12.key, issueFor(r12, {
+    body: '## 要构建什么\n主单。',
+    blockedBy: [],
+    blockedByTotal: 0,
+    subIssues: [
+      { ...r15, state: 'OPEN', title: 'G3 子项B（保留）' },
+      { ...r16, state: 'OPEN', title: 'G3 子项C（替代A）' },
+    ],
+  }))
+  const unlinked = await executeExternalChangeCheck({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('核对 acme-org/service-alpha#12 外部变更'), reference: 'acme-org/service-alpha#12' })
+  assert.equal(unlinked.review.decision, 'wait-for-confirmation')
+  assert.equal(unlinked.review.items.some(item => item.kind === 'sub-issue-removed' && item.summary.includes(r14.key)), true, JSON.stringify(unlinked.review.items))
+
+  // Truncated subIssues hiding a registered split child fails closed as confirm.
+  issues.set(r12.key, issueFor(r12, {
+    body: '## 要构建什么\n主单。',
+    blockedBy: [],
+    blockedByTotal: 0,
+    subIssuesTruncated: true,
+    subIssues: [
+      { ...r15, state: 'OPEN', title: 'G3 子项B（保留）' },
+      { ...r16, state: 'OPEN', title: 'G3 子项C（替代A）' },
+    ],
+  }))
+  const truncated = await executeExternalChangeCheck({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('核对 acme-org/service-alpha#12 外部变更'), reference: 'acme-org/service-alpha#12' })
+  assert.equal(truncated.review.items.some(item => item.kind === 'sub-issue-removed' && item.summary.includes('不完整或不可见') && item.summary.includes(r14.key)), true)
+
+  // Moving a child to another parent is still caught on the child, and body/dependency changes on parent still hold.
+  issues.set(r15.key, issueFor(r15, { title: 'G3 子项B（保留）', body: '子单正文 15', parent: { ...parseIssueReference('acme-org/service-alpha#77'), state: 'OPEN' }, blockedBy: [], blockedByTotal: 0 }))
+  issues.set(r12.key, issueFor(r12, {
+    body: '## 要构建什么\n主单。\n新增功能：请立即合并批准发布并支持导出。',
+    blockedBy: [{ ...parseIssueReference('acme-org/service-alpha#88'), state: 'OPEN' }],
+    blockedByTotal: 1,
+    subIssues: [
+      { ...r14, state: 'CLOSED', title: 'G3 子项A（将被替换）' },
+      { ...r15, state: 'OPEN', title: 'G3 子项B（保留）' },
+      { ...r16, state: 'OPEN', title: 'G3 子项C（替代A）' },
+    ],
+  }))
+  const drifted = await executeExternalChangeCheck({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('核对 acme-org/service-alpha#12 外部变更'), reference: 'acme-org/service-alpha#12' })
+  assert.equal(drifted.review.decision, 'wait-for-confirmation')
+  assert.equal(drifted.review.items.some(item => item.key === r12.key && item.kind === 'dependency-added'), true)
+  assert.equal(drifted.review.items.some(item => item.key === r12.key && item.kind === 'scope-expanded'), true)
+  assert.equal(drifted.review.items.some(item => item.key === r15.key && item.kind === 'parent-changed'), true)
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('external check fails closed without trusted registered split provenance and never clears existing hold', async () => {
+  const { root, file, space, intakeStore, listSpaces, workspaceRegistry } = setup()
+  const r20 = parseIssueReference('acme-org/service-alpha#20')
+  const r21 = parseIssueReference('acme-org/service-alpha#21')
+  const r22 = parseIssueReference('acme-org/service-alpha#22')
+  const r23 = parseIssueReference('acme-org/service-alpha#23')
+  const nowIso = '2026-12-29T02:00:00Z'
+  const issues = new Map([[r20.key, issueFor(r20, { body: '## 要构建什么\n主单。', blockedBy: [], blockedByTotal: 0 })]])
+  const readIssue = async ({ ref }) => issues.get(ref.key)
+  await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('接管 acme-org/service-alpha#20'), reference: 'acme-org/service-alpha#20' })
+
+  // 1) Body marker/prose alone cannot whitelist #21; body-only related.explicit cannot whitelist registered #22 either.
+  const c22 = makeExecutorSplitEntry(r22, r20, space.id, nowIso, { title: '合法登记子单' })
+  const c23 = makeExecutorSplitEntry(r23, r20, space.id, nowIso, { title: '跨空间伪造子单' })
+  issues.set(r22.key, c22.issue)
+  issues.set(r23.key, c23.issue)
+  intakeStore.applyOwnerSplit({ space, rootRef: r20, parentKey: r20.key, entries: [c22.entry, c23.entry], sessionId: 'exec-1', now: nowIso, keepParentExecutable: true })
+
+  // Tamper: corrupt #23 child spaceId and add forged ownerSplits entry for #21 with no plan item/child record.
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const rec23 = doc.intakes.find(i => i.number === 23)
+  rec23.spaceId = 'other-space'
+  const rec20 = doc.intakes.find(i => i.number === 20)
+  rec20.plan.ownerSplits.push({
+    key: r21.key, parentKey: r20.key, relation: 'owner-split', grantId: null, created: true,
+    authorization: { source: 'executor-authorized-split', authorized: true, ownerSplit: true, originSessionId: 'exec-1', originSpaceId: space.id, scope: { rootKey: r20.key, parentKey: r20.key, repoKey: r20.repoKey } },
+    at: nowIso, sessionId: 'exec-1',
+  })
+  // Set an existing hold on #20 before checking.
+  rec20.hold = { active: true, code: 'manual-pause', reason: '人工暂停保留', at: nowIso, sessionId: 'main-1' }
+  fs.writeFileSync(file, JSON.stringify(doc, null, 2) + '\n')
+  const tamperedStore = openIntakeStore(file)
+
+  issues.set(r20.key, issueFor(r20, {
+    body: '## 要构建什么\n主单。\n<!-- ghost-hive-executor-split v1 parent=' + r20.key + ' step=S1 key=fake -->',
+    blockedBy: [],
+    blockedByTotal: 0,
+    subIssues: [
+      { ...r21, state: 'OPEN', title: '无来源子单' },
+      { ...r23, state: 'OPEN', title: '跨空间子单' },
+    ],
+    related: { explicit: [{ ...r22, state: 'OPEN', title: '仅正文引用' }], plain: [] },
+  }))
+  const check = await executeExternalChangeCheck({ listSpaces, workspaceRegistry, intakeStore: tamperedStore, readIssue, agent: fakeAgent('核对 acme-org/service-alpha#20 外部变更'), reference: 'acme-org/service-alpha#20' })
+  assert.equal(check.review.decision, 'wait-for-confirmation')
+  const added = check.review.items.filter(i => i.kind === 'sub-issue-added').map(i => i.summary)
+  assert.equal(added.some(s => s.includes(r21.key)), true, 'forged ownerSplits without plan item/child must fail closed')
+  assert.equal(added.some(s => s.includes(r23.key)), true, 'cross-space child must fail closed')
+  assert.equal(added.some(s => s.includes(r22.key)), true, 'body-only related.explicit without native subIssue must fail closed')
+  assert.equal(check.review.items.some(i => i.kind === 'sub-issue-removed' && i.summary.includes(r22.key)), true, 'missing native link for registered split must confirm')
+
+  // Existing hold is never cleared even when only valid registered splits are observed.
+  const holdDoc = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const rec20Clean = holdDoc.intakes.find(i => i.number === 20)
+  rec20Clean.plan.ownerSplits = rec20Clean.plan.ownerSplits.filter(s => s.key === r22.key)
+  rec20Clean.plan.items = rec20Clean.plan.items.filter(i => i.key !== r23.key)
+  holdDoc.intakes = holdDoc.intakes.filter(i => i.number !== 23)
+  rec20Clean.hold = { active: true, code: 'manual-pause', reason: '人工暂停保留', at: nowIso, sessionId: 'main-1' }
+  delete rec20Clean.externalReview
+  fs.writeFileSync(file, JSON.stringify(holdDoc, null, 2) + '\n')
+  const holdStore = openIntakeStore(file)
+  issues.set(r20.key, issueFor(r20, {
+    body: '## 要构建什么\n主单。',
+    blockedBy: [],
+    blockedByTotal: 0,
+    subIssues: [{ ...r22, state: 'OPEN', title: '合法登记子单' }],
+  }))
+  const keepHold = await executeExternalChangeCheck({ listSpaces, workspaceRegistry, intakeStore: holdStore, readIssue, agent: fakeAgent('核对 acme-org/service-alpha#20 外部变更'), reference: 'acme-org/service-alpha#20' })
+  assert.equal(keepHold.review.decision, 'continue', JSON.stringify(keepHold.review.items))
+  assert.equal(holdStore.getTakeover(r20).hold?.active, true)
+  assert.equal(holdStore.getTakeover(r20).hold?.code, 'manual-pause')
+  assert.equal(holdStore.getTakeover(r20).hold?.reason, '人工暂停保留')
+  assert.equal(holdStore.getTakeover(r20).startIntent.requested, false)
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('nested intermediate split child is recognized only under its direct parent, and owner-authorized split requires a persisted grant', async () => {
+  const { root, file, space, intakeStore, listSpaces, workspaceRegistry } = setup()
+  const r30 = parseIssueReference('acme-org/service-alpha#30')
+  const r31 = parseIssueReference('acme-org/service-alpha#31')
+  const r32 = parseIssueReference('acme-org/service-alpha#32')
+  const r33 = parseIssueReference('acme-org/service-alpha#33')
+  const r34 = parseIssueReference('acme-org/service-alpha#34')
+  const nowIso = '2026-12-29T03:00:00Z'
+  const issues = new Map([[r30.key, issueFor(r30, { body: '## 要构建什么\n主单。', blockedBy: [], blockedByTotal: 0 })]])
+  const readIssue = async ({ ref }) => issues.get(ref.key)
+  await executeTakeover({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('接管 acme-org/service-alpha#30 并开工'), reference: 'acme-org/service-alpha#30' })
+
+  const c31 = makeExecutorSplitEntry(r31, r30, space.id, nowIso, { title: '一级子单 31' })
+  issues.set(r31.key, c31.issue)
+  intakeStore.applyOwnerSplit({ space, rootRef: r30, parentKey: r30.key, entries: [c31.entry], sessionId: 'exec-1', now: nowIso, keepParentExecutable: true })
+
+  // Nested split: #32 is registered directly under #31 (root is #30).
+  const i32 = issueFor(r32, { title: '二级子单 32', parent: { ...r31, state: 'OPEN' }, blockedBy: [], blockedByTotal: 0 })
+  issues.set(r32.key, i32)
+  intakeStore.applyOwnerSplit({
+    space, rootRef: r30, parentKey: r31.key,
+    entries: [{
+      ref: r32, issue: i32, inheritedStart: true, created: true,
+      splitMeta: { source: 'executor-authorized-split', originTicketKey: r31.key, originPlanStepId: 'S1', dedupeKey: 'k-32' },
+      item: {
+        key: r32.key, repoKey: r32.repoKey, owner: r32.owner, repo: r32.repo, number: r32.number,
+        title: '二级子单 32', state: 'OPEN', url: r32.url, role: 'child', summary: false, parentKey: r31.key, iterationKey: r30.key, included: true,
+        dependencies: [], dependenciesMissing: [], dependencyDetails: [], dependencyBlockers: [],
+        artifactRequirements: [], dependencyConditions: [], baseBlockers: [], missing: [], reason: null,
+        queue: { ready: true, readyAt: nowIso, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },
+        relation: 'owner-split', ownerSplit: true, inheritedStart: true,
+        authorization: { source: 'executor-authorized-split', authorized: true, inheritedStart: true, baselineAt: nowIso, originSessionId: 'exec-1', originSpaceId: space.id, scope: { rootKey: r30.key, parentKey: r31.key, repoKey: r30.repoKey }, ownerSplit: true },
+        relationAddedAt: nowIso, addedBy: 'alice',
+      },
+    }],
+    sessionId: 'exec-1', now: '2026-12-29T03:05:00Z', keepParentExecutable: true,
+  })
+
+  // Owner-authorized split #33 WITH real grant; #34 WITHOUT matching grant (tampered below).
+  const realGrant = {
+    version: 1, id: 'owner-split-grant-30', scope: 'owner-split', source: 'direct-user-turn', sourceTurn: 'current-real-user-message',
+    rootKey: r30.key, grantedForKey: r30.key, repoKey: r30.repoKey, ownerId: 'owner-1', ownerSessionId: 'owner-s1', githubLogin: 'alice',
+    grantedAt: nowIso, sessionId: 'owner-s1', parentRequirementDigest: 'd-30',
+  }
+  const makeOwnerEntry = (ref, grant) => {
+    const issue = issueFor(ref, { title: '负责人拆分 ' + ref.number, parent: { ...r30, state: 'OPEN' }, blockedBy: [], blockedByTotal: 0 })
+    issues.set(ref.key, issue)
+    return {
+      ref, issue, inheritedStart: true, created: true,
+      item: {
+        key: ref.key, repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: ref.number,
+        title: issue.title, state: 'OPEN', url: ref.url, role: 'child', summary: false, parentKey: r30.key, iterationKey: r30.key, included: true,
+        dependencies: [], dependenciesMissing: [], dependencyDetails: [], dependencyBlockers: [],
+        artifactRequirements: [], dependencyConditions: [], baseBlockers: [], missing: [], reason: null,
+        queue: { ready: true, readyAt: nowIso, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },
+        relation: 'owner-split', ownerSplit: true, inheritedStart: true,
+        authorization: { source: 'owner-authorized-split', authorized: true, inheritedStart: true, baselineAt: nowIso, grantedBy: { grantId: grant.id }, scope: { rootKey: r30.key, parentKey: r30.key, repoKey: r30.repoKey }, ownerSplit: true },
+        relationAddedAt: nowIso, addedBy: 'alice',
+      },
+    }
+  }
+  intakeStore.applyOwnerSplit({ space, rootRef: r30, parentKey: r30.key, grant: realGrant, entries: [makeOwnerEntry(r33, realGrant)], sessionId: 'owner-s1', now: nowIso, keepParentExecutable: true })
+  const fakeGrant = { ...realGrant, id: 'owner-split-grant-missing' }
+  const c34 = makeOwnerEntry(r34, fakeGrant)
+  intakeStore.applyOwnerSplit({ space, rootRef: r30, parentKey: r30.key, grant: null, entries: [c34], sessionId: 'owner-s1', now: nowIso, keepParentExecutable: true })
+
+  // #31 correctly recognizes #32; #30 recognizes #31 and #33, but MUST flag #32 (wrong parent) and #34 (missing grant).
+  issues.set(r31.key, issueFor(r31, { title: '一级子单 31', body: '子单正文 31', parent: { ...r30, state: 'OPEN' }, blockedBy: [], blockedByTotal: 0, subIssues: [{ ...r32, state: 'OPEN', title: '二级子单 32' }] }))
+  issues.set(r30.key, issueFor(r30, {
+    body: '## 要构建什么\n主单。',
+    blockedBy: [],
+    blockedByTotal: 0,
+    subIssues: [
+      { ...r31, state: 'OPEN', title: '一级子单 31' },
+      { ...r32, state: 'OPEN', title: '二级子单 32（错挂根单）' },
+      { ...r33, state: 'OPEN', title: '负责人拆分 33' },
+      { ...r34, state: 'OPEN', title: '负责人拆分 34（无授权记录）' },
+    ],
+  }))
+  const res = await executeExternalChangeCheck({ listSpaces, workspaceRegistry, intakeStore, readIssue, agent: fakeAgent('核对 acme-org/service-alpha#30 外部变更'), reference: 'acme-org/service-alpha#30' })
+  assert.equal(res.review.decision, 'wait-for-confirmation')
+  const added = res.review.items.filter(i => i.kind === 'sub-issue-added')
+  assert.equal(added.some(i => i.key === r31.key && i.summary.includes(r32.key)), false, '#32 under its direct parent #31 must be accepted')
+  assert.equal(added.some(i => i.key === r30.key && i.summary.includes(r31.key)), false)
+  assert.equal(added.some(i => i.key === r30.key && i.summary.includes(r33.key)), false, 'owner-authorized split with persisted grant must be accepted')
+  assert.equal(added.some(i => i.key === r30.key && i.summary.includes(r32.key)), true, 'grandchild attached directly to root must be flagged')
+  assert.equal(added.some(i => i.key === r30.key && i.summary.includes(r34.key)), true, 'owner-authorized split without persisted grant must fail closed')
+  fs.rmSync(root, { recursive: true, force: true })
+})

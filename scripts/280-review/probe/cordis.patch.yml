@@ -1,0 +1,3 @@
+- insert:
+    - id: hive-278-review-probe
+      name: "@local/hive-278-review-probe"

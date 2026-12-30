@@ -162,6 +162,15 @@ function validateDocument(document) {
     if (record.hold !== undefined) validateHold(record.hold)
     if (record.closeReceipt !== undefined) validateCloseReceipt(record.closeReceipt)
     if (record.replans !== undefined) validateReplans(record.replans)
+    if (record.worktreeMode !== undefined && record.worktreeMode !== null && record.worktreeMode !== 'worktree' && record.worktreeMode !== 'no-worktree') {
+      throw new Error('dsh-ghost-hive: invalid intake worktree mode')
+    }
+    if (record.workKind !== undefined && record.workKind !== null && !['verification', 'investigation', 'code'].includes(record.workKind)) {
+      throw new Error('dsh-ghost-hive: invalid intake work kind')
+    }
+    if (record.verificationTarget !== undefined && record.verificationTarget !== null && (typeof record.verificationTarget !== 'object' || Array.isArray(record.verificationTarget))) {
+      throw new Error('dsh-ghost-hive: invalid intake verification target')
+    }
     for (const entry of record.activity) {
       if (entry?.id !== undefined && (typeof entry.id !== 'string' || entry.id === '')) {
         throw new Error('dsh-ghost-hive: invalid intake activity id')
@@ -459,6 +468,8 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
           cancelled: true,
           cancelReason: oldItem.cancelReason ?? '用户取消当前迭代范围',
           ...(oldItem.replacementKey ? { replacementKey: oldItem.replacementKey } : {}),
+          ...(oldItem.closeReason ? { closeReason: oldItem.closeReason } : {}),
+          ...(oldItem.countedAsCompleted === false ? { countedAsCompleted: false } : {}),
           scopeHistory: structuredClone(oldItem.scopeHistory ?? []),
           executableScope: 'cancelled',
         }
@@ -643,7 +654,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
   }
 
   /** Upsert one intake into a cloned document. Commit-time main-session invariant applies to every record. */
-  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, startSessionId = sessionId, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null }) {
+  function upsert(next, { space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, startSessionId = sessionId, parentKey = null, directParentKey = null, role = 'root', plan = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null, worktreeMode = null, workKind = null, verificationTarget = null }) {
     const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
     if (claimMainSession && recordedMain && recordedMain !== sessionId) {
       throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
@@ -693,6 +704,21 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
         delete existing.standalone.ownerHandoff
       }
       if (ownerSplitAuthorization) storeOwnerSplitGrant(existing, ownerSplitAuthorization)
+      if (worktreeMode !== null && worktreeMode !== undefined) {
+        if (existing.worktreeMode !== worktreeMode) {
+          existing.worktreeMode = worktreeMode
+          appendActivity(existing, { type: 'worktree-mode-updated', at: now, sessionId, mode: worktreeMode })
+          existing.updatedAt = now
+        }
+        if (workKind !== null && workKind !== undefined) existing.workKind = workKind
+        else if (worktreeMode === 'worktree') existing.workKind = 'code'
+      } else if (workKind !== null && workKind !== undefined) {
+        existing.workKind = workKind
+      }
+      if (verificationTarget !== null && verificationTarget !== undefined) {
+        existing.verificationTarget = structuredClone(verificationTarget)
+        existing.updatedAt = now
+      }
       if (queue) existing.queue = queueSnapshot(queue, existing.queue ?? null, now)
       return { record: structuredClone(existing), created: false, startRecorded }
     }
@@ -726,6 +752,9 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       ...(standalone ? { standalone: { ...structuredClone(standalone), createdAt: now } } : {}),
       ...(snapshot ? { queue: snapshot } : {}),
       ...(origin && typeof origin === 'object' ? { origin: structuredClone(origin) } : {}),
+      ...(worktreeMode !== null && worktreeMode !== undefined ? { worktreeMode } : {}),
+      ...(workKind !== null && workKind !== undefined ? { workKind } : {}),
+      ...(verificationTarget !== null && verificationTarget !== undefined ? { verificationTarget: structuredClone(verificationTarget) } : {}),
       takeover: { state: 'taken-over', takenOverAt: now, sessionId, model },
       startIntent: startRequested
         ? { requested: true, requestedAt: now, sessionId: startSessionId, model, ...(boundSource ? { source: boundSource } : {}) }
@@ -890,11 +919,11 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       commit(next)
       return { changed: true, record: structuredClone(target) }
     },
-    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null }) {
+    takeOver({ space, ref, issue, sessionId, model = null, startRequested = false, startSource = null, queue = null, claimMainSession = true, standalone = null, ownerSplitAuthorization = null, origin = null, worktreeMode = null, workKind = null, verificationTarget = null }) {
       // Synchronous commit-time invariant: once a space's main session is recorded, no other
       // session can overwrite it even when two readIssue calls raced before reaching the store.
       const next = structuredClone(document)
-      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization, origin })
+      const result = upsert(next, { space, ref, issue, sessionId, model, startRequested, startSource, queue, claimMainSession, standalone, ownerSplitAuthorization, origin, worktreeMode, workKind, verificationTarget })
       commit(next)
       return result
     },
@@ -936,7 +965,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       commit(next)
       return { record: structuredClone(target), handoff: structuredClone(normalized) }
     },
-    takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, startSource = null, claimMainSession = true }) {
+    takeOverPlan({ space, rootRef, rootIssue, plan, included, sessionId, model = null, startRequested = false, startSource = null, claimMainSession = true, worktreeMode = null, workKind = null, verificationTarget = null }) {
       if (!claimMainSession && space.multiRepoMode && space.coordinationRepo && repositoryKey(space.coordinationRepo) !== rootRef.repoKey
         && plan.items?.some(item => item.included && item.repoKey !== rootRef.repoKey)) {
         throw new IntakeStoreError('COORDINATION_REQUIRED', '跨仓联动须由协调仓主单接管。')
@@ -952,7 +981,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       }
       const rootItem = plan.items?.find(item => item.key === rootRef.key)
       const rootSummary = rootItem?.summary === true || rootItem?.role === 'summary'
-      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested: startRequested && !rootSummary, startSource, role: 'root', plan, queue: rootItem?.queue ?? null, claimMainSession })
+      const root = upsert(next, { space, ref: rootRef, issue: rootIssue, sessionId, model, startRequested: startRequested && !rootSummary, startSource, role: 'root', plan, queue: rootItem?.queue ?? null, claimMainSession, worktreeMode, workKind, verificationTarget })
       const storedRoot = next.intakes.find(item => item.id === root.record.id)
       const auth = findPlanItem(storedRoot, rootRef.key)?.authorization
       if (auth && startRequested && normalizeStartSource(startSource)) {
@@ -1198,10 +1227,11 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
           return { changed: false, record: structuredClone(record), root: structuredClone(record) }
         }
         const fromRole = record.role ?? (record.directParentKey ? 'child' : 'root')
-        const { worktreeBaseline = null, ...extraEvidence } = evidence
+        const { worktreeBaseline = null, reason: conversionReason = null, ...extraEvidence } = evidence
         const queueBefore = structuredClone(record.queue ?? null)
         record.kindConversion = {
           state: 'summary', from: fromRole, to: 'summary', at, bySessionId: sessionId,
+          ...(conversionReason ? { reason: conversionReason } : {}),
           originalStartRequested: record.startIntent?.requested === true,
           queueBefore, worktreeBaseline: structuredClone(worktreeBaseline),
           evidence: structuredClone(extraEvidence),
@@ -1210,7 +1240,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
         record.queue = { ...(record.queue ?? {}), ready: false, readyAt: null }
         record.startIntent = { ...(record.startIntent ?? {}), requested: false }
         record.updatedAt = at
-        appendActivity(record, { type: 'kind-converted', at, sessionId, from: fromRole, to: 'summary' })
+        appendActivity(record, { type: 'kind-converted', at, sessionId, from: fromRole, to: 'summary', ...(conversionReason ? { reason: conversionReason } : {}) })
 
         for (const docRecord of next.intakes) {
           if (docRecord.spaceId !== space.id || !Array.isArray(docRecord.plan?.items)) continue
@@ -1287,7 +1317,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       const root = next.intakes.find(candidate => candidate.spaceId === space.id && candidate.plan?.items?.some(item => item?.key === targetKey)) ?? record
       return { changed: true, record: structuredClone(record), root: structuredClone(root) }
     },
-    applyOwnerSplit({ space, rootRef, parentKey, grant = null, entries = [], sessionId, model = null, now = null }) {
+    applyOwnerSplit({ space, rootRef, parentKey, grant = null, entries = [], sessionId, model = null, now = null, keepParentExecutable = false }) {
       const next = structuredClone(document)
       const root = findIn(next, rootRef)
       if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 尚未被 Hive 接管。`)
@@ -1308,7 +1338,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
           artifactRequirements: [], dependencyConditions: [], baseBlockers: [...(root.queue?.blockers ?? [])],
           authorization: { source: 'direct-takeover-user-turn', baselineAt: takenAt, createdAt: null, startRequested: root.startIntent?.requested === true || root.kindConversion?.originalStartRequested === true },
           iterationKey: rootRef.key, requirementRevision: 1, requirementDigest: null,
-          executableScope: 'takeover-blocked',
+          executableScope: keepParentExecutable ? (root.startIntent?.requested ? 'executor-split-retained' : 'takeover-blocked') : 'takeover-blocked',
           queue: root.queue ? structuredClone(root.queue) : { ready: false, readyAt: null, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },
         }
         root.plan = {
@@ -1359,7 +1389,7 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
         const storedChild = next.intakes.find(record => record.id === child.record.id)
         const appliedGrantId = entry.item.authorization?.grantedBy?.grantId ?? grant?.id ?? root.plan.ownerSplitAuthorization?.id ?? null
         if (storedChild && !existingRecord) {
-          storedChild.activity.push({ type: 'owner-split-added', at, sessionId, parentKey, rootKey: rootRef.key, grantId: appliedGrantId })
+          storedChild.activity.push({ type: keepParentExecutable ? 'executor-split-added' : 'owner-split-added', at, sessionId, parentKey, rootKey: rootRef.key, grantId: appliedGrantId, ...(entry.splitMeta ? { splitMeta: structuredClone(entry.splitMeta) } : {}) })
         }
         root.plan.ownerSplits = [...(root.plan.ownerSplits ?? []), {
           key: entry.ref.key, parentKey, relation: 'owner-split',
@@ -1371,12 +1401,13 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
           relationAddedAt: entry.item.relationAddedAt ?? at,
           addedBy: entry.item.addedBy ?? null,
           created: entry.created === true,
+          ...(entry.splitMeta ? { splitMeta: structuredClone(entry.splitMeta) } : {}),
           at, sessionId,
         }]
-        added.push({ key: entry.ref.key, title: entry.item.title ?? null, inheritedStart: entry.inheritedStart === true, created: entry.created === true, summary: entry.item.summary === true })
+        added.push({ key: entry.ref.key, title: entry.item.title ?? null, inheritedStart: entry.inheritedStart === true, created: entry.created === true, summary: entry.item.summary === true, ...(entry.splitMeta ? { splitMeta: structuredClone(entry.splitMeta) } : {}) })
         changed = true
       }
-      if ((!parent.summary || parent.role === 'child')) {
+      if (!keepParentExecutable && (!parent.summary || parent.role === 'child')) {
         parent.summary = true
         if (parent.role === 'child') parent.role = 'summary'
         parent.executableScope = 'summary'
@@ -1399,11 +1430,145 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       }
       if (changed) {
         root.plan.generatedAt = at
-        root.activity.push({ type: 'owner-split', at, sessionId, parentKey, added: added.map(entry => entry.key), unchanged: unchanged.map(entry => entry.key), grantId: grant?.id ?? root.plan.ownerSplitAuthorization?.id ?? null })
+        root.activity.push({ type: keepParentExecutable ? 'executor-split' : 'owner-split', at, sessionId, parentKey, keepParentExecutable: keepParentExecutable === true, added: added.map(entry => entry.key), unchanged: unchanged.map(entry => entry.key), grantId: grant?.id ?? root.plan.ownerSplitAuthorization?.id ?? null })
         root.updatedAt = at
       }
       if (changed) commit(next)
       return { root: structuredClone(root), added, unchanged }
+    },
+    /** Atomically replace one split child, rebind downstream dependencies, and keep the parent executable. */
+    applySplitReplacement({ space, rootRef, parentKey, oldRef, newEntry, downstreamKeys = [], preservedOutcomes = [], escalated = false, sessionId, model = null, now = null, reason }) {
+      const next = structuredClone(document)
+      const root = findIn(next, rootRef)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${rootRef.owner}/${rootRef.repo}#${rootRef.number} 尚未被 Hive 接管。`)
+      if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能从空间「${space.name}」替换子单。`)
+      if (!root.plan || !Array.isArray(root.plan.items)) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划，无法记录子单替换。`)
+      const oldItem = findPlanItem(root, oldRef.key)
+      if (!oldItem) throw new IntakeStoreError('SPLIT_REPLACE_TARGET_NOT_FOUND', `执行计划中找不到待替换子单：${oldRef.key}`)
+      if (oldItem.cancelled === true && oldItem.replacementKey === newEntry.ref.key) {
+        return { changed: false, alreadyReplaced: true, root: structuredClone(root), oldKey: oldRef.key, newKey: newEntry.ref.key, reboundDownstream: [] }
+      }
+      if (oldItem.cancelled === true && oldItem.replacementKey && oldItem.replacementKey !== newEntry.ref.key) {
+        throw new IntakeStoreError('SPLIT_REPLACE_ALREADY_REPLACED', `${oldRef.key} 已被其他子单（${oldItem.replacementKey}）替换。`)
+      }
+      const at = now ?? new Date().toISOString()
+      const adjustmentId = 'split-replace-' + newActivityId()
+      const rootAuth = findPlanItem(root, rootRef.key)?.authorization
+      const origin = rootAuth?.startSource ? { sessionId: rootAuth.sessionId, source: rootAuth.startSource } : root.startIntent
+
+      // 1. Add replacement child into root.plan.items + child intake record if not already included.
+      let newItem = findPlanItem(root, newEntry.ref.key)
+      if (!newItem || !newItem.included || newItem.cancelled === true) {
+        const existingRec = findIn(next, newEntry.ref)
+        if (existingRec && existingRec.spaceId !== space.id) {
+          throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `替代子单 ${newEntry.ref.key} 已由空间「${existingRec.spaceName}」接管。`)
+        }
+        if (existingRec && (existingRec.plan || existingRec.role === 'root' || (existingRec.parentKey && existingRec.parentKey !== rootRef.key))) {
+          throw new IntakeStoreError('TICKET_OWNERSHIP_CONFLICT', `替代子单 ${newEntry.ref.key} 已有独立归属。`)
+        }
+        const createdItem = structuredClone({
+          ...newEntry.item,
+          iterationKey: rootRef.key,
+          parentKey,
+          relation: 'owner-split',
+          ownerSplit: true,
+          replacesKey: oldRef.key,
+          inheritedStart: newEntry.inheritedStart === true,
+          requirementRevision: Number.isSafeInteger(newEntry.item.requirementRevision) ? newEntry.item.requirementRevision : 1,
+          requirementDigest: newEntry.item.requirementDigest ?? null,
+        })
+        if (newItem) {
+          Object.assign(newItem, createdItem, { included: true, cancelled: false })
+          delete newItem.cancelReason
+          delete newItem.replacementKey
+          delete newItem.closeReason
+          delete newItem.countedAsCompleted
+          if (newItem.executableScope === 'cancelled') delete newItem.executableScope
+        }
+        else { root.plan.items.push(createdItem); newItem = createdItem }
+        const child = upsert(next, {
+          space, ref: newEntry.ref, issue: newEntry.issue, sessionId, model,
+          startRequested: newEntry.inheritedStart === true && newEntry.item.summary !== true,
+          startSource: origin?.source, startSessionId: origin?.sessionId ?? null,
+          parentKey: rootRef.key, directParentKey: parentKey,
+          role: 'child', queue: newEntry.item.queue ?? null, claimMainSession: false,
+        })
+        const storedChild = next.intakes.find(record => record.id === child.record.id)
+        if (storedChild) {
+          storedChild.activity.push({ type: 'split-replacement-added', at, sessionId, parentKey, rootKey: rootRef.key, replacesKey: oldRef.key, preservedOutcomes: structuredClone(preservedOutcomes), ...(newEntry.splitMeta ? { splitMeta: structuredClone(newEntry.splitMeta) } : {}) })
+        }
+        root.plan.ownerSplits = [...(root.plan.ownerSplits ?? []), {
+          key: newEntry.ref.key, parentKey, relation: 'owner-split',
+          title: newEntry.item.title ?? null,
+          authorization: structuredClone(newEntry.item.authorization ?? null),
+          grantId: null,
+          inheritedStart: newEntry.inheritedStart === true,
+          createdAt: newEntry.issue?.createdAt ?? null,
+          relationAddedAt: at,
+          addedBy: newEntry.item.addedBy ?? null,
+          created: newEntry.created === true,
+          replacesKey: oldRef.key,
+          ...(newEntry.splitMeta ? { splitMeta: structuredClone(newEntry.splitMeta) } : {}),
+          at, sessionId,
+        }]
+      }
+
+      // 2. Rebind downstream dependencies (never falsely mark ready while waiting on the replacement).
+      const reboundDownstream = []
+      const targetDownstream = new Set(downstreamKeys)
+      for (const item of root.plan.items) {
+        if (!item?.key || item.key === oldRef.key || item.key === newEntry.ref.key) continue
+        const hasOldDep = Array.isArray(item.dependencies) && item.dependencies.includes(oldRef.key)
+        const hasOldBlocker = Array.isArray(item.queue?.blockers) && item.queue.blockers.includes(oldRef.key)
+        if (!hasOldDep && !hasOldBlocker && !targetDownstream.has(item.key)) continue
+        const nextDeps = [...new Set([...(Array.isArray(item.dependencies) ? item.dependencies : []).filter(k => k !== oldRef.key), newEntry.ref.key])]
+        const nextBlockers = [...new Set([...(Array.isArray(item.queue?.blockers) ? item.queue.blockers : []).filter(k => k !== oldRef.key), newEntry.ref.key])]
+        const nextDetails = [
+          ...(Array.isArray(item.dependencyDetails) ? item.dependencyDetails.filter(d => d?.key !== oldRef.key && d?.key !== newEntry.ref.key) : []),
+          { key: newEntry.ref.key },
+        ]
+        item.dependencies = nextDeps
+        item.dependencyBlockers = nextDeps
+        item.dependencyDetails = nextDetails
+        item.queue = { ...(item.queue ?? {}), ready: false, readyAt: null, blockers: nextBlockers }
+        if (item.executableScope === 'ready') item.executableScope = 'takeover-blocked'
+        item.scopeHistory = [...(item.scopeHistory ?? []), { at, action: 'rebind-dependency', sessionId, adjustmentId, from: oldRef.key, to: newEntry.ref.key, reason }]
+        const dRecord = item.repoKey && Number.isSafeInteger(item.number) ? findIn(next, { repoKey: item.repoKey, number: item.number }) : null
+        if (dRecord && dRecord.id !== root.id) {
+          dRecord.queue = { ...(dRecord.queue ?? {}), ready: false, readyAt: null, blockers: [...new Set([...(Array.isArray(dRecord.queue?.blockers) ? dRecord.queue.blockers : []).filter(k => k !== oldRef.key), newEntry.ref.key])] }
+          dRecord.activity.push({ type: 'dependency-rebound', at, sessionId, from: oldRef.key, to: newEntry.ref.key, reason, id: newActivityId() })
+          dRecord.updatedAt = at
+        }
+        reboundDownstream.push(item.key)
+      }
+
+      // 3. Cancel old plan item & mark NOT_PLANNED / not counted as completed.
+      cancelPlanItem(root, { ref: oldRef, adjustmentId, now: at, sessionId, reason, replacementKey: newEntry.ref.key })
+      oldItem.closeReason = 'NOT_PLANNED'
+      oldItem.countedAsCompleted = false
+      const oldRecord = findIn(next, oldRef)
+      if (oldRecord && oldRecord.id !== root.id) {
+        oldRecord.scope = { state: 'cancelled', cancelledAt: at, adjustmentId, reason, replacementKey: newEntry.ref.key, closeReason: 'NOT_PLANNED', countedAsCompleted: false }
+        oldRecord.queue = { ...(oldRecord.queue ?? {}), ready: false, readyAt: null, blockers: [...new Set([...(oldRecord.queue?.blockers ?? []), 'replaced-by:' + newEntry.ref.key])] }
+        oldRecord.activity.push({ type: 'split-child-replaced', at, sessionId, adjustmentId, reason, replacementKey: newEntry.ref.key, closeReason: 'NOT_PLANNED', countedAsCompleted: false, preservedOutcomes: structuredClone(preservedOutcomes), id: newActivityId() })
+        oldRecord.updatedAt = at
+      }
+      if (Array.isArray(root.plan.ownerSplits)) {
+        for (const split of root.plan.ownerSplits) {
+          if (split?.key === oldRef.key) {
+            split.replacementKey = newEntry.ref.key
+            split.replacedAt = at
+            split.replaceReason = reason
+            split.closeReason = 'NOT_PLANNED'
+            split.countedAsCompleted = false
+          }
+        }
+      }
+      root.plan.generatedAt = at
+      root.activity.push({ type: escalated ? 'owner-split-replaced' : 'executor-split-replaced', at, sessionId, parentKey, oldKey: oldRef.key, newKey: newEntry.ref.key, reboundDownstream, preservedOutcomes: structuredClone(preservedOutcomes), closeReason: 'NOT_PLANNED', countedAsCompleted: false, keepParentExecutable: true, reason, id: newActivityId() })
+      root.updatedAt = at
+      commit(next)
+      return { changed: true, alreadyReplaced: false, root: structuredClone(root), oldKey: oldRef.key, newKey: newEntry.ref.key, reboundDownstream }
     },
     /**
      * Apply explicit append/modify/cancel changes to one iteration in a single atomic commit.

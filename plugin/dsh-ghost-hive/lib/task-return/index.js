@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto'
 import { parseWorkReference } from '../github-issue.js'
 import { spaceLifecycleOf } from '../store.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
+import { evaluateVerificationEvidence, verificationNoticeLines, verificationKindLabel } from '../no-worktree.js'
+import { reuseBadgeText } from '../verification-reuse.js'
 
 export const TASK_RETURN_NOTICE_KIND = 'hive-status'
 
@@ -84,7 +86,7 @@ function managerSessionFor(store, intakeStore, spaceId, fallback = null) {
  * consultations stay in `consult`'s own ledger; major anomalies and pending
  * decisions stay on `reminders.js`'s existing lanes. Tool logs are never read here.
  */
-export function createTaskReturnService({ stateDir, store, intakeStore, executionStore = null, consult = null, lifecycle = null, ctx = null }) {
+export function createTaskReturnService({ stateDir, store, intakeStore, executionStore = null, consult = null, lifecycle = null, ctx = null, sessionController = null, artifactRoots = null, outputRoot = null }) {
   const filePath = path.join(stateDir, 'task-return.json')
   let doc = readDocument(filePath)
 
@@ -190,7 +192,11 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
         const issueKey = item.repoKey + '#' + item.number
         const receipt = doc.byIssue[issueKey]
         return matchesAssignment(receipt, assignmentOf(item))
-          ? { issueKey, title: item.title, status: 'returned', summary: receipt.summary, evidence: [...receipt.evidence], recipientSessionId: receipt.recipientSessionId, route: receipt.route, returnedAt: receipt.at }
+          ? {
+              issueKey, title: item.title, status: 'returned', summary: receipt.summary, evidence: [...receipt.evidence],
+              recipientSessionId: receipt.recipientSessionId, route: receipt.route, returnedAt: receipt.at,
+              ...(receipt.verification ? { verification: structuredClone(receipt.verification) } : {}),
+            }
           : { issueKey, title: item.title, status: 'pending' }
       })
     const returnedCount = items.filter(item => item.status === 'returned').length
@@ -211,6 +217,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       '[Hive 正式回传] ' + receipt.issueKey + '（' + receipt.title + '）',
       '来源会话：' + receipt.sourceSessionId + '（' + receipt.sourceKind + '）',
       '接收方：' + receipt.recipientSessionId + '（' + (receipt.route === 'requester' ? '任务发起方' : '空间主管') + '）',
+      ...verificationNoticeLines(receipt.verification),
       '结果：' + receipt.summary,
       '证据入口：',
       ...receipt.evidence.map(entry => '- ' + entry),
@@ -221,7 +228,15 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     const lines = batch.items.map((item, index) => {
       if (item.status !== 'returned') return (index + 1) + '. ' + item.issueKey + '（待回传）'
       const who = item.route === 'requester' ? '发起方 ' + item.recipientSessionId : '主管 ' + item.recipientSessionId
-      return (index + 1) + '. ' + item.issueKey + ' → ' + who + '：' + item.summary + '（证据：' + item.evidence.join('、') + '）'
+      const v = item.verification
+      const vTag = v
+        ? ' [' + verificationKindLabel(v.verificationKind)
+          + (v.versionStatus === 'known' ? ' · ' + [v.target?.version, v.target?.commit?.slice(0, 8)].filter(Boolean).join('/') : ' · 结论受限：版本不明')
+          + (v.reuse ? ' · ' + reuseBadgeText(v.reuse) : '')
+          + (v.versionStatus === 'known' && v.conclusionLimited ? ' · 结论受限' : '')
+          + ']'
+        : ''
+      return (index + 1) + '. ' + item.issueKey + ' → ' + who + vTag + '：' + item.summary + '（证据：' + item.evidence.join('、') + '）'
     })
     return [
       '[Hive 批次汇总] 空间「' + batch.spaceName + '」正式任务进度 ' + batch.returnedCount + '/' + batch.totalManaged + '（已回传 ' + batch.returnedCount + '，待回传 ' + batch.pendingCount + '）',
@@ -269,6 +284,21 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     const fromSessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
     assertCallerAuthorized({ space, intake, recipientSessionId: recipient.sessionId, fromSessionId, agent: input.agent, isSubagent: input.isSubagent })
     checkAssignment(intake)
+    const execution = executionStore?.getByIssue?.(intake.repoKey, intake.number) ?? null
+    const verification = await evaluateVerificationEvidence({
+      input: input.verification,
+      execution,
+      executionStore,
+      intake,
+      space,
+      sessionId: fromSessionId,
+      sessionController: sessionController ?? ctx?.sessionController ?? null,
+      lookupPriorReceipt: id => (doc.receipts[id] ? structuredClone(doc.receipts[id]) : null),
+      stateDir,
+      artifactRoots,
+      outputRoot,
+      createError: (code, message) => new TaskReturnError(code, message),
+    })
     const notify = async (sessionId, noticeId, text, batch = false) => {
       const beforeInject = () => {
         if (epoch !== version) throw new TaskReturnError('CLEARED', '回传数据已清除。')
@@ -299,8 +329,9 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     if (existingByReceipt && !existing) throw new TaskReturnError('RECEIPT_CONFLICT', '历史回执与当前工单登记不一致。')
     if (existing) {
       if (existing.pendingNotice && (existing.sourceSessionId !== fromSessionId || existing.summary !== summary
-        || existing.receiptId !== receiptId || !isDeepStrictEqual(existing.evidence, cleanEvidence))) {
-        throw new TaskReturnError('RECEIPT_CONFLICT', '待回传的来源、摘要或证据与原收件不一致。')
+        || existing.receiptId !== receiptId || !isDeepStrictEqual(existing.evidence, cleanEvidence)
+        || !isDeepStrictEqual(existing.verification ?? null, verification ?? null))) {
+        throw new TaskReturnError('RECEIPT_CONFLICT', '待回传的来源、摘要、证据或验证记录与原收件不一致。')
       }
       const batch = batchSummary(intake.spaceId)
       let batchDelivered = Boolean(existing.batchNoticeId)
@@ -346,7 +377,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
 
     const noticeId = 'tr-item-' + shortHash(receiptId + ':' + issueKey)
     const noticeText = itemNoticeText({
-      issueKey, title: intake.title, summary, evidence: cleanEvidence,
+      issueKey, title: intake.title, summary, evidence: cleanEvidence, verification,
       sourceSessionId: fromSessionId, sourceKind: 'formal-task-result', recipientSessionId: recipient.sessionId, route: recipient.route,
     })
     if (!paused && typeof consult?.injectStatus !== 'function') {
@@ -364,6 +395,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       recipientSessionId: recipient.sessionId, route: recipient.route,
       noticeId, at: now,
       intakeId, executionId, deliveryId,
+      ...(verification ? { verification } : {}),
       ...(paused ? { pendingNotice: true } : {}),
     }
     const next = structuredClone(doc)
@@ -462,6 +494,11 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     },
     async listReturns({ spaceId = null } = {}) {
       return Object.values(doc.receipts).filter(item => !spaceId || item.spaceId === spaceId).map(item => structuredClone(item))
+    },
+    getReceipt(receiptId) {
+      if (!nonEmptyString(receiptId)) return null
+      const found = doc.receipts[receiptId.trim()]
+      return found ? structuredClone(found) : null
     },
     clearAll() {
       epoch += 1

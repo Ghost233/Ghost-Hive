@@ -446,7 +446,8 @@ test('taskDetail derives one managed issue read-only, lists native children of t
       { sessionId: 's-child', parentSessionId: 's-exec', running: true, origin: 'side' },
       { sessionId: 's-other-child', parentSessionId: 's-other', running: true, origin: 'side' },
     ] }) }
-    const ctxWithStores = { ...ctx, intakeStore, executionStore, ctx: { get: name => (name === 'sessionController' ? sessionController : undefined) } }
+    const visibleStore = { ...ctx.store, listSpaces: () => [{ id: 'space-x', name: 'X 空间', multiRepoMode: false, repo: { workspaceId: 'ws-x', repoName: 'service-alpha' } }] }
+    const ctxWithStores = { ...ctx, store: visibleStore, intakeStore, executionStore, ctx: { get: name => (name === 'sessionController' ? sessionController : undefined) } }
     const detail = await HiveRemoteService.prototype.taskDetail.call(ctxWithStores, 'github.com/acme-org/service-alpha', 18)
     assert.equal(detail.key, 'github.com/acme-org/service-alpha#18')
     assert.equal(detail.requirement.excerpt, '正文摘录')

@@ -382,23 +382,18 @@ test('after takeover, reaching four total failed rounds still triggers independe
   assert.match(autoSent[0].instruction, /问题 1/)
   assert.match(autoSent[0].instruction, /问题 2/)
 
-  const r3 = await scene.failRound(scene.reviewId, 'session-reviewer-2', commit3, 3, '问题 3')
-  assert.equal(r3.round.round, 3)
-  assert.equal(r3.record.status, 'fix-requested')
-  const { nextCommit: commit4 } = await scene.requestAndCommitFix(scene.reviewId, 'session-reviewer-2', 3, 'export const v = 4\n', 'fix: v4')
-
   let loopStoppedCalled = 0
-  const r4 = await submitReviewRound({
+  const r3 = await submitReviewRound({
     reviewStore: scene.reviewStore, reviewId: scene.reviewId, reviewerSessionId: 'session-reviewer-2',
     axes: completedAxes(),
-    findings: [{ category: 'regression', summary: '问题 4', evidence: `候选 ${commit4} 仍失败`, location: 'feature.js:1' }],
+    findings: [{ category: 'regression', summary: '问题 3', evidence: `候选 ${commit3} 仍失败`, location: 'feature.js:1' }],
     tests: [{ command: 'node --test' }],
-    nativeTestRuns: [scene.makeNativeTest(commit4, 4, 'node --test', 1)],
+    nativeTestRuns: [scene.makeNativeTest(commit3, 3, 'node --test', 1)],
     onLoopStopped: async () => { loopStoppedCalled += 1 },
   })
-  assert.equal(r4.round.round, MAX_REVIEW_ROUNDS)
-  assert.equal(r4.loopStopped, true)
-  assert.equal(r4.record.status, 'adjudication-required')
+  assert.equal(r3.round.round, MAX_REVIEW_ROUNDS)
+  assert.equal(r3.loopStopped, true)
+  assert.equal(r3.record.status, 'adjudication-required')
   assert.equal(loopStoppedCalled, 1)
 
   for (const bad of ['session-reviewer-1', 'session-reviewer-2', 'session-exec-1']) {
@@ -672,4 +667,244 @@ test('R1: inspectReviewerAvailability reports deleted when old reviewer is absen
   assert.equal(scene.reviewStore.getById(scene.reviewId).reviewerTransfers, undefined)
   // Restore row to keep cleanup coherent for t.after.
   scene.rows.splice(index, 0, removed)
+})
+
+test('task-212: replaceReviewer recognizes native workspaceRegistry.archivedSessionIds while keeping healthy/wrong-id/missing-evidence/archived-successor guards', async (t) => {
+  const scene = await makeScene(t)
+  await scene.failRound(scene.reviewId, 'session-reviewer-1', scene.commit1, 1, '首轮发现缺陷')
+  const { nextCommit } = await scene.requestAndCommitFix(scene.reviewId, 'session-reviewer-1', 1, 'export const v = 2\n', 'fix: v2')
+  assert.ok(nextCommit)
+
+  const oldRow = scene.rows.find(r => r.sessionId === 'session-reviewer-1')
+  oldRow.title = '审查者一号'
+  oldRow.displayName = 'reviewer-alpha'
+  const oldLive = scene.liveSessions.get('session-reviewer-1')
+  oldLive.archived = false
+  oldLive.closed = false
+  oldLive.disposed = false
+  scene.permissions.set('session-reviewer-1', 'read-only')
+
+  const nextRow = scene.rows.find(r => r.sessionId === 'session-reviewer-2')
+  nextRow.title = '审查者二号'
+  const nextLive = scene.liveSessions.get('session-reviewer-2')
+  nextLive.archived = false
+  nextLive.closed = false
+
+  const callReplace = (workspaceRegistry, reviewerId = 'session-reviewer-2') => replaceReviewer({
+    space: scene.space,
+    intake: scene.intake,
+    executionStore: scene.executionStore,
+    reviewStore: scene.reviewStore,
+    sessionController: scene.sessionController,
+    liveSessions: scene.liveSessions,
+    workspaceRegistry,
+    setPermission: scene.setPermission,
+    getPermission: scene.getPermission,
+    modelForRole: scene.modelForRole,
+    reviewId: scene.reviewId,
+    reviewer: { sessionId: reviewerId, workspacePath: scene.worktree },
+  })
+
+  // Missing / unreadable registry evidence never proves archival.
+  for (const registry of [
+    null,
+    undefined,
+    {},
+    { archivedSessionIds: null },
+    { archivedSessionIds: 'session-reviewer-1' },
+    { get archivedSessionIds() { throw new Error('registry unavailable') } },
+  ]) {
+    await assert.rejects(() => callReplace(registry), err => err.code === 'REVIEWER_STILL_ACTIVE')
+  }
+
+  // Healthy reviewer with same-name / prefix wrong IDs in archivedSessionIds stays protected.
+  const wrongIdsRegistry = { archivedSessionIds: ['session-reviewer-1-copy', 'session-reviewer-10', '审查者一号', 'reviewer-alpha'] }
+  await assert.rejects(() => callReplace(wrongIdsRegistry), err => err.code === 'REVIEWER_STILL_ACTIVE')
+
+  // Archived exact ID in Array (real #282 shape: listed, liveArchived=false, liveClosed=false, read-only).
+  const archivedBothRegistry = { archivedSessionIds: ['session-reviewer-1', 'session-reviewer-2'] }
+  const avail = await inspectReviewerAvailability({
+    record: scene.reviewStore.getById(scene.reviewId),
+    sessionController: scene.sessionController,
+    liveSessions: scene.liveSessions,
+    getPermission: scene.getPermission,
+    workspaceRegistry: archivedBothRegistry,
+  })
+  assert.equal(avail.unavailable, true)
+  assert.equal(avail.reason, 'unavailable')
+  assert.match(avail.detail, /归档/)
+
+  // Archived replacement candidate MUST be rejected without mutating permission/model/transfer.
+  await assert.rejects(
+    () => callReplace(archivedBothRegistry, 'session-reviewer-2'),
+    err => err.code === 'REVIEWER_SESSION_UNAVAILABLE' && /归档/.test(err.message),
+  )
+  assert.equal(scene.permissions.get('session-reviewer-2') ?? null, null)
+  assert.equal(scene.modelSelections.get('session-reviewer-2') ?? null, null)
+  assert.equal(scene.reviewStore.getById(scene.reviewId).reviewer.sessionId, 'session-reviewer-1')
+  assert.equal(scene.reviewStore.getById(scene.reviewId).reviewerTransfers, undefined)
+
+  // Healthy successor takes over when original reviewer is archived via Set or Array.
+  const originalRounds = scene.reviewStore.getById(scene.reviewId).rounds.length
+  const replaced = await callReplace({ archivedSessionIds: new Set(['session-reviewer-1']) }, 'session-reviewer-2')
+  assert.equal(replaced.changed, true)
+  assert.equal(replaced.record.id, scene.reviewId)
+  assert.equal(replaced.record.reviewer.sessionId, 'session-reviewer-2')
+  assert.equal(replaced.record.rounds.length, originalRounds)
+  assert.equal(replaced.record.reviewerTransfers.length, 1)
+  assert.equal(replaced.record.reviewerTransfers[0].fromSessionId, 'session-reviewer-1')
+  assert.equal(replaced.record.reviewerTransfers[0].toSessionId, 'session-reviewer-2')
+  assert.equal(scene.permissions.get('session-reviewer-2'), 'read-only')
+  assert.equal(scene.modelSelections.get('session-reviewer-2')?.model, 'review-latest-v2')
+})
+
+test('task-212: real apply() hive_replace_reviewer passes workspaceRegistry.archivedSessionIds for #282 shape and blocks archived successor', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-r282-entry-'))
+  const repo = path.join(root, 'repo')
+  fs.mkdirSync(repo, { recursive: true })
+  await git(repo, ['init', '-b', 'dev'])
+  await git(repo, ['config', 'user.email', 'test@example.com'])
+  await git(repo, ['config', 'user.name', 'Test'])
+  await git(repo, ['remote', 'add', 'origin', 'https://github.com/acme-org/service.git'])
+  const baseCommit = await commitFile(repo, 'base.txt', 'base\n', 'base')
+  const worktree = path.join(root, 'wt')
+  await git(repo, ['worktree', 'add', '-b', BRANCH, worktree, baseCommit])
+  const commit1 = await commitFile(worktree, 'feature.js', 'export const v = 1\n', 'feat: v1')
+  const stateDir = path.join(root, 'state')
+  fs.mkdirSync(stateDir, { recursive: true })
+  const spaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))
+  const createdSpace = spaceStore.createSpace({ name: 'Alpha 空间' })
+  const boundSpace = spaceStore.bindWorkspace({
+    spaceId: createdSpace.id,
+    workspace: { id: 'ws-1', path: worktree, title: 'service' },
+    repoFacts: {
+      remote: { name: 'origin', url: 'https://github.com/acme-org/service.git', host: 'github.com', owner: 'acme-org', repo: 'service' },
+      account: { status: 'verified', login: 'alice', host: 'github.com' },
+      devBranch: { name: 'dev', source: 'local', ref: 'refs/heads/dev', remote: null },
+    },
+  })
+  const intakeStore = openIntakeStore(path.join(stateDir, 'intakes.json'))
+  const ref = { repoKey: 'github.com/acme-org/service', host: 'github.com', owner: 'acme-org', repo: 'service', number: 282 }
+  const { record: intake } = intakeStore.takeOver({
+    space: boundSpace, ref, sessionId: 'session-main-1', startRequested: true,
+    issue: { url: 'https://github.com/acme-org/service/issues/282', title: '原生归档交接', state: 'OPEN', labels: [], bodyExcerpt: '验证 archivedSessionIds 接任', bodyTruncated: false, updatedAt: '2026-12-26T00:00:00.000Z' },
+  })
+  const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+  const slot = { slotId: 'slot-1', status: 'granted', spaceId: boundSpace.id, issueKey: 'github.com/acme-org/service#282', resources: [] }
+  const acquired = executionStore.acquireSeat({ space: boundSpace, intake, slot })
+  const executionId = acquired.record.id
+  executionStore.update(executionId, next => {
+    next.worktreeId = 'wt-1'; next.worktreePath = worktree; next.branch = BRANCH; next.baseCommit = baseCommit
+    next.status = 'settled'; next.sessionId = 'session-exec-1'; next.originalSessionId = 'session-exec-1'
+    next.sessions = [{ sessionId: 'session-exec-1', openedAt: '2026-12-26T00:01:00.000Z', reason: 'initial', replaces: null, verifiedAt: '2026-12-26T00:01:01.000Z', workspaceId: 'ws-1' }]
+  })
+  executionStore.releaseSeat(executionId, { reason: 'settled:latest-root-turn-ended' })
+  const reviewStore = openReviewStore(path.join(stateDir, 'reviews.json'))
+  const realWorktree = fs.realpathSync(worktree)
+  const review = reviewStore.start({
+    space: boundSpace, intake, executionId, executorSessionId: 'session-exec-1',
+    worktreePath: realWorktree, branch: BRANCH, baseCommit,
+    requirements: { source: 'https://github.com/acme-org/service/issues/282', title: intake.title, body: '验证 archivedSessionIds 接任' },
+    reviewer: { sessionId: 'session-reviewer-1' }, candidateCommit: commit1,
+  })
+  const rows = [
+    { sessionId: 'session-main-1', parentSessionId: null, cwd: worktree, status: 'active' },
+    { sessionId: 'session-owner-1', parentSessionId: null, cwd: worktree, status: 'active' },
+    { sessionId: 'session-exec-1', parentSessionId: null, cwd: worktree, status: 'active' },
+    { sessionId: 'session-reviewer-1', parentSessionId: null, cwd: worktree, status: 'active' },
+    { sessionId: 'session-reviewer-2', parentSessionId: null, cwd: worktree, status: 'active' },
+    { sessionId: 'session-reviewer-3', parentSessionId: null, cwd: worktree, status: 'active' },
+  ]
+  const liveSessions = new Map(rows.map(r => [r.sessionId, { id: r.sessionId, cwd: r.cwd, archived: false, closed: false }]))
+  const permissions = new Map([['session-reviewer-1', 'read-only']])
+  const selectedModels = new Map()
+  const prompts = []
+  const archivedSessionIds = []
+  const captured = []
+  const cleanups = []
+  const noop = () => {}
+  const stubs = {
+    workingDirectory: worktree,
+    tools: { register: def => { captured.push(def); return noop } },
+    logger: { info: noop, warn: noop, error: noop, debug: noop },
+    workspaceRegistry: {
+      get archivedSessionIds() { return [...archivedSessionIds] },
+      get: id => id === 'ws-1' ? { id: 'ws-1', path: worktree, directory: worktree, sessionIds: ['session-main-1'] } : undefined,
+      getById: id => id === 'ws-1' ? { id: 'ws-1', path: worktree, directory: worktree, sessionIds: ['session-main-1'] } : null,
+      list: () => [{ id: 'ws-1', path: worktree, directory: worktree, sessionIds: ['session-main-1'] }],
+    },
+    sessionController: {
+      async list() { return { items: rows.map(r => ({ ...r })) } },
+      async resolveAgent(id) { return { agent: { id, model: { select(sel) { selectedModels.set(id, sel) } } } } },
+      async prompt(req) { prompts.push(req); return { accepted: true } },
+      async readEvents() { return { events: [] } },
+    },
+    sessions: liveSessions,
+    agents: {},
+    permissionPresets: { set(live, preset) { permissions.set(live.id, preset) }, get(live) { return permissions.get(live.id) ?? null } },
+    llm: {
+      listProviders: () => [{ id: 'mock' }],
+      listModels: async () => [{ provider: 'mock', id: 'sol-latest', name: 'Sol' }],
+      resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'medium' }] } }),
+    },
+    jobs: {}, subagents: {}, commands: { register: noop }, userQuestions: {},
+  }
+  const ctx = {
+    get: name => stubs[name],
+    on: noop, emit: noop, reflect: { provide: noop },
+    effect: factory => { const cleanup = factory(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    tools: stubs.tools, commands: stubs.commands, userQuestions: stubs.userQuestions,
+    permissionPresets: stubs.permissionPresets,
+    inject: (_deps, callback) => callback(ctx),
+  }
+  const staged = path.join(root, 'staged')
+  fs.mkdirSync(staged, { recursive: true })
+  fs.cpSync(path.resolve('plugin/dsh-ghost-hive'), path.join(staged, 'plugin'), { recursive: true })
+  fs.symlinkSync('/Applications/Ghost DSH Station.app/Contents/Resources/node_modules', path.join(staged, 'node_modules'), 'dir')
+  const { apply } = await import(pathToFileURL(path.join(staged, 'plugin', 'index.js')).href)
+  apply(ctx, { stateDir, capacityDispatchOverride: async () => ({ dispatched: false }) })
+  t.after(async () => {
+    for (const cleanup of cleanups.reverse()) { try { cleanup() } catch { /* already disposed */ } }
+    await new Promise(resolve => setTimeout(resolve, 30))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  await resumeManagement(captured.find(def => def.name === 'hive_lifecycle'), 'session-main-1', worktree)
+  const replaceTool = captured.find(d => d.name === 'hive_replace_reviewer')
+  const execCtx = {
+    agent: {
+      id: 'session-main-1',
+      session: {
+        id: 'session-main-1',
+        header: { id: 'session-main-1', cwd: worktree, workspaceId: 'ws-1', parentSession: undefined },
+        readEvents: async () => [],
+      },
+    },
+    signal: new AbortController().signal,
+  }
+
+  // Healthy original reviewer is refused.
+  await assert.rejects(
+    () => replaceTool.execute({ reference: 'acme-org/service#282', reviewId: review.id, reviewer: 'session-reviewer-2' }, execCtx),
+    /健康在任/,
+  )
+
+  // Real #282 shape: original and reviewer-2 are archived in workspaceRegistry.archivedSessionIds, yet still listed/live/read-only.
+  archivedSessionIds.push('session-reviewer-1', 'session-reviewer-2')
+  await assert.rejects(
+    () => replaceTool.execute({ reference: 'acme-org/service#282', reviewId: review.id, reviewer: 'session-reviewer-2' }, execCtx),
+    err => err.code === 'REVIEWER_SESSION_UNAVAILABLE' && /已在宿主归档/.test(err.message),
+  )
+  assert.equal(prompts.length, 0)
+  assert.equal(permissions.get('session-reviewer-2') ?? null, null)
+
+  // Unarchived qualified reviewer-3 takes over cleanly on the same review record.
+  const res = await replaceTool.execute({ reference: 'acme-org/service#282', reviewId: review.id, reviewer: 'session-reviewer-3' }, execCtx)
+  assert.equal(res.changed, true)
+  assert.equal(res.record.id, review.id)
+  assert.equal(res.record.reviewer.sessionId, 'session-reviewer-3')
+  assert.equal(permissions.get('session-reviewer-3'), 'read-only')
+  assert.equal(selectedModels.get('session-reviewer-3')?.model, 'sol-latest')
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0].sessionId, 'session-reviewer-3')
+  assert.equal(res.briefing.outcome, 'accepted')
 })

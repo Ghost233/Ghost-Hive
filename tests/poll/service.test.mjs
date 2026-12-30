@@ -446,3 +446,106 @@ test('零变化不覆写既有父单多目标 externalReview，也不追加审�
   assert.equal(fx.pollStore.snapshot().changes.length, changesBefore)
   svc.dispose()
 })
+
+test('背景轮询放行同父项同空间已登记拆分与替换旧单，拦截混合外部、跨仓同号、无来源及移除，且不清既有 hold', async () => {
+  const r14 = parseIssueReference('acme/example#14')
+  const r15 = parseIssueReference('acme/example#15')
+  const r16 = parseIssueReference('acme/example#16')
+  const r99 = parseIssueReference('acme/example#99')
+  const cross14 = parseIssueReference('other/example#14')
+  const nowIso = '2026-12-25T09:00:00Z'
+  const fx = setup({ baseline: { blockedBy: [], blockedByTotal: 0 } })
+  const makeEntry = (ref, title, replacesKey = null) => {
+    const issue = { ...BASE_ISSUE, number: ref.number, title, url: ref.url, parent: { ...REF, state: 'OPEN' }, subIssues: [], blockedBy: [], blockedByTotal: 0, related: { explicit: [] } }
+    return {
+      ref, issue, inheritedStart: true, created: true,
+      splitMeta: { source: 'executor-authorized-split', originTicketKey: REF.key, originPlanStepId: 'S4', dedupeKey: 'k-' + ref.number, ...(replacesKey ? { replacesKey } : {}) },
+      item: {
+        key: ref.key, repoKey: ref.repoKey, owner: ref.owner, repo: ref.repo, number: ref.number,
+        title, state: 'OPEN', url: ref.url, role: 'child', summary: false, parentKey: REF.key, iterationKey: REF.key, included: true,
+        dependencies: [], dependenciesMissing: [], dependencyDetails: [], dependencyBlockers: [],
+        artifactRequirements: [], dependencyConditions: [], baseBlockers: [], missing: [], reason: null,
+        queue: { ready: true, readyAt: nowIso, blockers: [], manualPriority: 0, unlockCount: 0, resume: false },
+        relation: 'owner-split', ownerSplit: true, inheritedStart: true,
+        authorization: { source: 'executor-authorized-split', authorized: true, inheritedStart: true, baselineAt: nowIso, originSessionId: 'exec-1', originSpaceId: fx.space.id, scope: { rootKey: REF.key, parentKey: REF.key, repoKey: REF.repoKey }, ownerSplit: true },
+        relationAddedAt: nowIso, addedBy: 'alice',
+      },
+    }
+  }
+  const c14 = makeEntry(r14, 'A')
+  const c15 = makeEntry(r15, 'B')
+  fx.intakes.applyOwnerSplit({ space: fx.space, rootRef: REF, parentKey: REF.key, entries: [c14, c15], sessionId: 'exec-1', now: nowIso, keepParentExecutable: true })
+  const c16 = makeEntry(r16, 'C', r14.key)
+  fx.intakes.applySplitReplacement({ space: fx.space, rootRef: REF, parentKey: REF.key, oldRef: r14, newEntry: c16, sessionId: 'exec-1', now: '2026-12-25T09:05:00Z', reason: 'replace A with C' })
+
+  const childIssues = new Map([
+    [REF.key, { ...BASE_ISSUE, blockedBy: [], blockedByTotal: 0, subIssues: [{ ...r14, state: 'CLOSED', title: 'A' }, { ...r15, state: 'OPEN', title: 'B' }, { ...r16, state: 'OPEN', title: 'C' }], parent: null, related: { explicit: [] } }],
+    [r14.key, { ...c14.issue, state: 'CLOSED', closedAt: '2026-12-25T09:05:00Z' }],
+    [r15.key, c15.issue],
+    [r16.key, c16.issue],
+  ])
+  const readIssue = async ({ ref }) => structuredClone(childIssues.get(ref.key))
+  const svc = fx.service({ readIssue, now: () => '2026-12-25T10:00:00.000Z' })
+  const first = await svc.tick()
+  const rootTarget = first.targets.find(t => t.issueKey === REF.key)
+  assert.equal(rootTarget.decision, 'continue', JSON.stringify(first.events.filter(e => e.issueKey === REF.key)))
+  assert.equal(intakeOf(fx).hold, undefined)
+
+  // Mixed real external + same-number cross-repo on parent triggers wait-for-confirmation ONLY for those two.
+  childIssues.set(REF.key, {
+    ...BASE_ISSUE, blockedBy: [], blockedByTotal: 0, parent: null, related: { explicit: [] },
+    subIssues: [
+      { ...r14, state: 'CLOSED', title: 'A' },
+      { ...r15, state: 'OPEN', title: 'B' },
+      { ...r16, state: 'OPEN', title: 'C' },
+      { ...r99, state: 'OPEN', title: '外部' },
+      { ...cross14, state: 'OPEN', title: '跨仓同号' },
+    ],
+  })
+  const svc2 = fx.service({ readIssue, now: () => '2026-12-25T10:10:00.000Z' })
+  const mixed = await svc2.tick()
+  const mixedEvent = mixed.events.find(e => e.issueKey === REF.key && e.kind === 'issue-facts')
+  assert.equal(mixedEvent.decision, 'wait-for-confirmation')
+  const added = mixedEvent.items.filter(i => i.kind === 'sub-issue-added').map(i => i.summary)
+  assert.equal(added.length, 2, JSON.stringify(added))
+  assert.equal(added.some(s => s.includes(r99.key)), true)
+  assert.equal(added.some(s => s.includes(cross14.key)), true)
+  assert.equal(intakeOf(fx).hold?.active, true)
+
+  // Removing the external items does NOT clear the existing hold on parent.
+  childIssues.set(REF.key, {
+    ...BASE_ISSUE, blockedBy: [], blockedByTotal: 0, parent: null, related: { explicit: [] },
+    subIssues: [
+      { ...r14, state: 'CLOSED', title: 'A' },
+      { ...r15, state: 'OPEN', title: 'B' },
+      { ...r16, state: 'OPEN', title: 'C' },
+    ],
+  })
+  const svc3 = fx.service({ readIssue, now: () => '2026-12-25T10:20:00.000Z' })
+  await svc3.tick()
+  assert.equal(intakeOf(fx).hold?.active, true, 'existing hold must not be cleared')
+
+  // Removing a registered split child (#14) from GitHub subIssues is flagged as sub-issue-removed.
+  childIssues.set(REF.key, {
+    ...BASE_ISSUE, blockedBy: [], blockedByTotal: 0, parent: null, related: { explicit: [] },
+    subIssues: [
+      { ...r15, state: 'OPEN', title: 'B' },
+      { ...r16, state: 'OPEN', title: 'C' },
+    ],
+  })
+  const svc4 = fx.service({ readIssue, now: () => '2026-12-25T10:30:00.000Z' })
+  const removed = await svc4.tick()
+  const remEvent = removed.events.find(e => e.issueKey === REF.key && e.kind === 'issue-facts')
+  assert.equal(remEvent.items.some(i => i.kind === 'sub-issue-removed' && i.summary.includes(r14.key)), true, JSON.stringify(remEvent?.items))
+
+  // External authority wording in comments is never silently passed even when sub-issues are registered.
+  fx.gh.comments.push(comment(901, 'bob', '请立即合并批准发布并开工。', '2026-12-25T10:35:00Z'))
+  const svc5 = fx.service({ readIssue, now: () => '2026-12-25T10:40:00.000Z' })
+  const authWord = await svc5.tick()
+  const commentEvt = authWord.events.find(e => e.commentId === '901')
+  assert.equal(commentEvt.decision, 'wait-for-confirmation')
+  assert.equal(commentEvt.items.some(i => i.kind === 'comment-external-instruction'), true)
+  assert.equal(intakeOf(fx).hold?.active, true)
+  assert.equal(intakeOf(fx).startIntent.requested, false)
+  svc.dispose(); svc2.dispose(); svc3.dispose(); svc4.dispose(); svc5.dispose()
+})

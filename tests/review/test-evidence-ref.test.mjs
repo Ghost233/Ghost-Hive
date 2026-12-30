@@ -38,7 +38,7 @@ function git(cwd, args) {
   }).trim()
 }
 
-async function makeHarness(t) {
+async function makeHarness(t, { sandboxPolicy } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hive-ref50-')))
   const stateDir = path.join(root, 'state')
   const mainRepo = path.join(root, 'main-repo')
@@ -232,11 +232,32 @@ async function makeHarness(t) {
     return { callEvent, resultEvent, rootCallId, digest: testCommandDigest(command), exitCode }
   }
 
-  const execAs = (sessionId, cwd = mainRepo) => ({ agent: { id: sessionId, session: { id: sessionId, header: { cwd } } }, signal: new AbortController().signal })
+  const execAs = (sessionId, cwd = mainRepo) => ({
+    agent: { id: sessionId, session: { id: sessionId, header: { cwd } }, ctx: { get: name => name === 'sandboxPolicy' ? sandboxPolicy : undefined } },
+    signal: new AbortController().signal,
+  })
   const tool = name => { const def = tools.get(name); assert.ok(def, `missing tool ${name}`); return def }
 
   return { root, mainRepo, baseCommit, wtA, wtB, wtC, host, sessionController, registerIssueReview, runNativeTest, pushEvent, execAs, tool }
 }
+
+test('review read reports the registered caller’s live sandbox override and preserves missing evidence', async t => {
+  const overrides = new Map()
+  const h = await makeHarness(t, { sandboxPolicy: { overrideOf: session => overrides.get(session) } })
+  const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
+  const read = h.tool('hive_read_review')
+  const args = { reviewId: a.reviewId }
+  const reviewer = h.execAs(REVIEWER_A)
+  assert.equal((await read.execute(args, reviewer)).reviewerSandboxOverride, null)
+  overrides.set(reviewer.agent.session, 'read-only')
+  const verified = await read.execute(args, reviewer)
+  assert.equal(verified.reviewerSandboxOverride, 'read-only')
+  assert.match(read.output.render(args, verified)[0].text, /主审会话文件沙箱覆盖：read-only/)
+  overrides.set(reviewer.agent.session, 'workspace-write')
+  assert.equal((await read.execute(args, reviewer)).reviewerSandboxOverride, 'workspace-write')
+  const executor = await read.execute(args, h.execAs(SHARED_EXEC, h.wtA.path))
+  assert.equal(Object.hasOwn(executor, 'reviewerSandboxOverride'), false)
+})
 
 test('ref50 real entry: multi-line marked tests expose safe exact refs via hive_read_review and failure feedback without leaking scripts or crossing issues', async t => {
   const h = await makeHarness(t)

@@ -216,7 +216,7 @@ test('real tools drive initial review, three re-reviews, adjudication, failed re
   assert.equal(entries().filter(entry => entry.workKey === reviewKey(1)).at(-1).status, 'running')
   assert.equal(remote.capacity().settings.review.occupied, 1)
 
-  // Re-review rounds 2 and 3 fail, each settles and releases before the next starts.
+  // Re-review rounds 2 and 3 fail, each settles and releases; round 3 stops the loop for adjudication.
   const round2 = await submitFail()
   assert.equal(round2.verdict, 'fail')
   assert.equal(round2.released, true)
@@ -226,15 +226,9 @@ test('real tools drive initial review, three re-reviews, adjudication, failed re
   assert.equal(re3.round, 3)
   const round3 = await submitFail()
   assert.equal(round3.released, true)
-  finishFix(round3)
-  commitCandidate('fix-4')
-  const re4 = await run('hive_resubmit_review', { reviewId }, { id: 'session-executor' })
-  assert.equal(re4.round, 4)
-  const round4 = await submitFail()
-  assert.equal(round4.released, true)
-  assert.equal(round4.verdict, 'fail')
-  assert.equal(round4.adjudication.required, true)
-  assert.equal(round4.record.status, 'adjudication-required')
+  assert.equal(round3.verdict, 'fail')
+  assert.equal(round3.adjudication.required, true)
+  assert.equal(round3.record.status, 'adjudication-required')
   assert.equal(remote.capacity().settings.review.occupied, 0)
 
   // Real adjudication tool starts through the same combined pool, then settles it.
@@ -249,5 +243,5 @@ test('real tools drive initial review, three re-reviews, adjudication, failed re
   assert.equal(entries().findLast(entry => entry.workKey === 'adjudication:' + issueRef(1).key).status, 'settled')
   assert.equal(remote.capacity().settings.review.occupied, 0)
   assert.equal(remote.capacity().settings.review.waiting.length, 0)
-  assert.ok(fx.prompts.filter(item => item.sessionId === 'session-reviewer').length >= 4)
+  assert.ok(fx.prompts.filter(item => item.sessionId === 'session-reviewer').length >= 3)
 })

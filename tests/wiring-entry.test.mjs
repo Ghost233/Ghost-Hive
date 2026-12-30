@@ -55,6 +55,14 @@ test('role changes refresh defaults and optional groups replace each other', asy
   for (const [next, name] of Object.entries({ manager: 'plan_iteration', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
     role = next
     const count = { manager: 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
+    if (role === 'review') {
+      const picker = source.get('hive_tools', agent)
+      assert.match(picker.description, /Read work records: records/)
+      await picker.execute({ group: 'records' }, { agent })
+      assert.ok(source.get('hive_read_work_records', agent))
+      assert.ok(source.get('hive_submit_review_round', agent))
+      await picker.execute({ group: 'default' }, { agent })
+    }
     assert.equal(source.getAll(agent).length, count)
     const picker = source.get('hive_tools', agent)
     for (const group of picker.parameters.properties.group.enum) {
@@ -67,7 +75,10 @@ test('role changes refresh defaults and optional groups replace each other', asy
   }
   assert.equal(source.get('hive_submit_review_round', agent), undefined)
   const choose = source.get('hive_tools', agent)
+  await choose.execute({ group: 'assignments' }, { agent })
+  assert.ok(source.get('hive_executor_split_issue', agent))
   await choose.execute({ group: 'settings' }, { agent })
+  assert.equal(source.get('hive_executor_split_issue', agent), undefined)
   assert.ok(source.get('hive_list_models', agent))
   await choose.execute({ group: 'space' }, { agent })
   assert.equal(source.get('hive_list_models', agent), undefined)
@@ -117,6 +128,22 @@ test('正式入口在真实 defineTool 契约下加载并登记全部工具', ()
   const names = captured.map(item => item.name)
   assert.equal(new Set(names).size, names.length, '工具名不得重复')
   for (const name of WIRED) assert.ok(names.includes(name), `缺少工具 ${name}`)
+})
+
+test('records 分组不重复包含 recover_work_records，且 recovery 分组仍可发现', async t => {
+  let tools
+  const { stateDir } = boot(source => { tools = source })
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }))
+  const manager = { session: { id: 'mgr-1' } }
+  const choose = tools.get('hive_tools', manager)
+  const recordsRes = await choose.execute({ group: 'records' }, { agent: manager })
+  assert.ok(!recordsRes.tools.includes('hive_recover_work_records'), 'records 组不得重复包含 hive_recover_work_records')
+  assert.ok(recordsRes.tools.includes('hive_read_issue_plan'))
+  assert.ok(recordsRes.tools.includes('hive_sync_issue_plan'))
+  assert.ok(recordsRes.tools.length <= 12, 'manager/records 须不超过 12 个工具')
+  const recoveryRes = await choose.execute({ group: 'recovery' }, { agent: manager })
+  assert.ok(recoveryRes.tools.includes('hive_recover_work_records'), 'recovery 组须可发现 hive_recover_work_records')
+  assert.ok(choose.description.includes('recovery'), 'hive_tools 描述须提示 recovery 组')
 })
 
 test('前置联验回执区分登记与重组，候选展示未解决缺口', () => {
