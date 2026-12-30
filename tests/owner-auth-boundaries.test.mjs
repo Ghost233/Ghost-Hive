@@ -474,6 +474,7 @@ test('same native init message deduplicates concurrent and sequential submission
   const [a, b] = await Promise.all([initSubmit(svc, manager), initSubmit(svc, manager)])
   assert.equal(a.batchId, b.batchId)
   assert.notEqual(a.duplicate, b.duplicate)
+  assert.equal((await initSubmit(svc, manager, { params: { check: false } })).batchId, a.batchId)
   await assert.rejects(initSubmit(svc, manager, { params: { extra: true } }), { code: 'OWNER_TASK_CONFLICT' })
   for (const event of [{ seq: 4, time }, { seq: 2, time: time + 1 }]) {
     assert.notEqual((await initSubmit(svc, makeUserAgent('mgr-1', '/hive-init', event))).batchId, a.batchId)
@@ -484,6 +485,7 @@ test('same native init message deduplicates concurrent and sequential submission
   for (const [text, input] of [
     ['/hive-init', {}],
     ['/hive-init 检查', { operation: 'check-status', authorization: undefined }],
+    ['/hive-init 检查', { params: { check: true }, authorization: undefined }],
     ['/hive-init ' + repository, { repository }],
     [`/hive-init ${repository} 固定 GitHub 账号 alice，提交姓名 Alice A，邮箱 alice@example.com`, { operation: 'account-pin', repository, params }],
   ]) {

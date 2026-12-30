@@ -4196,7 +4196,7 @@ window.__ModuleLoader__.load({
               item.verification?.ignoreActive != null ? h('span', null, ' · ' + t(item.verification.ignoreActive ? 'asyncCovered' : 'asyncMissing')) : null,
               item.verification?.accountFixed != null ? h('span', null, ' · ' + t(item.verification.accountFixed ? 'pinReady' : 'pinNeeded')) : null,
               item.verification?.remoteVerified != null ? h('span', null, ' · ' + t(item.verification.remoteVerified ? 'asyncBranchOk' : 'asyncBranchFailed')) : null,
-              item.verification?.accountProblem ? h('span', null, ' · ' + item.verification.accountProblem) : null,
+              item.verification?.accountProblem && item.verification.accountProblem !== item.reason ? h('span', null, ' · ' + item.verification.accountProblem) : null,
               item.queueReason ? h('span', null, ` · ${item.queueReason}`) : null,
               item.reason ? h('span', null, ` · ${item.reason}`) : null,
               ' ',

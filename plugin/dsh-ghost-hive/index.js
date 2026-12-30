@@ -546,7 +546,7 @@ function renderOwnerTasks(value, limit) {
     const v = item.verification ?? {}
     const label = { ready: '已就绪', pending: '待配置', blocked: '受阻', unknown: '未核实' }[item.readiness]
     return [`- ${item.displayName ?? item.repoKey} [${item.operation ?? value.operation}/${item.status}]`, label,
-      item.errorCode, item.queueReason, item.reason, v.accountProblem,
+      item.errorCode, item.queueReason, item.reason, v.accountProblem !== item.reason && v.accountProblem,
       v.ignoreActive === false && '缺工作树忽略规则',
       v.accountFixed === false && `账号未固定${v.accountLogin ? `（候选 ${v.accountLogin}）` : ''}`,
       v.remoteVerified === false && '开发分支读取未通过',

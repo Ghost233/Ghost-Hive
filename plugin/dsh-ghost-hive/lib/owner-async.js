@@ -2353,10 +2353,11 @@ export function createOwnerAsyncService({
     }
     const hasExplicitRequestId = nonEmpty(input.requestId)
     let requestId = hasExplicitRequestId ? input.requestId.trim() : `otr-${randomUUID().slice(0, 12)}`
+    if (!hasExplicitRequestId && operation === 'worktree-ignore' && params.check === false) delete params.check
     const payloadDigest = sha256(stableStringify({ spaceId, operation, frozenTargets, params, ticket: input.ticket ?? null }))
 
     function initRequestId({ sessionId, seq, at }) {
-      return `otr-init-${sha256(stableStringify({ spaceId, operation, sessionId, seq, at, frozenTargets })).slice(0, 24)}`
+      return `otr-init-${sha256(stableStringify({ spaceId, operation, sessionId, seq, at, frozenTargets, requiresWrite })).slice(0, 24)}`
     }
 
     function existingReceipt() {
@@ -2437,7 +2438,7 @@ export function createOwnerAsyncService({
       }
     } else {
       if (input.authorization !== undefined) validateAuthorizationEnvelope(input.authorization, false)
-      if (!uiAuthorized && !hasExplicitRequestId && operation === 'check-status') {
+      if (!uiAuthorized && !hasExplicitRequestId && (operation === 'check-status' || operation === 'worktree-ignore')) {
         const turn = await readNativeUserTurn(agent, ctx).catch(() => null)
         accessAfterTurn()
         if (turn && /^\/hive-init(?:\s|$)/u.test(turn.text)) {
