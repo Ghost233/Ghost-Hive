@@ -437,3 +437,59 @@ test('strict native delegate escalates out-of-scope committed/untracked/renamed 
   const d3 = await waitFor(() => { const it = svc3.status({ spaceId: 'sp-s3', batchId: r3.batchId }, { agent: owner3 }).items[0]; return it.status === 'escalated' ? it : null })
   assert.equal(d3.errorCode, 'MAIN_CHECKOUT_CHANGED')
 })
+test('standard handoff cannot execute without a session or trust a success message alone', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'owner-no-fallback-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { store } = makeStore(root, 'alpha', 'ws')
+  const host = makeStrictHost(root, 'ws')
+  for (const [ctx, code] of [[null, 'HOST_DELEGATE_UNAVAILABLE'], [host.ctx, 'OWNER_ACTION_MISSING']]) {
+    let writes = 0
+    const svc = createOwnerAsyncService({ ctx, store, stateDir: path.join(root, code), initWorktreeIgnore: async () => { writes++; return '已覆盖' } })
+    t.after(() => svc.dispose())
+    const input = { spaceId: 'sp-alpha', operation: 'worktree-ignore', repository: 'acme-org/alpha' }
+    const batch = await svc.submit(input, { uiAuthorized: true })
+    const item = await waitFor(() => { const x = svc.status({ spaceId: input.spaceId, batchId: batch.batchId }, { uiAuthorized: true }).items[0]; return x.finishedAt && x })
+    assert.equal(writes, 0)
+    assert.equal(item.errorCode, code)
+    assert.equal(item.source, 'delegated-session')
+    if (ctx) assert.equal(item.sessionId, host.calls.prompt[0].sessionId)
+  }
+})
+
+test('maintenance binds the original turn, consumes authorization once and recovers from its native receipt', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'owner-scoped-action-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { store } = makeStore(root, 'alpha', 'ws')
+  const stateDir = path.join(root, 'state')
+  const file = path.join(stateDir, 'owner-tasks.json')
+  let calls = 0, snapshot, rejected = 0
+  const host = makeStrictHost(root, 'ws', { onTurn: async ({ req, sessionId }) => {
+    const taskId = req.content[0].text.match(/taskId=([^ ]+)/)[1]
+    const run = (id, task = taskId) => svc.executeMaintenance({ taskId: task }, { agent: { session: { id } } })
+    await assert.rejects(run('mgr-1'), { code: 'OWNER_ACTION_FORBIDDEN' })
+    await assert.rejects(run(sessionId, 'other'), { code: 'OWNER_ACTION_FORBIDDEN' })
+    const results = await Promise.allSettled([run(sessionId), run(sessionId)])
+    rejected = results.filter(x => x.reason?.code === 'OWNER_ACTION_USED').length
+    snapshot = fs.readFileSync(file)
+    return { text: OWNER_TASK_RESULT_PREFIX + '{"status":"succeeded"}' }
+  } })
+  const options = { store, stateDir, ctx: host.ctx, initWorktreeIgnore: async () => { calls++; return '已覆盖' } }
+  const svc = createOwnerAsyncService(options)
+  t.after(() => svc.dispose())
+  const input = { spaceId: 'sp-alpha', operation: 'worktree-ignore', repository: 'acme-org/alpha' }
+  const batch = await svc.submit(input, { uiAuthorized: true })
+  const view = service => service.status({ spaceId: input.spaceId, batchId: batch.batchId }, { uiAuthorized: true }).items[0]
+  await waitFor(() => view(svc).finishedAt)
+  assert.equal(view(svc).status, 'already-satisfied')
+  assert.equal(rejected, 1)
+  assert.equal(calls, 1)
+  svc.dispose()
+  fs.writeFileSync(file, snapshot)
+  const restored = createOwnerAsyncService(options)
+  t.after(() => restored.dispose())
+  await restored.reconcileOnRestart({ notify: false })
+  assert.equal(view(restored).status, 'already-satisfied')
+  assert.equal(view(restored).sessionId, host.calls.prompt[0].sessionId)
+  assert.equal(host.calls.create.length, 1)
+  assert.equal(calls, 1)
+})

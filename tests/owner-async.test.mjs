@@ -1,3 +1,4 @@
+import { sessionService, recordedMaintenance, recordedTurn } from './fixtures/owner-session.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -107,7 +108,7 @@ test('manager initialization: read-only owner preserved, real submit initializes
     agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) },
     workspaceRegistry: { list: () => [{ id: coord.workspaceId, path: coordDir, sessionIds: ['mgr-1'] }, { id: repo.workspaceId, path: repoDir, sessionIds: [repo.owner.sessionId] }] },
   }
-  const svc = createOwnerAsyncService({ ctx, store, stateDir, notifyDebounceMs: 10 })
+  const svc = sessionService({ ctx, store, stateDir, notifyDebounceMs: 10 })
   t.after(() => svc.dispose())
 
   // Consult channel MUST still reject write requests to read-only owner
@@ -184,7 +185,7 @@ test('A/B/C barrier concurrency: A held at barrier, same-repo B queues immediate
   const entered = makeDeferred()
   const release = makeDeferred()
   let initCalls = 0
-  const svc = createOwnerAsyncService({
+  const svc = sessionService({
     store, stateDir, notifyDebounceMs: 10,
     initWorktreeIgnore: async (r, opts) => {
       if (opts.check) return '缺少规则'
@@ -242,7 +243,7 @@ test('revoking one queued repository leaves siblings authorized and releases ext
   const [coord, a, b] = await Promise.all(['coord', 'svc-a', 'svc-b'].map(async name => makeRepoBinding(await makeTempGitRepo(root, name), name)))
   const spaceId = 'sp-partial'
   const store = makeStore({ id: spaceId, name: 'Fleet', multiRepoMode: true, managerSessionId: 'manager', coordinationRepo: coord, businessRepos: [a, b] })
-  const svc = createOwnerAsyncService({ store, stateDir: path.join(root, 'state') })
+  const svc = sessionService({ store, stateDir: path.join(root, 'state') })
   t.after(() => { svc.dispose(); fs.rmSync(root, { recursive: true, force: true }) })
   const agent = makeUserAgent('manager', '帮我初始化 Fleet 下的全部业务仓库')
   const request = { spaceId, operation: 'worktree-ignore', authorization: { source: 'user-turn' } }
@@ -262,14 +263,13 @@ test('revoking one queued repository leaves siblings authorized and releases ext
 
 test('an accepted delegate cannot be paused and blindly dispatched twice', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-live-delegate-'))
-  const repo = makeRepoBinding(root, 'service')
+  const repo = makeRepoBinding(await makeTempGitRepo(root, 'service'), 'service')
   const spaceId = 'sp-live'
   const store = makeStore({ id: spaceId, multiRepoMode: false, repo, managerSessionId: 'mgr' })
   const entered = makeDeferred(), release = makeDeferred()
   let runs = 0
-  const svc = createOwnerAsyncService({ store, stateDir: root, delegateRunner: async () => {
+  const svc = sessionService({ store, stateDir: path.join(root, 'state'), onTurn: async () => {
     runs++; entered.resolve(); await release.promise
-    return { status: 'succeeded', evidence: ['checked'] }
   } })
   t.after(() => { release.resolve(); svc.dispose(); fs.rmSync(root, { recursive: true, force: true }) })
   const agent = makeUserAgent('mgr', '调查 acme-org/service')
@@ -294,7 +294,7 @@ test('account maintenance reports local pin and actual branch access separately'
   t.after(() => { if (inherited === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = inherited })
   let available = false
   let pins = 0
-  const svc = createOwnerAsyncService({ store, stateDir: path.join(root, 'state'),
+  const svc = sessionService({ store, stateDir: path.join(root, 'state'),
     inspectRepo: async () => repo, planAccount: async () => ({ ...account, fixed: pins > 0 }),
     applyPinAccount: async () => { pins++; return { login: account.login } },
     exec: async (file, args, opts) => {
@@ -410,7 +410,7 @@ test('60-repo mixed batch freezes target list, preserves already-covered/conflic
   const coord = makeRepoBinding(coordDir, 'coord')
   const store = makeStore({ id: 'sp-60', name: 'Sixty', multiRepoMode: true, managerSessionId: 'mgr-1', coordinationRepo: coord, businessRepos: repos, lifecycle: { state: 'active', since: new Date().toISOString(), reason: null } })
   const notified = new Set()
-  const svc = createOwnerAsyncService({
+  const svc = sessionService({
     store, stateDir, maxMaintenanceConcurrency: 6, notifyDebounceMs: 10,
     ctx: { agents: { get: id => { if (id.startsWith('owner-')) notified.add(id); return { status: 'idle', inject: async () => true } } } },
   })
@@ -431,6 +431,8 @@ test('60-repo mixed batch freezes target list, preserves already-covered/conflic
   }, { timeoutMs: 30000 })
   const final = svc.status({ spaceId: 'sp-60', batchId: receipt.batchId, limit: 100 }, { agent: mgr })
   assert.equal(final.counts.total, 60)
+  assert.equal(new Set(final.items.map(i => i.sessionId).filter(Boolean)).size, 55)
+  assert.ok(final.items.every(i => i.source === 'delegated-session'))
   assert.equal(final.counts.alreadySatisfied, 20)
   assert.equal(final.counts.succeeded, 20)
   assert.equal(final.counts.blocked, 20) // 15 dirty + 5 excluded
@@ -479,7 +481,7 @@ test('restart recovery, pause/revoke, owner handover, retry-notification only, a
     version: 1,
     batches: { 'otb-1': { batchId: 'otb-1', requestId: 'req-rec', spaceId: 'sp-rec', operation: 'worktree-ignore', callerSessionId: 'owner-old', callerRole: 'owner', authorizationId: null, payloadDigest: 'x', frozenTargets: ['github.com/acme-org/rec'], crossRepo: false, status: 'running', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } },
     tasks: {
-      'ot-1': { taskId: 'ot-1', batchId: 'otb-1', requestId: 'req-rec', spaceId: 'sp-rec', repoKey: 'github.com/acme-org/rec', workspaceId: repo.workspaceId, workspacePath: repoDir, displayName: 'acme-org/rec', operation: 'worktree-ignore', source: 'host-maintenance', submittedRole: 'owner', callerSessionId: 'owner-old', crossRepo: false, authorizationId: null, params: {}, ticket: null, status: 'running', beforeHead, createdAt: new Date(Date.now() - 15 * 60_000).toISOString(), startedAt: new Date(Date.now() - 15 * 60_000).toISOString(), updatedAt: new Date().toISOString(), resultDestination: { role: 'owner', sessionId: 'owner-old' }, delivery: { status: 'sending', toSessionId: 'owner-old', attempts: 1 } },
+      'ot-1': { taskId: 'ot-1', batchId: 'otb-1', requestId: 'req-rec', spaceId: 'sp-rec', repoKey: 'github.com/acme-org/rec', workspaceId: repo.workspaceId, workspacePath: repoDir, displayName: 'acme-org/rec', operation: 'worktree-ignore', ...recordedMaintenance(commitSha), submittedRole: 'owner', callerSessionId: 'owner-old', crossRepo: false, authorizationId: null, params: {}, ticket: null, status: 'running', beforeHead, createdAt: new Date(Date.now() - 15 * 60_000).toISOString(), startedAt: new Date(Date.now() - 15 * 60_000).toISOString(), updatedAt: new Date().toISOString(), resultDestination: { role: 'owner', sessionId: 'owner-old' }, delivery: { status: 'sending', toSessionId: 'owner-old', attempts: 1 } },
     },
     authorizations: {}, deliveries: {},
   }
@@ -489,7 +491,7 @@ test('restart recovery, pause/revoke, owner handover, retry-notification only, a
   const svc = createOwnerAsyncService({
     store, stateDir, notifyDebounceMs: 10,
     initWorktreeIgnore: async () => { initCalled += 1; return '已覆盖' },
-    ctx: { agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) } },
+    ctx: { sessionController: recordedTurn(), agents: { get: id => ({ status: 'idle', inject: async msg => { delivered.push({ id, msg }); return true } }) } },
   })
   t.after(() => svc.dispose())
 
