@@ -20,7 +20,8 @@ export async function recoverManagerOwnership(record, { store, intakeStore, exec
       || live.issueState !== 'OPEN' || live.hold?.active || !live.queue?.ready || live.queue.hold || executionStore.getByIssue(repoKey, number)) return null
     const repo = space.businessRepos?.find(item => repositoryKey(item) === repoKey)
     if (!repo || !matchesBinding(registry, registry.get(repo.workspaceId), repo)) return null
-    const standalone = classifyStandaloneTakeover({ space, repo, sessionId, existing: live, initiatedBy: 'space-manager' })
+    const hasChildren = intakeStore.listTakeovers().some(item => item.spaceId === spaceId && (item.parentKey === ref.key || item.directParentKey === ref.key))
+    const standalone = classifyStandaloneTakeover({ space, repo, sessionId, existing: live, hasChildren, initiatedBy: 'space-manager' })
     return standalone ? { space, repo, standalone, live } : null
   }
   const target = current()
@@ -32,7 +33,11 @@ export async function recoverManagerOwnership(record, { store, intakeStore, exec
   if (issue.state !== 'OPEN' || issue.parent || issue.subIssuesTotal || issue.subIssuesTruncated || issue.related?.explicit?.length
     || !sameBaselineContent(record.baseline, baselineFromIssue(issue))) return false
   // Verify the proposed binding against the original message and current policy before writing it.
-  const decision = await startAuthorization.evaluate({ ...record, standalone }, { readOnly: true })
+  const proposed = { ...record, standalone }
+  let decision = await startAuthorization.evaluate(proposed, { readOnly: true })
+  if (decision.reason === 'model-not-evaluated' && current()) {
+    decision = await startAuthorization.evaluate(proposed, { mayCallModel: () => Boolean(current()) })
+  }
   if (decision.effect !== 'allow' || decision.evidence?.source?.reason !== 'verified-user-turn') return false
   const latest = current()
   if (!latest || latest.repo.workspacePath !== repo.workspacePath || latest.repo.workspaceId !== repo.workspaceId

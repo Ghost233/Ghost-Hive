@@ -150,7 +150,7 @@ async function bootRealApply(t, { manager = false, ownerSession = false, disable
   const sessions = new Map()
   const sessionCwds = new Map()
   const sessionParents = new Map()
-  const host = { promptBehavior: null }
+  const host = { promptBehavior: legacy === 'lost' ? req => req.requestId.startsWith('hive-standalone-owner-handoff-') ? 'throw' : 'accepted' : null }
   function addSession(id, cwd, parentSessionId = null) {
     const events = []
     const live = {
@@ -593,6 +593,17 @@ test('real apply: resume repairs an authorized legacy root and hands off once wi
   const execution = h.executionStore.getByIssue(ref.repoKey, ref.number)
   assert.equal(execution?.seats.length, 1, JSON.stringify(h.prompts.map(p => p.requestId)))
   assert.ok(!h.prompts.some(p => p.requestId.startsWith('hive-dispatch-fail:') && p.requestId.endsWith('source-unverified')))
+})
+
+test('real apply: repaired root reports missing owner receipt instead of stale authorization failure', async t => {
+  const h = await bootRealApply(t, { manager: true, legacy: 'lost' })
+  const notice = () => h.prompts.find(p => p.requestId.startsWith('hive-dispatch-fail:'))
+  const deadline = Date.now() + 8000
+  while (!notice() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 40))
+  assert.match(notice()?.text ?? '', /waiting-for-owner-receipt/)
+  assert.doesNotMatch(notice().text, /source-unverified/)
+  assert.equal(h.prompts.filter(p => p.requestId.startsWith('hive-standalone-owner-handoff-')).length, 1)
+  assert.ok(!h.executionStore.getByIssue('github.com/acme-org/alpha', 24))
 })
 
 test('real apply: a revoked request cannot repair or wake an old owner', async t => {

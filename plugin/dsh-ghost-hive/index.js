@@ -1326,7 +1326,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     }
   }
   const repoDescriptions = createRepoDescriptionService({
-    ctx, store, stateDir, consult, managerHandoverStore, authorizeRead: authorizeProjectMapRead,
+    ctx, store, stateDir, consult, managerHandoverStore, intakeStore, authorizeRead: authorizeProjectMapRead,
     assertCoordinator: (spaceId, sessionId) => {
       const space = store.getSpace(spaceId)
       const managerId = currentManagerSessionId(space)
@@ -3613,7 +3613,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           gated: true,
           error: !lifecycle.canAct()
             ? `Hive 自动调度已停用${lifecycle.snapshot().phase === 'awaiting-manual-resume' ? '，待确认恢复' : ''}。已保留登记，未发给负责人。恢复后可重试原交接。`
-            : '项目空间已暂停或不可用。已保留登记，未发给负责人。恢复后可重试原交接。',
+            : '任务、主管、仓库绑定或空间状态已变化。已保留登记，未发给负责人，请核对后重试。',
         }
         return { ...handoffBlocked(standaloneOwner.error), standaloneOwner }
       }
@@ -6832,7 +6832,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { plan: { type: 'object', additionalProperties: true, required: true } } },
-      render: (_args, value) => [{ type: 'text', text: value.takeover ? renderIntake(value.takeover) : renderCoordinatePlan(value.plan, value.acceptance) }],
+      render: (_args, value) => [{ type: 'text', text: value.takeover ? renderIntake(value.takeover) : [renderCoordinatePlan(value.plan, value.acceptance), ...(value.descriptionStatuses ?? [])].join('\n') }],
     },
     async execute(args, exec) {
       const result = await executeCoordinateIteration({
@@ -6847,7 +6847,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       })
       // Read-only plans have no registration and must never wake owners.
       for (const record of result.registration?.records ?? []) {
-        await ensureIssueDescription(record, exec.agent.session.id)
+        const note = await ensureIssueDescription(record, exec.agent.session.id)
+        if (note) (result.descriptionStatuses ??= []).push(`${record.repoKey}#${record.number} · ${descriptionStatus(note)}`)
       }
       return result
     },

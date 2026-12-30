@@ -184,6 +184,11 @@ export function createManagerDispatchFollowup({
       const post = findIntake(parsed.repoKey, parsed.number, spaceId)
       if (!active(spaceId) || !sameRound(post.intake) || isInactiveIntake(post.intake, post.all)) return
       if (isStaleExecution(executionStore?.getByIssue?.(parsed.repoKey, parsed.number), failure)) return
+      if (failure.sourceUnverified && !init.intake.standalone && post.intake.standalone) {
+        const receipt = post.intake.standalone.ownerHandoff
+        if (['accepted', 'observed'].includes(receipt?.outcome)) return
+        failure = { ...failure, reason: 'waiting-for-owner-receipt', detail: `归属已补齐，负责人收件未确认（${receipt?.outcome ?? '未送达'}）` }
+      }
       const targetNow = resolveTarget(spaceId, post.all)
       if (!targetNow.ok || targetNow.sessionId !== target.sessionId) return
       const text = `${DISPATCH_FAILURE_PREFIX}${parsed.issueKey} 自动调度失败：${failure.reason}（${redactSensitiveText(failure.detail).slice(0, 300)}）。请用 hive_query_issue_progress 核对原单与执行回执，在原授权内解决，勿重复派单。本通知不授予新权限。`

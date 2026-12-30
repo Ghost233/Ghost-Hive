@@ -57,7 +57,7 @@ function baseView(space, repo) {
  * queues one marked request, and persists the owner's reply as the authoritative note.
  */
 export function createRepoDescriptionService({
-  ctx, store, stateDir, consult, managerHandoverStore = null,
+  ctx, store, stateDir, consult, managerHandoverStore = null, intakeStore = null,
   assertCoordinator = null, canAct = null, storePath = null, authorizeRead = null,
   now = () => Date.now(), readVersion = readRepoVersion, intervalMinutes = DEFAULT_REPO_CHECK_INTERVAL_MINUTES,
   checksPath = null,
@@ -118,7 +118,8 @@ export function createRepoDescriptionService({
     if (!space || spaceLifecycleOf(space) !== 'active') return null
     if (typeof canAct === 'function' && canAct(space.id) !== true) return null
     if (!allSpaceRepos(space).some(repo => repositoryKey(repo) === pending.repositoryKey)) return null
-    const target = resolveSpaceManagerTarget({ spaceId: space.id, store, managerHandoverStore, workspaceRegistry: ctx.workspaceRegistry })
+    const target = resolveSpaceManagerTarget({ spaceId: space.id, store, managerHandoverStore, workspaceRegistry: ctx.workspaceRegistry,
+      intakes: intakeStore?.listTakeovers?.().filter(record => !record.standalone) ?? [] })
     if (!target.ok || target.sessionId === pending.ownerSessionId) return null
     return target
   }
