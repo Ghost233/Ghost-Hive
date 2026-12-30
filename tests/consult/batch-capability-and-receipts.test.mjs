@@ -242,6 +242,12 @@ test('mixed batch with allowPartial sends only ordinary read-only consults', asy
     assert.equal(partial.deliveredCount, 2)
     assert.equal(partial.blockedCount, 2)
     assert.deepEqual(h.calls.filter(c => c.type === 'create').map(c => c.workspaceId), ['ws-repo-02', 'ws-repo-03'])
+    // Changing the host preset on the existing owner must be reflected on the next request.
+    const ownerSessionId = h.store.getSpace(h.spaceId).businessRepos.find(r => r.workspaceId === 'ws-repo-02').owner.sessionId
+    h.ctx.permissionPresets.set(h.ctx.sessions.get(ownerSessionId), 'workspace-write')
+    const writable = await h.service.submitConsultation({ ...requests[1], consultId: 'rw-existing', question: '请修改 config.json。', requireWrite: true })
+    assert.equal(writable.ownerSessionId, ownerSessionId)
+    assert.equal(writable.delivered, true)
   } finally {
     h.cleanup()
   }

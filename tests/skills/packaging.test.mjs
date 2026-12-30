@@ -56,6 +56,7 @@ test('offline npm pack includes required modules and loads bundled skills from t
       'lib/owner/repo-note.js',
       'lib/owner/role-guidance.js',
       'lib/owner/split.js',
+      'lib/owner-async.js',
       'lib/repo/index.js',
       'lib/repository-account.js',
       'lib/resume-guidance.js',

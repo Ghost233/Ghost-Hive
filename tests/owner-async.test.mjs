@@ -260,12 +260,38 @@ test('revoking one queued repository leaves siblings authorized and releases ext
   assert.equal((await git(b.workspacePath, 'check-ignore', '.worktree/test')).trim(), '.worktree/test')
 })
 
+test('an accepted delegate cannot be paused and blindly dispatched twice', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-live-delegate-'))
+  const repo = makeRepoBinding(root, 'service')
+  const spaceId = 'sp-live'
+  const store = makeStore({ id: spaceId, multiRepoMode: false, repo, managerSessionId: 'mgr' })
+  const entered = makeDeferred(), release = makeDeferred()
+  let runs = 0
+  const svc = createOwnerAsyncService({ store, stateDir: root, delegateRunner: async () => {
+    runs++; entered.resolve(); await release.promise
+    return { status: 'succeeded', evidence: ['checked'] }
+  } })
+  t.after(() => { release.resolve(); svc.dispose(); fs.rmSync(root, { recursive: true, force: true }) })
+  const agent = makeUserAgent('mgr', '调查 acme-org/service')
+  const receipt = await svc.submit({ spaceId, operation: 'delegate-investigation', repository: repo.displayName, params: { goal: '调查仓库' } }, { agent })
+  await entered.promise
+  const control = { spaceId, taskId: receipt.items[0].taskId }
+  await assert.rejects(svc.submit({ ...control, action: 'pause' }, { agent }), { code: 'OWNER_TASK_ALREADY_RUNNING' })
+  assert.equal(svc.status(control, { agent }).items[0].status, 'running')
+  release.resolve()
+  await waitFor(() => svc.status(control, { agent }).items[0].status === 'succeeded')
+  assert.equal(runs, 1)
+})
+
 test('account maintenance reports local pin and actual branch access separately', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-pin-check-'))
   const repo = makeRepoBinding(await makeTempGitRepo(root, 'svc'), 'svc')
   const spaceId = 'sp-pin'
   const store = makeStore({ id: spaceId, name: 'Pin', managerSessionId: 'mgr', repo })
   const account = { login: 'alice', name: 'Alice Example', email: 'alice@example.invalid', origin: repo.remote.url }
+  const inherited = process.env.GH_TOKEN
+  process.env.GH_TOKEN = 'isolated-test-only'
+  t.after(() => { if (inherited === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = inherited })
   let available = false
   let pins = 0
   const svc = createOwnerAsyncService({ store, stateDir: path.join(root, 'state'),
@@ -275,6 +301,7 @@ test('account maintenance reports local pin and actual branch access separately'
       assert.equal(file, 'git')
       assert.deepEqual(args, ['-C', repo.workspacePath, 'ls-remote', '--exit-code', 'origin', 'refs/heads/main'])
       assert.equal(opts.env.GIT_TERMINAL_PROMPT, '0')
+      assert.equal(opts.env.GH_TOKEN, undefined)
       return { code: available ? 0 : 128, stdout: available ? 'a'.repeat(40) + '\trefs/heads/main' : '' }
     },
   })
@@ -368,7 +395,7 @@ test('strict server-side authorization rejects consults, spoofed fields, missing
   )
 })
 
-test('60-repo mixed batch freezes target list, preserves already-covered/conflict/excluded, and wakes zero owner models', async t => {
+test('60-repo mixed batch freezes target list, preserves already-covered/conflict/excluded, and routes only actionable exceptions to owners', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-owner-async-60-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const stateDir = path.join(root, 'state')
@@ -382,10 +409,10 @@ test('60-repo mixed batch freezes target list, preserves already-covered/conflic
   const coordDir = await makeTempGitRepo(root, 'coord')
   const coord = makeRepoBinding(coordDir, 'coord')
   const store = makeStore({ id: 'sp-60', name: 'Sixty', multiRepoMode: true, managerSessionId: 'mgr-1', coordinationRepo: coord, businessRepos: repos, lifecycle: { state: 'active', since: new Date().toISOString(), reason: null } })
-  let ownerWakes = 0
+  const notified = new Set()
   const svc = createOwnerAsyncService({
     store, stateDir, maxMaintenanceConcurrency: 6, notifyDebounceMs: 10,
-    ctx: { agents: { get: id => { if (id.startsWith('owner-')) ownerWakes += 1; return { status: 'idle', inject: async () => true } } } },
+    ctx: { agents: { get: id => { if (id.startsWith('owner-')) notified.add(id); return { status: 'idle', inject: async () => true } } } },
   })
   t.after(() => svc.dispose())
 
@@ -408,8 +435,8 @@ test('60-repo mixed batch freezes target list, preserves already-covered/conflic
   assert.equal(final.counts.succeeded, 20)
   assert.equal(final.counts.blocked, 20) // 15 dirty + 5 excluded
   assert.equal(final.items.some(i => i.repoKey.includes('late-61')), false)
-  // Normal maintenance never wakes 60 owner models
-  assert.equal(ownerWakes, 0)
+  await waitFor(() => notified.size >= 15)
+  assert.deepEqual(notified, new Set(repos.slice(40, 55).map(r => r.owner.sessionId)))
 })
 
 test('a held formal execution prevents a lightweight writer in the same repository', async t => {

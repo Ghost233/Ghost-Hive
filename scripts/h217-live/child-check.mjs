@@ -408,7 +408,7 @@ export async function runChildHostCheck({ keepTemp = false, scenario } = {}) {
       private: true,
       exports: { '.': './index.js', './package.json': './package.json' },
       dsh: { bundle: { patch: './cordis.patch.yml' } },
-      engines: { dsh: '0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-rc.1' },
+      engines: { dsh: JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'package.json'), 'utf8')).engines.dsh },
     }, null, 2))
     fs.writeFileSync(path.join(probeDir, 'cordis.patch.yml'), '- insert:\n    - id: child83-probe\n      name: "@local/child83-probe"\n')
     fs.writeFileSync(path.join(probeDir, 'index.js'), createProbePluginSource(bridgeToken, scenario))

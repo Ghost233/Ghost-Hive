@@ -667,12 +667,13 @@ export function createOwnerAsyncService({
   function resolveRecipientForTask(task) {
     const space = store.getSpace(task.spaceId)
     const isException = EXCEPTION_STATUSES.has(task.status)
-    const preferRole = isException && !task.crossRepo ? 'owner' : (task.submittedRole === 'owner' ? 'owner' : 'manager')
+    const localException = isException && !task.errorCode?.startsWith('AUTHORIZATION_')
+    const preferRole = localException || task.submittedRole === 'owner' ? 'owner' : 'manager'
     return resolveCurrentRecipient({
       space,
       repoKey: task.repoKey,
       preferRole,
-      fallbackSessionId: task.resultDestination?.sessionId ?? task.callerSessionId ?? null,
+      fallbackSessionId: null,
     })
   }
 
@@ -715,7 +716,14 @@ export function createOwnerAsyncService({
     notifyTimers.set(sessionId, timer)
   }
 
+  const onOwnerIdle = (session, event) => {
+    if (event?.type === 'turn/end' && Object.values(ledger.tasks).some(t => t.delivery?.status === 'waiting-idle' && t.delivery.toSessionId === session.id)) scheduleFlush(session.id)
+  }
+  ctx?.on?.('session/event', onOwnerIdle)
+
   async function flushNotifications(targetSessionId = null) {
+    const deliveryEpoch = epoch
+    if (disposed) return []
     const bySession = new Map()
     for (const task of Object.values(ledger.tasks)) {
       if (!task.delivery || !['pending', 'waiting-idle'].includes(task.delivery.status)) continue
@@ -727,17 +735,25 @@ export function createOwnerAsyncService({
       if (!recipient.sessionId || !spaceCanAct(task.spaceId)) continue
       if (task.crossRepo && Object.values(ledger.tasks).some(other => other.batchId === task.batchId && ['queued', 'running', 'recovering', 'waiting-lock'].includes(other.status))) continue
       if (targetSessionId && recipient.sessionId !== targetSessionId) { scheduleFlush(recipient.sessionId); continue }
-      const list = bySession.get(recipient.sessionId) ?? []
+      const group = JSON.stringify([task.spaceId, recipient.sessionId])
+      const list = bySession.get(group) ?? []
       list.push(task)
-      bySession.set(recipient.sessionId, list)
+      bySession.set(group, list)
     }
     const outcomes = []
-    for (const [sessionId, tasks] of bySession.entries()) {
+    for (const group of bySession.values()) {
+      if (disposed || deliveryEpoch !== epoch) break
+      const sessionId = group[0].delivery.toSessionId
+      const tasks = group.filter(t => ['pending', 'waiting-idle'].includes(t.delivery?.status) && spaceCanAct(t.spaceId) && resolveRecipientForTask(t).sessionId === sessionId)
+      if (!tasks.length) continue
       const liveAgent = typeof ctx?.agents?.get === 'function' ? ctx.agents.get(sessionId) : null
       const sessionController = typeof ctx?.get === 'function' ? (ctx.get('sessionController') ?? ctx.sessionController) : ctx?.sessionController
       const envelopeId = `otd-${randomUUID().slice(0, 12)}`
+      const batchIds = new Set(tasks.filter(t => t.crossRepo && t.resultDestination.role === 'manager').map(t => t.batchId))
+      const totals = [...batchIds].map(batchId => ({ batchId, counts: summarizeCounts(Object.values(ledger.tasks).filter(t => t.batchId === batchId)) }))
       const payload = {
         envelopeId,
+        totals,
         spaceId: tasks[0].spaceId,
         toSessionId: sessionId,
         count: tasks.length,
@@ -886,10 +902,12 @@ export function createOwnerAsyncService({
     const branch = raw.startsWith(remote + '/') ? raw.slice(remote.length + 1) : raw.replace(/^refs\/heads\//, '')
     const ref = 'refs/heads/' + branch
     let remoteVerified = false
-    if (branch && remote === 'origin') {
+    if (branch && remote === (repo.remote?.name || 'origin') && !remote.startsWith('-')) {
+      const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' }
+      for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'GH_DEBUG', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[key]
       try {
         const result = await exec('git', ['-C', repo.workspacePath, 'ls-remote', '--exit-code', remote, ref], {
-          signal, timeout: 15000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' },
+          signal, timeout: 15000, env,
         })
         remoteVerified = (result.code ?? 0) === 0 && String(result.stdout).split('\n').some(line => line.split('\t')[1] === ref)
       } catch { signal?.throwIfAborted() }
@@ -916,7 +934,7 @@ export function createOwnerAsyncService({
     if (beforePlan.problem) {
       return { status: 'blocked', errorCode: 'ACCOUNT_PLAN_BLOCKED', reason: safeText(beforePlan.problem, 300), verification: { verified: false, localPinned: false, remoteVerified: false }, evidence: [`plan:${safeText(beforePlan.problem, 120)}`] }
     }
-    if (beforePlan.fixed && beforePlan.login === acct.login && beforePlan.name === acct.name?.trim() && beforePlan.email === acct.email?.trim()) {
+    if (beforePlan.fixed && beforePlan.login?.toLowerCase() === acct.login.trim().toLowerCase() && beforePlan.name === acct.name?.trim() && beforePlan.email === acct.email?.trim()) {
       assertCurrent()
       return verifyPinnedBranch(repo, beforePlan.login, 'already-satisfied', signal)
     }
@@ -932,14 +950,14 @@ export function createOwnerAsyncService({
       origin: acct.origin.trim(),
       confirmed: true,
     }, assertCurrent, signal)
-    if (typeof store.updateRepository === 'function') {
-      try { store.updateRepository({ spaceId: task.spaceId, workspaceId: task.workspaceId, account }) } catch { /* keep evidence */ }
-    }
     const afterFacts = await inspectRepo(repo.workspacePath)
     const afterPlan = await planAccount(afterFacts, { checkAccess: true, signal })
     assertCurrent()
-    if (!afterPlan.fixed || afterPlan.problem || afterPlan.login !== acct.login.trim() || afterPlan.name !== acct.name.trim() || afterPlan.email !== acct.email.trim()) {
+    if (!afterPlan.fixed || afterPlan.problem || afterPlan.login?.toLowerCase() !== acct.login.trim().toLowerCase() || afterPlan.name !== acct.name.trim() || afterPlan.email !== acct.email.trim()) {
       return { status: 'unknown', errorCode: 'ACCOUNT_VERIFY_FAILED', reason: '本地账号或提交身份未通过回读核验。', verification: { verified: false, localPinned: afterPlan.fixed === true, remoteVerified: false }, evidence: [] }
+    }
+    if (typeof store.updateRepository === 'function') {
+      try { store.updateRepository({ spaceId: task.spaceId, workspaceId: task.workspaceId, account }) } catch { /* keep evidence */ }
     }
     return verifyPinnedBranch(repo, afterPlan.login, 'succeeded', signal)
   }
@@ -1686,7 +1704,7 @@ export function createOwnerAsyncService({
     } catch (error) {
       if (jobEpoch !== epoch || disposed || ['revoked', 'escalated'].includes(task.status)) return
       const code = error?.code ?? 'TASK_FAILED'
-      const st = code === 'AUTHORIZATION_REVOKED' ? 'revoked' : (code === 'TASK_PAUSED' || code === 'SPACE_INACTIVE' ? 'paused' : 'blocked')
+      const st = code === 'AUTHORIZATION_REVOKED' ? 'revoked' : (code === 'TASK_PAUSED' || code === 'SPACE_INACTIVE' ? 'unknown' : 'blocked')
       const updated = markTask(taskId, {
         status: st,
         errorCode: code,
@@ -1798,6 +1816,12 @@ export function createOwnerAsyncService({
       return false
     })
     if (targets.length === 0) throw new OwnerAsyncError('OWNER_TASK_NOT_FOUND', '未找到匹配的可操作交办任务。')
+    if (action === 'pause' && targets.some(t => t.status === 'running' || t.status === 'recovering' || inFlightTasks.has(t.taskId))) {
+      throw new OwnerAsyncError('OWNER_TASK_ALREADY_RUNNING', '仅能暂停尚未开始的任务。已执行的任务请核对原会话进度。')
+    }
+    if (action === 'resume' && targets.some(t => t.status === 'paused' && (t.delegate?.deliveryId || t.startedAt))) {
+      throw new OwnerAsyncError('OWNER_TASK_RECONCILE_REQUIRED', '任务已开始，先核对原执行结果，不重复派发。')
+    }
     const cleanReason = safeText(reason ?? '', 300) || null
     for (const task of targets) {
       if (action === 'pause') {
@@ -1818,14 +1842,13 @@ export function createOwnerAsyncService({
         // A batch shares evidence of consent. Revocation is scoped to the selected task.
         if (TERMINAL_STATUSES.has(task.status)) continue
         activeControllers.get(task.taskId)?.abort()
-        if (!TERMINAL_STATUSES.has(task.status)) {
-          task.status = 'revoked'
-          task.errorCode = 'AUTHORIZATION_REVOKED'
-          task.reason = cleanReason ?? '授权已撤销，停止后续写入（已发生的副作用如实保留）。'
-          task.queueReason = null
-          task.finishedAt = nowIso()
-          task.updatedAt = nowIso()
-        }
+        task.status = 'revoked'
+        task.errorCode = 'AUTHORIZATION_REVOKED'
+        task.reason = cleanReason ?? '授权已撤销，停止后续写入（已发生的副作用如实保留）。'
+        task.queueReason = null
+        task.finishedAt = nowIso()
+        task.updatedAt = nowIso()
+        enqueueNotification(task)
       } else if (action === 'retry-notification') {
         if (['delivery-failed', 'delivery-unknown'].includes(task.delivery?.status)) {
           task.delivery.status = 'pending'
@@ -1944,9 +1967,9 @@ export function createOwnerAsyncService({
     const payloadDigest = sha256(stableStringify({ spaceId, operation, frozenTargets, params, ticket: input.ticket ?? null }))
 
     function existingReceipt() {
-      const previous = Object.values(ledger.batches).find(b => b.requestId === requestId)
+      const previous = Object.values(ledger.batches).find(b => b.spaceId === spaceId && b.requestId === requestId)
       if (!previous) return null
-      if (previous.spaceId !== spaceId || previous.callerSessionId !== sessionId || previous.payloadDigest !== payloadDigest) {
+      if (previous.callerRole !== caller.role || previous.payloadDigest !== payloadDigest) {
         throw new OwnerAsyncError('OWNER_TASK_CONFLICT', `requestId ${requestId} 已被不同目标或内容使用，拒绝覆盖。`)
       }
       return buildBatchReceipt(previous, { duplicate: true })
@@ -2093,6 +2116,9 @@ export function createOwnerAsyncService({
     }
     updateBatchAggregate(batchId)
     persist()
+    for (const task of Object.values(ledger.tasks)) {
+      if (task.batchId === batchId && task.delivery?.toSessionId) scheduleFlush(task.delivery.toSessionId)
+    }
     // Schedule background work WITHOUT awaiting it so manager/owner turns finish immediately.
     setImmediate(pumpQueue)
     return buildBatchReceipt(batch, { duplicate: false })
@@ -2324,6 +2350,7 @@ export function createOwnerAsyncService({
   }
 
   function dispose() {
+    ctx?.off?.('session/event', onOwnerIdle)
     disposed = true
     for (const controller of activeControllers.values()) controller.abort()
     activeControllers.clear()
