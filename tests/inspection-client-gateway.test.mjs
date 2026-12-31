@@ -87,9 +87,12 @@ test('owner can prepare rules without Auto and toggle only while connected', asy
   const { Context } = await import('@deepseek-ai/cordis')
   const ctx = new Context()
   ctx.provide('workspaceRegistry', { list: () => [{ id: 'ws', sessionIds: ['worker'] }] })
-  const settings = services.hiveRuleSettings = registerRuleSettings(ctx, root, root)
+  ctx.provide('profileContext', { dir: root })
+  const settings = services.hiveRuleSettings = registerRuleSettings(ctx, root, null)
+  assert.ok(settings, 'Station registers rule management without an exported profile directory')
   baseCtx.reflect.props.hiveRuleSettings = { type: 'service' }
   baseCtx.extend = fields => ctx.extend(fields)
+  assert.equal(gateway.claimsEndpoint('hiveRuleSettings/manage'), true)
   const rpc = (input, user = peer) => gateway.dispatchRpc('hiveRuleSettings/manage', { args: { input } }, new AbortController().signal, user)
   const list = await rpc({ action: 'list' })
   assert.ok(list.ok, list.error?.message)
