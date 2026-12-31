@@ -182,7 +182,7 @@ async function setupRealApplyFixture(t) {
     create: async ({ cwd, workspaceId }) => {
       const sessionId = 'session-exec-' + (sessions.size + 1)
       const resolvedCwd = cwd ?? (workspaceId ? workspaceRegistry.get(workspaceId)?.path : undefined)
-      sessions.set(sessionId, { sessionId, cwd: resolvedCwd, running: false, queue: [], events: [] })
+      sessions.set(sessionId, { id: sessionId, header: { cwd: resolvedCwd }, sessionId, cwd: resolvedCwd, running: false, queue: [], events: [] })
       return { sessionId }
     },
     list: async () => ({ items: [...sessions.values()].map(s => ({ sessionId: s.sessionId, cwd: s.cwd })) }),
@@ -210,6 +210,11 @@ async function setupRealApplyFixture(t) {
     },
   }
 
+  const agents = { get: id => sessions.has(id) ? { id, session: sessions.get(id) } : undefined }
+  const workingDirectory = {
+    get: session => session.cwd,
+    async set(agent, cwd) { agent.session.cwd = cwd },
+  }
   const prAdapter = makeFakePrAdapter()
   const captured = []
   const noop = () => {}
@@ -219,7 +224,7 @@ async function setupRealApplyFixture(t) {
     workspaceRegistry,
     sessionController,
     sessions: {},
-    agents: { get: id => sessions.get(id) ? { id } : undefined },
+    agents, workingDirectory,
     permissionPresets: {},
     llm: {},
     jobs: {},
@@ -253,7 +258,7 @@ async function setupRealApplyFixture(t) {
 
   return {
     root, stateDir, realRepo, env, space, tool, bootPlugin, ownerAgent, strangerAgent, managerAgent,
-    workspaceRegistry, sessionController, sessions, prompts, prAdapter,
+    workspaceRegistry, sessionController, sessions, prompts, prAdapter, agents, workingDirectory,
     stores: () => {
       const host = getHostEntry('dsh-ghost-hive')
       assert.ok(host, 'apply() must register host entry')
@@ -318,11 +323,14 @@ test('real apply public tools wire shared delivery selection, writer release, re
     space: f.space, intake: i51, slot: slot51,
     intakeStore: s.intakeStore, worktreeStore: s.worktreeStore, executionStore: s.executionStore,
     iterationStore: s.iterationStore, sessionController: f.sessionController,
-    workspaceRegistry: f.workspaceRegistry, agents: { get: id => f.sessions.get(id) ? { id } : undefined },
+    workspaceRegistry: f.workspaceRegistry, agents: f.agents, workingDirectory: f.workingDirectory,
     subagents: {}, deliveryId: 'del-51-1', instruction: 'work on 51', env: f.env,
     sharedDelivery: arranged.arrangement.tickets.find(x => x.key === keyOf(51)).sharedDelivery,
   })
   assert.ok(d51.worktreePath)
+  const worker = f.sessions.get(d51.sessionId)
+  assert.equal(worker.header.cwd, f.realRepo)
+  assert.equal(worker.cwd, d51.worktreePath)
 
   // Releasing writer lock via hive_owner_arrange_tasks while #51 has an in-flight delivery is refused.
   await assert.rejects(
@@ -407,7 +415,7 @@ test('real apply public tools wire shared delivery selection, writer release, re
     space: f.space, intake: i52, slot: slot52,
     intakeStore: s.intakeStore, worktreeStore: s.worktreeStore, executionStore: s.executionStore,
     iterationStore: s.iterationStore, sessionController: f.sessionController,
-    workspaceRegistry: f.workspaceRegistry, agents: { get: id => f.sessions.get(id) ? { id } : undefined },
+    workspaceRegistry: f.workspaceRegistry, agents: f.agents, workingDirectory: f.workingDirectory,
     subagents: {}, deliveryId: 'del-52-1', instruction: 'work on 52', env: f.env,
     sharedDelivery: arranged.arrangement.tickets.find(x => x.key === keyOf(52)).sharedDelivery,
   })
@@ -422,7 +430,7 @@ test('real apply public tools wire shared delivery selection, writer release, re
       space: f.space, intake: i51, slot: slot51,
       intakeStore: s.intakeStore, worktreeStore: s.worktreeStore, executionStore: s.executionStore,
       iterationStore: s.iterationStore, sessionController: f.sessionController,
-      workspaceRegistry: f.workspaceRegistry, agents: { get: id => f.sessions.get(id) ? { id } : undefined },
+      workspaceRegistry: f.workspaceRegistry, agents: f.agents, workingDirectory: f.workingDirectory,
       subagents: {}, deliveryId: 'del-51-retry', instruction: 'retry 51', env: f.env,
     }),
     err => err.code === 'SHARED_WORKTREE_WRITER_CONFLICT',
@@ -461,7 +469,7 @@ test('real apply public tools wire shared delivery selection, writer release, re
       repoKey: REPO_KEY, number: 51, action: 'redispatch',
       executionStore: s.executionStore, intakeStore: s.intakeStore, worktreeStore: s.worktreeStore,
       iterationStore: s.iterationStore, sessionController: f.sessionController,
-      workspaceRegistry: f.workspaceRegistry, agents: { get: id => f.sessions.get(id) ? { id } : undefined },
+      workspaceRegistry: f.workspaceRegistry, agents: f.agents, workingDirectory: f.workingDirectory,
       subagents: {}, resolveSpace: () => f.space,
     }),
     err => err.code === 'SHARED_WORKTREE_WRITER_CONFLICT',

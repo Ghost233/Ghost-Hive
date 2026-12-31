@@ -116,6 +116,10 @@ function makeFixture(t) {
 
   const sessions = new Map()
   const liveSessions = new Map()
+  const workingDirectory = {
+    get: session => sessions.get(session.id).cwd,
+    async set(agent, cwd) { sessions.get(agent.session.id).cwd = cwd },
+  }
   const permissionCalls = []
   let seq = 0
   const calls = { created: [], prompted: [] }
@@ -131,7 +135,7 @@ function makeFixture(t) {
         state: { running: false, queue: [], pendingInput: [] },
       }
       sessions.set(sessionId, entry)
-      liveSessions.set(sessionId, { id: sessionId, permissionPreset: 'default' })
+      liveSessions.set(sessionId, { id: sessionId, header: { cwd: resolvedCwd }, permissionPreset: 'default' })
       calls.created.push({ sessionId, cwd: resolvedCwd })
       return { sessionId }
     },
@@ -174,7 +178,7 @@ function makeFixture(t) {
     },
   }
 
-  const agents = { get: id => (sessions.has(id) ? { id, status: 'idle' } : undefined) }
+  const agents = { get: id => (sessions.has(id) ? { id, status: 'idle', session: liveSessions.get(id) } : undefined) }
   const subagents = { list: () => [] }
   const jobs = { list: () => [] }
   const setPermission = (live, preset) => {
@@ -225,7 +229,7 @@ function makeFixture(t) {
   return {
     root, origin, checkout, wtRoot, baseCommit, gitEnv, prepareWorktree, stateDir, space,
     intakeStore, executionStore, worktreeStore, arrangementStore,
-    workspaceRegistry, sessions, liveSessions, permissionCalls, calls,
+    workspaceRegistry, sessions, liveSessions, workingDirectory, permissionCalls, calls,
     sessionController, agents, subagents, jobs, setPermission,
     addIntake, slotOf,
   }
@@ -239,7 +243,7 @@ test('capacity-service does not override prior no-worktree mode with noWorktree:
   const first = await dispatchIssueExecution({
     space: f.space, intake, slot: f.slotOf(101),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'investigation',
@@ -260,7 +264,7 @@ test('capacity-service does not override prior no-worktree mode with noWorktree:
 
   const services = {
     workspaceRegistry: f.workspaceRegistry,
-    sessionController: f.sessionController,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory,
     agents: f.agents,
     subagents: f.subagents,
     jobs: f.jobs,
@@ -347,7 +351,7 @@ test('capacity-service admission holds SHARED_WORKTREE_NOWORKTREE_CONFLICT for w
   const prior202 = await dispatchIssueExecution({
     space: f.space, intake: intake202, slot: f.slotOf(202),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'verification',
@@ -370,7 +374,7 @@ test('capacity-service admission holds SHARED_WORKTREE_NOWORKTREE_CONFLICT for w
 
   const services = {
     workspaceRegistry: f.workspaceRegistry,
-    sessionController: f.sessionController,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory,
     agents: f.agents,
     subagents: f.subagents,
     jobs: f.jobs,
@@ -420,7 +424,7 @@ test('dispatchIssueExecution enforces no-worktree mutex with sharedDelivery and 
     () => dispatchIssueExecution({
       space: f.space, intake: intake301, slot: f.slotOf(301),
       intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       worktreeMode: 'no-worktree',
@@ -434,7 +438,7 @@ test('dispatchIssueExecution enforces no-worktree mutex with sharedDelivery and 
   const nw301 = await dispatchIssueExecution({
     space: f.space, intake: intake301, slot: f.slotOf(301),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'investigation',
@@ -447,7 +451,7 @@ test('dispatchIssueExecution enforces no-worktree mutex with sharedDelivery and 
     () => dispatchIssueExecution({
       space: f.space, intake: intake301, slot: f.slotOf(301),
       intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       sharedDelivery: { key: 'del-300', mode: 'serial' },
@@ -461,7 +465,7 @@ test('dispatchIssueExecution enforces no-worktree mutex with sharedDelivery and 
     () => dispatchIssueExecution({
       space: f.space, intake: intake301, slot: f.slotOf(301),
       intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       worktreeMode: 'worktree',
@@ -479,7 +483,7 @@ test('dispatchIssueExecution enforces no-worktree mutex with sharedDelivery and 
   const esc301 = await dispatchIssueExecution({
     space: f.space, intake: intake301, slot: f.slotOf(301),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'worktree',
@@ -501,7 +505,7 @@ test('dispatchIssueExecution enforces no-worktree mutex with sharedDelivery and 
     () => dispatchIssueExecution({
       space: f.space, intake: intake302, slot: f.slotOf(302),
       intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       sharedDelivery: { key: 'del-300', mode: 'serial', fromIssue: 301 },
@@ -529,7 +533,7 @@ test('recoverIssueExecution preserves no-worktree redispatch without writer lock
   const nw401 = await dispatchIssueExecution({
     space: f.space, intake: intake401, slot: f.slotOf(401),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'investigation',
@@ -549,7 +553,7 @@ test('recoverIssueExecution preserves no-worktree redispatch without writer lock
   const redisp = await recoverIssueExecution({
     repoKey: REPO_KEY, number: 401, action: 'redispatch',
     executionStore: f.executionStore, intakeStore: f.intakeStore, worktreeStore: f.worktreeStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     resolveSpace: () => f.space,
@@ -566,7 +570,7 @@ test('recoverIssueExecution preserves no-worktree redispatch without writer lock
   const shared402 = await dispatchIssueExecution({
     space: f.space, intake: intake402, slot: f.slotOf(402),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     sharedDelivery: { key: 'del-400', mode: 'serial' },
     deliveryId: 'd-402-1',
@@ -582,7 +586,7 @@ test('recoverIssueExecution preserves no-worktree redispatch without writer lock
     () => recoverIssueExecution({
       repoKey: REPO_KEY, number: 402, action: 'reopen',
       executionStore: f.executionStore, intakeStore: f.intakeStore, worktreeStore: f.worktreeStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       resolveSpace: () => f.space,
     }),
@@ -594,7 +598,7 @@ test('recoverIssueExecution preserves no-worktree redispatch without writer lock
 function makeManagedHost(f, { space = f.space, lifecycleGate = null, readIssue = null } = {}) {
   const services = {
     workspaceRegistry: f.workspaceRegistry,
-    sessionController: f.sessionController,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory,
     agents: f.agents,
     subagents: f.subagents,
     jobs: f.jobs,
@@ -650,7 +654,7 @@ test('resumeManaged automatically reopens a lost no-worktree session read-only w
   const first = await dispatchIssueExecution({
     space: f.space, intake, slot: f.slotOf(501),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'verification', verificationTarget: target,
@@ -699,7 +703,7 @@ test('resumeManaged refuses no-worktree auto-reopen on pause, space/workspace dr
   const first = await dispatchIssueExecution({
     space: f.space, intake, slot: f.slotOf(502),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'verification', verificationTarget: target,
@@ -773,7 +777,7 @@ test('resumeManaged refuses no-worktree auto-reopen on pause, space/workspace dr
   // Reopen store view through a fresh intakeStore passed to a new managed host.
   const reloadedIntake = openIntakeStore(intakeFile)
   const services = {
-    workspaceRegistry: f.workspaceRegistry, sessionController: f.sessionController,
+    workspaceRegistry: f.workspaceRegistry, sessionController: f.sessionController, workingDirectory: f.workingDirectory,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs, sessions: f.liveSessions,
   }
   await createCapacityService(
@@ -800,7 +804,7 @@ test('resumeManaged preserves HEAD verification for normal worktree code-change 
   const first = await dispatchIssueExecution({
     space: f.space, intake, slot: f.slotOf(503),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     deliveryId: 'd-503-1',
     prepareWorktree: f.prepareWorktree,
