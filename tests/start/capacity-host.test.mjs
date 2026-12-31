@@ -226,6 +226,84 @@ test('isolated Host queue: a pending or denied head is never reserved and the ne
   assert.equal(deniedHost.controller.calls.prompted.length, 1)
 })
 
+test('context alone never blocks a first prompt or counts as its receipt', async t => {
+  const h = createStartHost(t, { mode: 'full' })
+  const state = h.controller.state.bind(h.controller)
+  h.controller.state = async request => {
+    const current = await state(request)
+    current.queue.push({ placement: 'context', id: 'workspace-note' })
+    return current
+  }
+  h.addIssue(17, { text: START_17 })
+  await h.capacityService.tick()
+  assert.equal(h.controller.calls.prompted.length, 1)
+})
+
+test('first prompt waits for native queue, then resumes once in the same session', async t => {
+  const h = createStartHost(t, { mode: 'full' })
+  const create = h.controller.create.bind(h.controller)
+  h.controller.create = async request => {
+    const opened = await create(request)
+    h.controller.sessions.get(opened.sessionId).state.queue.push({ rpcId: 'other' })
+    return opened
+  }
+  h.addIssue(17, { text: START_17 })
+  const get = () => h.executionStore.getByIssue(REPO, 17)
+  const result = await h.capacityService.tick()
+  assert.equal(result.results[0].ok, false)
+  const blocked = get()
+  assert.equal(blocked.status, 'prepared')
+  assert.equal(blocked.seats.at(-1).evidence.reason, 'execution-queued')
+  assert.equal(blocked.seats.at(-1).status, 'released')
+  assert.equal(blocked.deliveries.length, 0)
+  assert.equal(h.controller.calls.prompted.length, 0)
+  const session = h.controller.sessions.get(blocked.sessionId)
+  await h.capacityService.tick()
+  assert.equal(get().seats.length, 1)
+  session.state.queue = []
+  for (let i = 0; i < 80 && !get().deliveries.length; i++) await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(h.controller.calls.created.length, 1)
+  assert.equal(h.controller.calls.prompted.length, 1)
+  assert.equal(get().sessionId, blocked.sessionId)
+  assert.equal(get().deliveries[0].id, blocked.seats[0].evidence.deliveryId)
+  assert.ok(['observed', 'accepted'].includes(get().deliveries[0].status))
+})
+
+test('legacy undelivered seat reconciles an exact native receipt without resending', async t => {
+  const h = createStartHost(t, { mode: 'full' })
+  const state = h.controller.state.bind(h.controller)
+  h.controller.state = async request => ({ ...await state(request), queue: [{ placement: 'steering' }] })
+  h.addIssue(17, { text: START_17 })
+  await h.capacityService.tick()
+  const record = h.executionStore.getByIssue(REPO, 17)
+  const requestId = record.seats.at(-1).evidence.deliveryId
+  h.executionStore.update(record.id, next => {
+    next.status = 'dispatched'
+    next.seats.at(-1).releaseReason = 'manual-gate-latched-precheck'
+    next.seats.at(-1).evidence = { deliveryId: requestId }
+  })
+  h.controller.state = state
+  await h.controller.prompt({ sessionId: record.sessionId, requestId })
+  await h.capacityService.tick()
+  const latest = h.executionStore.getById(record.id)
+  assert.equal(h.controller.calls.prompted.length, 1)
+  assert.equal(latest.deliveries[0]?.id, requestId)
+  assert.equal(latest.deliveries[0]?.status, 'observed')
+})
+
+test('revoking a blocked first prompt prevents the idle retry', async t => {
+  const h = createStartHost(t, { mode: 'full' })
+  const state = h.controller.state.bind(h.controller)
+  h.controller.state = async request => ({ ...await state(request), queue: [{ placement: 'queued' }] })
+  const { record } = h.addIssue(17, { text: START_17 })
+  await h.capacityService.tick()
+  record.startIntent.revoked = true
+  h.controller.state = state
+  await new Promise(resolve => setTimeout(resolve, 1250))
+  assert.equal(h.controller.calls.prompted.length, 0)
+  assert.equal(h.executionStore.getByIssue(REPO, 17).seats.length, 1)
+})
+
 test('isolated Host race window: policy tightened during preparation is rechecked before the native prompt and blocks it', async (t) => {
   let calls = 0
   const h = createStartHost(t, {
