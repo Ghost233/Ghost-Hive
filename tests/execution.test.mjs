@@ -4,9 +4,20 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openExecutionStore, ExecutionStoreError } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
-import { dispatchIssueExecution, syncExecution, buildDispatchPrompt } from '../plugin/dsh-ghost-hive/lib/execution.js'
+import { listedDirectory, dispatchIssueExecution, syncExecution, buildDispatchPrompt } from '../plugin/dsh-ghost-hive/lib/execution.js'
 
 const BASE_COMMIT = 'a'.repeat(40)
+
+test('cold executors use the last native directory change and never assume an unreadable history is idle', async () => {
+  const row = { sessionId: 'cold', cwd: '/repo' }
+  const workingDirectory = { get() { throw new Error('no live session') } }
+  const controller = { events: async () => ({ records: [12, 13].map(seq => ({
+    type: 'workspace-root/change', seq, data: { cwd: '/repo/.worktree/issue-' + seq },
+  })), hasMore: false }) }
+  assert.equal(await listedDirectory(row, null, workingDirectory, controller), '/repo/.worktree/issue-13')
+  controller.events = async () => { throw new Error('unreadable') }
+  await assert.rejects(listedDirectory(row, null, workingDirectory, controller), /unreadable/)
+})
 
 function tempRoot(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-execution-'))

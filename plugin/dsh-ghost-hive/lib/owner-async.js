@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { allSpaceRepos, displayRepository, repositoryKey, resolveRepository } from './multi-repo.js'
 import { spaceLifecycleOf } from './store.js'
 import { isBusinessRepo } from './standalone/model.js'
-import { assertExecutionWorkspace, matchesBinding, workspaceDirectory } from './workspace.js'
+import { assertExecutionWorkspace, assertGroupedSession, matchesBinding, workspaceDirectory } from './workspace.js'
 import { inspectRepository, sanitizeRemoteUrl } from './inspect.js'
 import { accountPlan, pinAccount } from './repository-account.js'
 import { assertMainCheckoutUnchanged, initializeWorktreeIgnore, repositoryGitEnv, pendingRepoWrite, repoWriteLockStatus, snapshotMainCheckout, withRepoWriteLock } from './worktree.js'
@@ -1731,7 +1731,8 @@ export function createOwnerAsyncService({
       mainBefore = await snapshotMainCheckout(exec, repoPath)
     }
 
-    // Create/verify the dedicated native workspace and session membership (matching execution.js).
+    const workingDirectory = ctx?.get?.('workingDirectory') ?? ctx?.workingDirectory
+    // Keep maintenance sessions in the bound repo with their own effective cwd.
     let workspace = null
     let sessionId = null
     try {
@@ -1739,14 +1740,13 @@ export function createOwnerAsyncService({
         const created = await createExecutionSession({
           sessionController,
           workspaceRegistry,
+          repo, workingDirectory, agents: ctx?.get?.('agents') ?? ctx?.agents, signal,
           worktreePath: targetCwd,
           issueKey: `maint-${task.taskId}`,
         })
         workspace = created.workspace
         sessionId = created.sessionId ?? null
-        if (!workspace || workspace.id === repo.workspaceId) {
-          throw new OwnerAsyncError('DELEGATE_WORKSPACE_NOT_ISOLATED', '写入任务必须使用独立于主检出的专属工作区。')
-        }
+        if (!workspace || targetCwd === repoPath) throw new OwnerAsyncError('DELEGATE_WORKSPACE_NOT_ISOLATED', '写入任务必须使用独立工作树。')
         assertExecutionWorkspace(workspaceRegistry, workspace, targetCwd)
       } else {
         workspace = workspaceRegistry.get(repo.workspaceId)
@@ -1793,17 +1793,20 @@ export function createOwnerAsyncService({
         evidence: [`session:${sessionId}`, `workspace:${workspace.id}`],
       }
     }
-    if (typeof live.cwd === 'string' && canonicalizePath(live.cwd) !== targetCwd) {
+    const grouped = requiresWrite && workspace.id === repo.workspaceId
+    const currentCwd = grouped ? workingDirectory?.get?.(live) : live.cwd
+    if ((grouped || typeof currentCwd === 'string') && (!currentCwd || canonicalizePath(currentCwd) !== targetCwd)) {
       return {
         status: 'blocked',
         errorCode: 'DELEGATE_WORKSPACE_MISMATCH',
-        reason: `会话 ${sessionId} 工作目录 ${live.cwd} 与目标目录 ${targetCwd} 不一致，拒绝投递。`,
+        reason: `会话 ${sessionId} 工作目录 ${currentCwd} 与目标目录 ${targetCwd} 不一致，拒绝投递。`,
         evidence: [`session:${sessionId}`, `workspace:${workspace.id}`],
       }
     }
     try {
-      assertSingleDirWriteRoot(workspaceRegistry, live.defaultEnvironmentId, targetCwd, '临时会话')
-      assertSingleDirWriteRoot(workspaceRegistry, workspace.defaultEnvironmentId, targetCwd, '专属工作区')
+      const initialDir = grouped ? repoPath : targetCwd
+      assertSingleDirWriteRoot(workspaceRegistry, live.defaultEnvironmentId, initialDir, '临时会话')
+      assertSingleDirWriteRoot(workspaceRegistry, workspace.defaultEnvironmentId, initialDir, '仓库工作区')
     } catch (error) {
       return {
         status: 'blocked',
@@ -1850,6 +1853,7 @@ export function createOwnerAsyncService({
       }
     }
 
+    if (grouped) assertGroupedSession({ workspaceRegistry, workspace: workspaceRegistry.get(workspace.id), session: live, workingDirectory, repo, worktreePath: targetCwd })
     const deliveryId = `otm-${randomUUID().slice(0, 12)}`
     task.delegate = {
       ...task.delegate,

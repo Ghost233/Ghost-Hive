@@ -123,7 +123,7 @@ function makeStrictHost(mainDir, mainWsId, {
     return ws
   }
 
-  registerWorkspace(mainWsId, mainDir, 'Main Checkout').sessionIds.push('owner-' + path.basename(mainDir))
+  registerWorkspace(mainWsId, mainDir, 'Main Checkout', extraResource ? [{ kind: 'dir', path: mainDir }, extraResource] : undefined).sessionIds.push('owner-' + path.basename(mainDir))
 
   const workspaceRegistry = {
     list: () => [...workspaces.values()],
@@ -154,6 +154,7 @@ function makeStrictHost(mainDir, mainWsId, {
         id: sessionId,
         workspaceId: overrideLiveWorkspaceId ?? args.workspaceId,
         defaultEnvironmentId: ws.defaultEnvironmentId,
+        header: { cwd: ws.path },
         cwd: overrideLiveCwd ?? ws.path,
         permissionPreset: null,
       }
@@ -186,9 +187,9 @@ function makeStrictHost(mainDir, mainWsId, {
         { seq: nextSeq(), type: 'turn/start', time: Date.now(), data: { turn: turnNum } },
         { seq: nextSeq(), type: 'user/message', time: Date.now(), data: { role: 'user', source: { kind: 'user', rpcId: req.requestId }, content: req.content } },
       )
-      const ws = workspaces.get(liveSessions.get(req.sessionId)?.workspaceId)
+      const live = liveSessions.get(req.sessionId)
       const finish = async () => {
-        const turnResult = onTurn ? await onTurn({ req, cwd: ws?.path, mainDir, sessionId: req.sessionId }) : { endKind: 'completed', text: `${OWNER_TASK_RESULT_PREFIX}{"status":"succeeded","summary":"ok","evidence":["done"]}` }
+        const turnResult = onTurn ? await onTurn({ req, cwd: live?.cwd, mainDir, sessionId: req.sessionId }) : { endKind: 'completed', text: `${OWNER_TASK_RESULT_PREFIX}{"status":"succeeded","summary":"ok","evidence":["done"]}` }
         if (turnResult === 'hang') return
         if (turnResult.text) {
           log.push({ seq: nextSeq(), type: 'assistant/message', time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: turnResult.text }] } } })
@@ -242,14 +243,18 @@ function makeStrictHost(mainDir, mainWsId, {
   }
 
   return {
-    ctx: { sessionController, workspaceRegistry, sessions: { get: id => liveSessions.get(id) }, permissionPresets },
+    ctx: {
+      sessionController, workspaceRegistry, sessions: { get: id => liveSessions.get(id) }, permissionPresets,
+      agents: { get: id => ({ session: liveSessions.get(id) }) },
+      workingDirectory: { get: live => live.cwd, async set(agent, cwd) { agent.session.cwd = cwd } },
+    },
     calls,
     workspaces,
     liveSessions,
   }
 }
 
-test('strict native delegate-maintenance: creates dedicated workspace, enforces preset, queues prompt, waits for correlated turn, verifies committed & untracked files', async t => {
+test('strict native delegate-maintenance: shares the repo workspace, isolates cwd, enforces preset, queues prompt, waits for correlated turn, verifies committed & untracked files', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-del-host-ok-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const mainDir = await makeRepo(root, 'svc')
@@ -285,7 +290,8 @@ test('strict native delegate-maintenance: creates dedicated workspace, enforces 
   })
   assert.notEqual(observedCwd, mainDir)
   assert.ok(observedCwd.startsWith(path.join(mainDir, '.worktree') + path.sep))
-  assert.equal(host.calls.create[0].workspaceId === 'ws-main', false, 'must use dedicated isolated workspace')
+  assert.equal(host.calls.create[0].workspaceId, 'ws-main')
+  assert.equal(host.workspaces.size, 1)
   assert.equal(host.calls.attach.length, 1)
   assert.equal(host.calls.presetSet[0].preset, 'workspace-write')
   assert.equal(host.calls.prompt[0].mode, 'queue')
@@ -309,7 +315,7 @@ test('strict native delegate rejects missing/false/mismatched permissions and ba
     ['set-returns-false', { presetSetImpl: async () => false }, 'DELEGATE_PERMISSION_LOCK_FAILED'],
     ['current-mismatch', { presetCurrentImpl: () => 'danger-full-access' }, 'DELEGATE_PERMISSION_LOCK_FAILED'],
     ['extra-write-root', { extraResource: { kind: 'dir', path: root } }, 'DELEGATE_WORKSPACE_MISMATCH'],
-    ['wrong-live-workspace', { overrideLiveWorkspaceId: 'ws-main' }, 'DELEGATE_WORKSPACE_MISMATCH'],
+    ['wrong-live-workspace', { overrideLiveWorkspaceId: 'another-workspace' }, 'DELEGATE_WORKSPACE_MISMATCH'],
     ['wrong-live-cwd', { overrideLiveCwd: root }, 'DELEGATE_WORKSPACE_MISMATCH'],
     ['missing-live', { missingLive: true }, 'DELEGATE_PERMISSION_LOCK_REQUIRED'],
   ]

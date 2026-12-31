@@ -226,6 +226,67 @@ test('isolated Host queue: a pending or denied head is never reserved and the ne
   assert.equal(deniedHost.controller.calls.prompted.length, 1)
 })
 
+test('two concurrent issue sessions share the owner workspace with distinct write roots', async t => {
+  const h = createStartHost(t, { mode: 'full', native: { holdCompletion: true }, repoWorkspace: true })
+  const workspace = h.registry.get(h.space.repo.workspaceId)
+  h.addIssue(12, { text: START_12 })
+  h.addIssue(13, { text: START_13 })
+  const { results } = await h.capacityService.tick()
+  assert.equal(results.length, 2)
+  assert.ok(results.every(item => item.ok), JSON.stringify(results))
+  assert.equal(h.registry.list().length, 1)
+  assert.equal(h.controller.calls.prompted.length, 2)
+  assert.equal(new Set(workspace.sessionIds).size, 3)
+  for (const number of [12, 13]) {
+    const record = h.executionStore.getByIssue(REPO, number)
+    assert.equal(record.sessions.at(-1).workspaceId, workspace.id)
+    assert.ok(workspace.sessionIds.includes(record.sessionId))
+    const session = h.controller.sessions.get(record.sessionId)
+    assert.equal(session.header.cwd, h.repoPath)
+    assert.equal(session.cwd, fs.realpathSync(h.repoPath + '/.worktree/issue-' + number))
+    assert.ok(record.deliveries[0].status === 'accepted')
+  }
+  assert.ok(workspace.sessionIds.includes('owner'))
+})
+
+test('a failed directory switch never sends an executor prompt in the main checkout', async t => {
+  const h = createStartHost(t, { mode: 'full', repoWorkspace: true })
+  h.workingDirectory.set = async () => {}
+  h.addIssue(12, { text: START_12 })
+  await h.capacityService.tick()
+  assert.equal(h.controller.calls.prompted.length, 0)
+  assert.equal(h.registry.list().length, 1)
+})
+
+test('additional writable resources and a changed repository binding block grouped dispatch', async t => {
+  for (const changed of ['resources', 'binding']) {
+    const h = createStartHost(t, { mode: 'full', repoWorkspace: true })
+    if (changed === 'resources') h.registry.environments.get = () => ({ resources: [h.repoPath, h.root].map(path => ({ kind: 'dir', path })) })
+    else h.registry.environments.mainDirectory = () => h.root
+    h.addIssue(12, { text: START_12 })
+    await h.capacityService.tick()
+    assert.equal(h.controller.calls.created.length, 0)
+    assert.equal(h.controller.calls.prompted.length, 0)
+    assert.equal(h.registry.list().length, 1)
+  }
+})
+
+test('an undelivered grouped session resumes by its effective directory, not the immutable header', async t => {
+  const h = createStartHost(t, { mode: 'full', repoWorkspace: true })
+  const state = h.controller.state.bind(h.controller)
+  h.controller.state = async request => ({ ...await state(request), queue: [{ placement: 'queued' }] })
+  h.addIssue(12, { text: START_12 })
+  await h.capacityService.tick()
+  const initial = h.executionStore.getByIssue(REPO, 12)
+  assert.equal(initial.status, 'prepared')
+  h.controller.state = state
+  await h.capacityService.tick()
+  assert.equal(h.controller.calls.created.length, 1)
+  assert.equal(h.controller.calls.prompted.length, 1)
+  assert.equal(h.controller.calls.prompted[0].sessionId, initial.sessionId)
+  assert.equal(h.registry.list().length, 1)
+})
+
 test('context alone never blocks a first prompt or counts as its receipt', async t => {
   const h = createStartHost(t, { mode: 'full' })
   const state = h.controller.state.bind(h.controller)
