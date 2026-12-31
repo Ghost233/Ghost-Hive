@@ -122,6 +122,10 @@ function makeFixture(t) {
 
   const sessions = new Map()
   const liveSessions = new Map()
+  const workingDirectory = {
+    get: session => sessions.get(session.id).cwd,
+    async set(agent, cwd) { sessions.get(agent.session.id).cwd = cwd },
+  }
   const calls = { created: [], prompted: [], permissions: [], verifyCalls: [] }
   let seq = 0
 
@@ -148,7 +152,7 @@ function makeFixture(t) {
       const resolvedCwd = cwd ?? workspaces.get(workspaceId)?.path ?? null
       const entry = { sessionId, cwd: resolvedCwd, running: false, queue: [], events: [], state: { running: false, queue: [], pendingInput: [] } }
       sessions.set(sessionId, entry)
-      liveSessions.set(sessionId, { id: sessionId, preset: 'default' })
+      liveSessions.set(sessionId, { id: sessionId, header: { cwd: resolvedCwd }, preset: 'default' })
       calls.created.push({ sessionId, cwd: resolvedCwd })
       return { sessionId }
     },
@@ -177,7 +181,7 @@ function makeFixture(t) {
     },
   }
 
-  const agents = { get: id => (sessions.has(id) ? { id, status: 'idle' } : undefined) }
+  const agents = { get: id => (sessions.has(id) ? { id, status: 'idle', session: liveSessions.get(id) } : undefined) }
   const subagents = { list: () => [] }
   const jobs = { list: () => [] }
   const setPermission = async (live, preset) => {
@@ -279,7 +283,7 @@ function makeFixture(t) {
   return {
     root, origin, checkout, wtRoot, artifactRoot, outputRoot, stateDir, baseCommit,
     space, intakeStore, executionStore, worktreeStore, workspaceRegistry,
-    sessions, liveSessions, sessionController, agents, subagents, jobs, setPermission,
+    sessions, liveSessions, workingDirectory, sessionController, agents, subagents, jobs, setPermission,
     prepareWorktree, calls, writeArtifact, makeSignedTarget, addIntake, slotOf, markObservedOpenRound,
     gitEnv,
   }
@@ -298,7 +302,7 @@ test('candidateEscalated fallback from no-worktree enforces shared writer lock a
   const rec601 = await dispatchIssueExecution({
     space: f.space, intake: intake601, slot: f.slotOf(601),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'verification', verificationTarget: target,
@@ -316,7 +320,7 @@ test('candidateEscalated fallback from no-worktree enforces shared writer lock a
   const rec602First = await dispatchIssueExecution({
     space: f.space, intake: intake602, slot: f.slotOf(602),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'verification', verificationTarget: initialTarget602,
@@ -333,7 +337,7 @@ test('candidateEscalated fallback from no-worktree enforces shared writer lock a
   const rec602Escalated = await dispatchIssueExecution({
     space: f.space, intake: intake602, slot: f.slotOf(602),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     prepareWorktree: f.prepareWorktree,
@@ -364,7 +368,7 @@ test('candidateEscalated fallback from no-worktree enforces shared writer lock a
     () => dispatchIssueExecution({
       space: f.space, intake: intake604, slot: f.slotOf(604),
       intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       prepareWorktree: async () => ({
@@ -399,7 +403,7 @@ test('recoverIssueExecution rejects redispatch/reopen on artifact tampering, sig
   const first = await dispatchIssueExecution({
     space: f.space, intake, slot: f.slotOf(701),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'verification', verificationTarget: target,
@@ -423,7 +427,7 @@ test('recoverIssueExecution rejects redispatch/reopen on artifact tampering, sig
     () => recoverIssueExecution({
       repoKey: REPO_KEY, number: 701, action: 'redispatch',
       executionStore: f.executionStore, intakeStore: f.intakeStore, worktreeStore: f.worktreeStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       stateDir: f.stateDir, outputRoot: f.outputRoot, artifactRoots: [f.artifactRoot],
@@ -440,7 +444,7 @@ test('recoverIssueExecution rejects redispatch/reopen on artifact tampering, sig
     () => recoverIssueExecution({
       repoKey: REPO_KEY, number: 701, action: 'redispatch',
       executionStore: f.executionStore, intakeStore: f.intakeStore, worktreeStore: f.worktreeStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       stateDir: f.stateDir, outputRoot: f.outputRoot, artifactRoots: [f.artifactRoot],
@@ -467,7 +471,7 @@ test('recoverIssueExecution rejects redispatch/reopen on artifact tampering, sig
     () => recoverIssueExecution({
       repoKey: REPO_KEY, number: 701, action: 'reopen',
       executionStore: f.executionStore, intakeStore: f.intakeStore, worktreeStore: f.worktreeStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       stateDir: f.stateDir, outputRoot: f.outputRoot, artifactRoots: [f.artifactRoot],
@@ -485,7 +489,7 @@ test('recoverIssueExecution rejects redispatch/reopen on artifact tampering, sig
     () => recoverIssueExecution({
       repoKey: REPO_KEY, number: 701, action: 'reopen',
       executionStore: f.executionStore, intakeStore: f.intakeStore, worktreeStore: f.worktreeStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       stateDir: f.stateDir, outputRoot: f.outputRoot, artifactRoots: [f.artifactRoot],
@@ -509,7 +513,7 @@ test('recoverIssueExecution rejects redispatch/reopen on artifact tampering, sig
     () => recoverIssueExecution({
       repoKey: REPO_KEY, number: 701, action: 'reopen',
       executionStore: f.executionStore, intakeStore: driftedIntakeStore, worktreeStore: f.worktreeStore,
-      sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
       agents: f.agents, subagents: f.subagents, jobs: f.jobs,
       liveSessions: f.liveSessions, setPermission: f.setPermission,
       stateDir: f.stateDir, outputRoot: f.outputRoot, artifactRoots: [f.artifactRoot],
@@ -528,7 +532,7 @@ test('recoverIssueExecution rejects redispatch/reopen on artifact tampering, sig
   const reopened = await recoverIssueExecution({
     repoKey: REPO_KEY, number: 701, action: 'reopen',
     executionStore: f.executionStore, intakeStore: f.intakeStore, worktreeStore: f.worktreeStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     stateDir: f.stateDir, outputRoot: f.outputRoot, artifactRoots: [f.artifactRoot],
@@ -560,7 +564,7 @@ test('resumeManaged refuses auto-reopen on artifact or host-receipt drift and TO
   const first = await dispatchIssueExecution({
     space: f.space, intake, slot: f.slotOf(801),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'verification', verificationTarget: target,
@@ -577,7 +581,7 @@ test('resumeManaged refuses auto-reopen on artifact or host-receipt drift and TO
   const makeHost = (readIssue = null, receiptList = receipts) => {
     const services = {
       workspaceRegistry: f.workspaceRegistry,
-      sessionController: f.sessionController,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory,
       agents: f.agents,
       subagents: f.subagents,
       jobs: f.jobs,
@@ -652,7 +656,7 @@ test('evaluateVerificationEvidence rejects tampered reused artifact even when re
   const first = await dispatchIssueExecution({
     space: f.space, intake, slot: f.slotOf(901),
     intakeStore: f.intakeStore, worktreeStore: f.worktreeStore, executionStore: f.executionStore,
-    sessionController: f.sessionController, workspaceRegistry: f.workspaceRegistry,
+    sessionController: f.sessionController, workingDirectory: f.workingDirectory, workspaceRegistry: f.workspaceRegistry,
     agents: f.agents, subagents: f.subagents, jobs: f.jobs,
     liveSessions: f.liveSessions, setPermission: f.setPermission,
     worktreeMode: 'no-worktree', workKind: 'verification', verificationTarget: target,
@@ -681,7 +685,7 @@ test('evaluateVerificationEvidence rejects tampered reused artifact even when re
       intake,
       space: f.space,
       sessionId: first.sessionId,
-      sessionController: f.sessionController,
+      sessionController: f.sessionController, workingDirectory: f.workingDirectory,
       stateDir: f.stateDir,
       artifactRoots: [f.artifactRoot],
       outputRoot: f.outputRoot,
