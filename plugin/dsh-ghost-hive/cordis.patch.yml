@@ -2,8 +2,5 @@
     - id: dsh-ghost-hive
       name: 'dsh-ghost-hive'
       config: {}
-    - id: hive-auto
-      name: 'dsh-ghost-hive/auto-review'
-      disabled: true
     - id: auxiliary-model-hive-authorization
       name: '@deepseek-ai/dsh-auxiliary-model/slot'
