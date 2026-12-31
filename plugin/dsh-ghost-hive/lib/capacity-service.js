@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { reconcileIssueExecution, recoverIssueExecution } from './recovery.js'
 import { dispatchIssueExecution, executionGate, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
+import { preparationFailure } from './events.js'
 import { openCapacityBackfill, recordHasUnknownDelivery, releasesSeat } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
 import { isSummaryIntake } from './owner/convert.js'
@@ -1330,7 +1331,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       }
   const capacityBackfill = (hasNative || typeof config.capacityDispatchOverride === 'function') ? openCapacityBackfill({
-    intakeStore, isBusinessCandidate,
+    intakeStore, isBusinessCandidate, canRetryFetch: deps.ownerAsync?.canRetryFetch,
     executionStore, resourcesOf: sources.resourcesOf,
     resourceConflict: exclusiveResourceStore
       ? ({ entry, execution, resources }) => {
@@ -2502,6 +2503,14 @@ export function createCapacityService(ctx, deps, config = {}) {
 
   const capacityService = {
     backfill: capacityBackfill,
+    onRepositoryReady(spaceId, repoKey) {
+      if (disposed || !gateOpen() || settings?.paused() || capacityBackfill.paused) return
+      for (const record of intakeStore.listTakeovers()) {
+        if (record.spaceId !== spaceId || record.repoKey !== repoKey) continue
+        const failure = preparationFailure(record, executionStore.getByIssue(repoKey, record.number))
+        if (failure && deps.ownerAsync?.canRetryFetch(record, failure)) return scheduleStartAuthorizationNudge()
+      }
+    },
     async retryPreparation(issueKey) {
       if (!issueKey || disposed || !gateOpen() || settings?.paused() || capacityBackfill.paused) return 'paused'
       const { pending } = capacityBackfill.start({ preparationIssue: issueKey })

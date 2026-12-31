@@ -817,6 +817,7 @@ export function createOwnerAsyncService({
   inspectRepo = inspectRepository,
   planAccount = accountPlan,
   applyPinAccount = pinAccount,
+  onRepositoryReady = null,
   initWorktreeIgnore = initializeWorktreeIgnore,
   maxMaintenanceConcurrency = DEFAULT_MAX_MAINTENANCE_CONCURRENCY,
   maxDelegateConcurrency = DEFAULT_MAX_DELEGATE_CONCURRENCY,
@@ -906,6 +907,35 @@ export function createOwnerAsyncService({
       return { space, repo, locked: true }
     }
     return { space, repo, locked: false }
+  }
+
+  const isSetupWrite = task => ['account-pin', 'worktree-ignore'].includes(task.operation) && task.params?.check !== true
+
+  // A maintenance receipt can clear only an earlier fetch failure. The scheduler still
+  // checks the original start permission. A failed retry releases a newer seat.
+  function canRetryFetch(record, failure) {
+    if (disposed || failure?.code !== 'FETCH_FAILED' || !spaceCanAct(record.spaceId)) return false
+    const released = Date.parse(failure.at)
+    // A read-only success neither grants a retry nor supersedes the last write.
+    // A later failed check is evidence the repo is no longer ready.
+    const task = Object.values(ledger.tasks).findLast(t => {
+      if (t.spaceId !== record.spaceId || t.repoKey !== record.repoKey) return false
+      if (isSetupWrite(t)) return true
+      return t.finishedAt && ['check-status', 'worktree-ignore'].includes(t.operation) && initReadiness(t) !== 'ready'
+    })
+    if (!task || !isSetupWrite(task) || task.source !== 'delegated-session'
+      || !task.delegate?.sessionId || initReadiness(task) !== 'ready' || task.verification?.verified !== true
+      || !(Date.parse(task.startedAt) > released && Date.parse(task.finishedAt) >= Date.parse(task.startedAt))
+      || (record.standalone && record.standalone.workspaceId !== task.workspaceId)) return false
+    const auth = ledger.authorizations[task.authorizationId]
+    if (auth?.operation !== task.operation || !auth.targetRepoKeys?.includes(task.repoKey)) return false
+    try {
+      const { repo, locked } = assertTaskRunnable(task, { checkLock: true })
+      const { remote, branch } = developmentTarget(repo)
+      return !locked && remote === repo.remote?.name && !!task.verification.branch
+        && branch === task.verification.branch
+        && (!repo.boundAt || Date.parse(repo.boundAt) <= Date.parse(task.startedAt))
+    } catch { return false }
   }
 
   function resolveRecipientForTask(task) {
@@ -1163,10 +1193,15 @@ export function createOwnerAsyncService({
     return { ...result, evidence: [...result.evidence, ...evidence] }
   }
 
-  async function probeRemoteBranch(repo, signal) {
+  function developmentTarget(repo) {
     const remote = repo?.devBranch?.remote || repo?.remote?.name || 'origin'
     const raw = String(repo?.devBranch?.name ?? '').trim()
     const branch = raw.startsWith(remote + '/') ? raw.slice(remote.length + 1) : raw.replace(/^refs\/heads\//, '')
+    return { remote, branch }
+  }
+
+  async function probeRemoteBranch(repo, signal) {
+    const { remote, branch } = developmentTarget(repo)
     const ref = branch ? 'refs/heads/' + branch : null
     if (!ref || remote !== (repo?.remote?.name || 'origin') || remote.startsWith('-') || branch.startsWith('-')) {
       return { remoteVerified: null, branch: branch || null }
@@ -2061,7 +2096,13 @@ export function createOwnerAsyncService({
       if (isDelegate) activeDelegate = Math.max(0, activeDelegate - 1)
       else activeMaintenance = Math.max(0, activeMaintenance - 1)
       updateBatchAggregate(task.batchId)
-      if (!disposed && jobEpoch === epoch) pumpQueue()
+      if (!disposed && jobEpoch === epoch) {
+        pumpQueue()
+        if (onRepositoryReady && isSetupWrite(task) && initReadiness(task) === 'ready') {
+          try { onRepositoryReady(task.spaceId, task.repoKey) }
+          catch (error) { ctx?.logger?.warn?.('Hive 初始化后调度复查失败：' + safeText(error?.message, 160)) }
+        }
+      }
     }
   }
 
@@ -2740,6 +2781,7 @@ export function createOwnerAsyncService({
 
   return {
     submit,
+    canRetryFetch,
     executeMaintenance,
     status,
     listExceptions,
