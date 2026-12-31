@@ -31,7 +31,7 @@ function intake(number, extra = {}) {
 }
 function axes() { return Object.fromEntries(REVIEW_AXES.map(key => [key, { checked: true, evidence: key + ' checked against candidate.' }])) }
 
-async function makeFixture(t) {
+async function makeFixture(t, grouped = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-executor-reuse-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const main = path.join(root, 'main')
@@ -42,7 +42,7 @@ async function makeFixture(t) {
   fs.writeFileSync(path.join(main, 'README.md'), '# fixture\n')
   await git(main, ['add', '.']); await git(main, ['commit', '-m', 'initial'])
   const mk = async (num, name) => {
-    const wt = path.join(root, name)
+    const wt = grouped ? path.join(main, '.worktree', `issue-${num}`) : path.join(root, name)
     const branch = 'issue/' + num + '-' + name
     await git(main, ['worktree', 'add', '-b', branch, wt, 'dev'])
     return { num, wt: fs.realpathSync(wt), branch, base: await git(wt, ['rev-parse', 'HEAD']) }
@@ -160,6 +160,30 @@ test('same-number tickets across repositories cannot inherit a session or its ea
   assert.equal(f.executionStore.getById(record.id).sessionId, null)
   assert.equal(f.cwd.sets.length, 0)
   assert.equal(f.executionStore.getById(f.aExecId).sessionId, 'session-shared')
+})
+
+test('switching tickets in the same repository changes cwd without moving the owner or executor', async t => {
+  const f = await makeFixture(t, true)
+  await setupReview(f)
+  const repo = fs.realpathSync(f.main)
+  const ws = f.workspaces.get('ws-a')
+  ws.path = repo
+  ws.sessionIds.push('session-owner')
+  ws.failDetach = ws.failAttach = true
+  f.agent.session.header = { cwd: repo }
+  const { record } = f.executionStore.acquireSeat({ space: SPACE, intake: intake(f.b.num),
+    slot: { slotId: 'slot-b', status: 'granted', spaceId: SPACE.id, issueKey: REPO + '#' + f.b.num } })
+  f.executionStore.update(record.id, next => {
+    next.worktreePath = f.b.wt; next.branch = f.b.branch; next.baseCommit = f.b.base; next.status = 'prepared'
+  })
+  const decision = await prepareDispatchReuse({ space: SPACE, intake: intake(f.b.num), record: f.executionStore.getById(record.id),
+    executionStore: f.executionStore, reviewStore: f.reviewStore, sessionController: f.controller,
+    workspaceRegistry: f.workspaceRegistry, agents: f.agents, workingDirectory: f.cwd })
+  assert.equal(decision.action, 'reuse', decision.reason)
+  assert.equal(decision.workspaceId, ws.id)
+  assert.equal(f.cwd.value, f.b.wt)
+  assert.equal(f.workspaces.size, 1)
+  assert.deepEqual(ws.sessionIds, ['session-shared', 'session-owner'])
 })
 
 test('same session A -> B is reused only when A is settled clean and B prepared, recording lineage and no second session', async t => {

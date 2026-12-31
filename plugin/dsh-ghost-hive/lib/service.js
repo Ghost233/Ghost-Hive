@@ -499,7 +499,7 @@ function resolveServiceModelsOf(service, catalog = null) {
 function nativeServicesOf(service) {
   const ctx = service.ctx
   const get = name => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
-  return { sessionController: get('sessionController'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs'), userQuestions: get('userQuestions') }
+  return { sessionController: get('sessionController'), workingDirectory: get('workingDirectory'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs'), userQuestions: get('userQuestions') }
 }
 
 // Plain function form so trusted fixtures calling the Remote prototype directly
@@ -757,6 +757,9 @@ export class HiveRemoteService extends TypertRemoteService {
         for (const row of snapshot.rows) { row.manager = null; row.managerUnavailable = true }
         for (const todo of snapshot.userTodos ?? []) { todo.manager = null; todo.managerUnavailable = true }
       }
+      const waits = this.reminders?.nativeWaits?.() ?? []
+      if (waits.length) snapshot.nativeWaits = waits.filter(wait => spaceLifecycleOf(this.store.getSpace(wait.spaceId)) === 'active' && executions.some(row =>
+        row.spaceId === wait.spaceId && row.sessionId === wait.sessionId && row.issueKey === wait.issueKey && row.seats?.at(-1)?.status === 'held'))
       // Scheduling is independent of queue occupancy and supervision.
       try { snapshot.schedulingPhase = this.lifecycle?.snapshot()?.phase ?? null } catch { snapshot.schedulingPhase = null }
       return snapshot

@@ -92,7 +92,7 @@ export function createSessionController() {
     },
     async list() {
       calls.lists += 1
-      return { items: [...sessions.values()].map(session => ({ sessionId: session.id, cwd: session.cwd, running: session.state.running, agentAvailable: true, blank: session.events.length === 0 })) }
+      return { items: [...sessions.values()].map(session => ({ sessionId: session.id, cwd: session.header?.cwd ?? session.cwd, running: session.state.running, agentAvailable: true, blank: session.events.length === 0 })) }
     },
     async state({ sessionId }) {
       calls.states += 1
@@ -143,8 +143,8 @@ export function createWorkspaceRegistry() {
 /**
  * @param {{mode?:string, model?:Function|null, now?:Function}} options
  */
-export function createStartHost(t, { mode = 'manual', model = null, reviewStore = null, now = () => Date.now(), decorateAuthorization = authorization => authorization, native = null } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-start-host-'))
+export function createStartHost(t, { mode = 'manual', model = null, reviewStore = null, now = () => Date.now(), decorateAuthorization = authorization => authorization, native = null, repoWorkspace = false } = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hive-start-host-')))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const repoPath = path.join(root, 'repo')
   fs.mkdirSync(repoPath, { recursive: true })
@@ -170,7 +170,23 @@ export function createStartHost(t, { mode = 'manual', model = null, reviewStore 
   const controller = createSessionController()
   if (native) Object.assign(controller.behavior, native)
   const registry = createWorkspaceRegistry()
-  const agents = { get(id) { return { id, status: 'idle', whenIdle: async () => {} } } }
+  const agents = { get(id) { return { id, session: controller.sessions.get(id), status: 'idle', whenIdle: async () => {} } } }
+  const workingDirectory = repoWorkspace ? {
+    get: session => session.cwd,
+    async set(agent, cwd) { agent.session.cwd = cwd },
+  } : null
+  if (repoWorkspace) {
+    const workspace = { id: space.repo.workspaceId, defaultEnvironmentId: 'env', sessionIds: ['owner'], async attachSession(id) { this.sessionIds.push(id) } }
+    registry.items.push(workspace)
+    registry.environments = { mainDirectory: () => repoPath, get: () => ({ resources: [{ kind: 'dir', path: repoPath }] }) }
+    const create = controller.create.bind(controller)
+    controller.create = async request => {
+      const opened = await create({ ...request, cwd: repoPath })
+      controller.sessions.get(opened.sessionId).header = { cwd: repoPath }
+      await workspace.attachSession(opened.sessionId)
+      return opened
+    }
+  }
   const subagents = { waitForTreeWork: async () => false }
   const intakeStore = { listTakeovers: () => records }
   const records = []
@@ -188,7 +204,7 @@ export function createStartHost(t, { mode = 'manual', model = null, reviewStore 
   if (mode !== 'manual') policyStore.setMode({ scope: 'global' }, mode)
   const listeners = new Map()
   const ctx = {
-    get: name => ({ workspaceRegistry: registry, sessionController: controller, agents, subagents, jobs: null })[name] ?? undefined,
+    get: name => ({ workingDirectory, workspaceRegistry: registry, sessionController: controller, agents, subagents, jobs: null })[name] ?? undefined,
     on: (name, handler) => { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(handler) },
     effect: () => {},
   }
@@ -226,5 +242,5 @@ export function createStartHost(t, { mode = 'manual', model = null, reviewStore 
     return { record, key }
   }
   function setSource(text, opts = {}) { controller.seedUserTurn('session-user', text); if (opts.closed === false) { const s = controller.sessions.get('session-user'); s.events = s.events.filter(e => e.type !== 'turn/end'); s.state.cursor = s.events.at(-1).seq } }
-  return { root, repoPath, stateDir, space, controller, registry, policyStore, authorization, capacityService, capacityBackfill, intakeStore, records, executionStore, addIssue, setSource, emit, modelCalls: () => modelCalls, runCommand: rawInput => commandHandler({ rawInput }) }
+  return { root, repoPath, stateDir, space, controller, workingDirectory, registry, policyStore, authorization, capacityService, capacityBackfill, intakeStore, records, executionStore, addIssue, setSource, emit, modelCalls: () => modelCalls, runCommand: rawInput => commandHandler({ rawInput }) }
 }

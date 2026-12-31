@@ -1,3 +1,4 @@
+import { callerDirectory } from './workspace.js'
 import { authorizeManagerSession } from './integration/owner-authority.js'
 import { managerInstruction, managerProof } from './manager-instruction.js'
 import fs from 'node:fs'
@@ -76,7 +77,8 @@ export function assertMainSessionHeader(agent) {
 export function findCallerRepos({ listSpaces, workspaceRegistry, agent }) {
   assertMainSessionHeader(agent)
   const sessionId = agent.session.id
-  const cwd = agent.session.header.cwd ? canonicalOrResolved(agent.session.header.cwd) : null
+  const currentDir = callerDirectory(agent.session)
+  const cwd = currentDir ? canonicalOrResolved(currentDir) : null
   const callers = []
   for (const space of listSpaces()) {
     for (const repo of allSpaceRepos(space)) {
@@ -2785,6 +2787,7 @@ export async function resumePendingExpansion({
 }
 
 export async function executeProgressQuery({
+  workingDirectory,
   listSpaces,
   workspaceRegistry,
   intakeStore,
@@ -2815,7 +2818,7 @@ export async function executeProgressQuery({
         return { found: true, ref, record: existing, issueState: existing.issueState, execution, readOnly: true }
       }
     }
-    const actor = assertStandaloneRecoveryCaller({ listSpaces, workspaceRegistry, agent, existing, execution })
+    const actor = assertStandaloneRecoveryCaller({ listSpaces, workspaceRegistry, workingDirectory, agent, existing, execution })
     caller = { space: actor.space, repo: actor.repo }
     await assertStandaloneScene({ space: actor.space, intake: existing, execution, workspaceRegistry, env, exec })
   } else {
@@ -3168,7 +3171,7 @@ function ownerRootStartRequested(rootRecord) {
 function findOwnerCaller({ listSpaces, workspaceRegistry, agent, ref }) {
   assertMainSessionHeader(agent)
   const sessionId = agent.session.id
-  const rawCwd = agent.session.header?.cwd
+  const rawCwd = callerDirectory(agent.session)
   const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? canonicalOrResolved(rawCwd) : null
   for (const space of listSpaces() ?? []) {
     for (const repo of allSpaceRepos(space)) {
@@ -3411,7 +3414,7 @@ function findConvertCaller({ listSpaces, workspaceRegistry, intakeStore, agent, 
     throw new IssueIntakeError('OWNER_CONVERT_MAIN_SESSION_CONFLICT', '空间总管主会话存在多个冲突声明（' + [...mainDeclarations].join('、') + '），拒绝转换。')
   }
   const scopeWorkspaceRepo = isMain ? (space.multiRepoMode ? space.coordinationRepo : space.repo) ?? repo : repo
-  const rawCwd = agent.session.header?.cwd
+  const rawCwd = callerDirectory(agent.session)
   const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? canonicalOrResolved(rawCwd) : null
   const repoPath = canonicalOrResolved(scopeWorkspaceRepo.workspacePath)
   if (!cwd || cwd !== repoPath) throw new IssueIntakeError('WORKSPACE_MISMATCH', '当前会话工作目录不在' + (isMain ? '空间协调/主绑定' : '目标仓库绑定') + '工作区内，拒绝跨目录转换。')

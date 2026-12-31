@@ -49,7 +49,11 @@ export function apply(ctx, config) {
         id: record.id, repoKey: record.repoKey, number: record.number, issueState: record.issueState,
         startIntent: record.startIntent, queue: record.queue ?? null, scope: record.scope ?? null,
       })),
+      workspaceCount: ctx.workspaceRegistry.list().length,
       executions: entry.executionStore.list().map(record => ({
+        workspaceId: record.sessionId ? ctx.workspaceRegistry.resolveBySession(record.sessionId)?.id : null,
+        sandbox: record.sessionId && ctx.sessions.get(record.sessionId)
+          ? ctx.get('sandboxPolicy')?.resolve({ session: ctx.sessions.get(record.sessionId) }) : null,
         id: record.id, issueKey: `${record.repoKey}#${record.number}`, repoKey: record.repoKey, number: record.number, sessionId: record.sessionId ?? null,
         status: record.status, branch: record.branch ?? null, worktreePath: record.worktreePath ?? null,
         autoResendBlocked: record.autoResendBlocked === true,
@@ -120,6 +124,12 @@ export function apply(ctx, config) {
       if (req.method === 'GET' && url.pathname === '/events') { sendJson(res, 200, { sessionId: url.searchParams.get('sessionId'), events: eventsOf(url.searchParams.get('sessionId')) }); return }
       if (req.method === 'POST' && url.pathname === '/seed-space') {
         const entry = getHostEntry('dsh-ghost-hive')
+        if (body.resumeIsolated === true && path.basename(path.dirname(stateDir)).startsWith('hive-formal-dispatch-144-')) {
+          const service = entry.hiveRemote
+          let scheduling = await service.schedulingStatus()
+          if (scheduling.phase !== 'active' && !scheduling.checkedAt) scheduling = await service.changeScheduling('reconcile', scheduling, false)
+          if (scheduling.phase !== 'active') await service.changeScheduling('resume', scheduling, true)
+        }
         const ws = await ensureWorkspace(body.workspacePath)
         let space = entry.store.listSpaces().find(item => item.name === '隔离开工验证空间') ?? null
         if (!space) space = entry.store.createSpace({ name: '隔离开工验证空间', multiRepoMode: false })

@@ -1419,6 +1419,13 @@ window.__ModuleLoader__.load({
         setDefault: '设为默认值',
         clearOverride: '清除临时调整',
         schedTitle: '自动调度',
+        alertApproval: '等待权限审批',
+        alertQuestion: '等待你回答',
+        alertSince: '开始等待',
+        alertFailed: '本机通知发送失败，将自动重试',
+        alertLocal: '本机通知不可用，请在此查看',
+        alertRetry: '协管提醒尚未送齐，将重试',
+        alertHide: '暂时收起',
         settingsCapacity: '并发名额',
         settingsCapabilities: '外部能力',
         schedOn: '运行中',
@@ -2578,6 +2585,13 @@ window.__ModuleLoader__.load({
         setDefault: 'Set as default',
         clearOverride: 'Clear temporary',
         schedTitle: 'Automatic scheduling',
+        alertApproval: 'Approval needed',
+        alertQuestion: 'Answer needed',
+        alertSince: 'Waiting since',
+        alertFailed: 'Desktop notification failed. Retrying automatically.',
+        alertLocal: 'Desktop notifications unavailable. Check here.',
+        alertRetry: 'Team reminder pending. Retrying.',
+        alertHide: 'Dismiss',
         settingsCapacity: 'Concurrency',
         settingsCapabilities: 'Capabilities',
         schedOn: 'Running',
@@ -7951,6 +7965,57 @@ window.__ModuleLoader__.load({
     // interval, window visibility, focus, and the connection reset event (a
     // reconnected wire repulls immediately). Everything registered here is
     // released by stop().
+    // The global sidebar subscription stays live outside the Hive page.
+    function showNativeWaits(statusStore, openSession, t) {
+      const dismissed = new Set()
+      let region, previous
+      function refresh() {
+        const snapshot = statusStore.snapshot()
+        const rows = snapshot?.schedulingPhase === 'active' ? snapshot.nativeWaits ?? [] : []
+        const key = row => JSON.stringify([row.sessionId, row.since, row.kind, row.stage, row.pending])
+        const keys = new Set(rows.map(key))
+        for (const id of dismissed) if (!keys.has(id)) dismissed.delete(id)
+        const visible = rows.filter(row => !dismissed.has(key(row)))
+        const signature = JSON.stringify(visible)
+        if (signature === previous) return
+        previous = signature
+        if (!visible.length) { region?.remove(); region = null; return }
+        if (!region) {
+          region = document.createElement('section')
+          region.setAttribute('aria-label', 'Ghost Hive')
+          region.setAttribute('aria-live', 'polite')
+          region.style.cssText = 'position:fixed;z-index:9999;right:16px;top:56px;width:min(340px,calc(100vw - 32px));max-height:40vh;overflow:auto;color:var(--dsw-alias-label-primary,CanvasText);background:var(--dsw-alias-bg-layer-1,Canvas);border:1px solid #d99827;border-radius:12px;box-shadow:0 4px 12px #0002'
+          document.body.appendChild(region)
+        }
+        region.replaceChildren()
+        for (const row of visible) {
+          const item = document.createElement('div')
+          item.style.cssText = 'padding:12px;line-height:1.5;overflow-wrap:anywhere;font-size:13px'
+          const label = document.createElement('strong')
+          label.textContent = 'Hive · ' + t(row.kind === 'approval' ? 'alertApproval' : 'alertQuestion')
+          const info = document.createElement('div')
+          info.textContent = row.issueKey.replace(/^github[.]com\//, '') + ' · ' + t('alertSince') + ' ' + new Date(row.since).toLocaleTimeString()
+          item.append(label, info)
+          for (const text of [row.desktop === 'failed' && t('alertFailed'), row.desktop === 'unsupported' && t('alertLocal'), row.pending && t('alertRetry')]) {
+            if (!text) continue
+            const status = document.createElement('div'); status.textContent = text; item.append(status)
+          }
+          const button = (title, action) => {
+            const control = document.createElement('button')
+            control.type = 'button'; control.textContent = title
+            control.style.cssText = 'margin:8px 8px 0 0;border:1px solid currentColor;border-radius:7px;padding:5px 10px;cursor:pointer;color:inherit;background:none'
+            control.addEventListener('click', action); item.append(control)
+          }
+          button(t('prioOpenSession'), () => openSession(row.sessionId))
+          button(t('alertHide'), () => { dismissed.add(key(row)); refresh() })
+          region.append(item)
+        }
+      }
+      const unsubscribe = statusStore.subscribe(refresh)
+      refresh()
+      return () => { unsubscribe(); region?.remove() }
+    }
+
     function createStatusStore({ callBoard }) {
       let board = null
       let lastGoodAt = 0
@@ -8899,6 +8964,7 @@ window.__ModuleLoader__.load({
         const statusStore = createStatusStore({
           callBoard: () => callRemote('board', {}),
         })
+        ctx.effect(() => showNativeWaits(statusStore, openSession, t), 'ghost-hive: native approval and question alerts')
         ctx.effect(() => () => statusStore.stop(), 'ghost-hive: status store lifecycle')
         ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
           name: 'conversation.input.dock', id: 'ghost-hive-manager', order: 15, locale: NS,

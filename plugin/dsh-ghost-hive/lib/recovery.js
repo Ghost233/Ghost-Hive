@@ -26,8 +26,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { syncExecution, readSessionEvents, summarizeDelivery, summarizeTurns, activeJobsFor } from './execution.js'
+import { listedDirectory, syncExecution, readSessionEvents, summarizeDelivery, summarizeTurns, activeJobsFor } from './execution.js'
 import { dispatchIssueExecution, sameDirectory } from './execution.js'
+import { nativeWorkQueue } from './reuse/executor-reuse.js'
 import { createMessageChannel } from './messages/channel.js'
 import { errorFingerprint } from './diagnostics.js'
 import { assertStandaloneScene } from './standalone/scene.js'
@@ -288,7 +289,7 @@ async function readSessionFacts(sessionController, sessionId, signal) {
   const rows = Array.isArray(listed?.items) ? listed.items : []
   const row = rows.find(item => item.sessionId === sessionId) ?? null
   const childRows = rows.filter(item => item.parentSessionId === sessionId)
-  const queue = Array.isArray(state?.queue) ? state.queue : []
+  const queue = nativeWorkQueue(state?.queue)
   return {
     events, eventsError, state, stateError, notFound, unreadable, row, childRows, allRows: rows, listError: !Array.isArray(listed?.items), queue,
     running: state?.running ?? null,
@@ -308,7 +309,7 @@ function sessionView(facts, record) {
   }
   return {
     status: 'readable', running: facts.running, pendingInput: facts.pendingInput,
-    cwd: facts.row?.cwd ?? facts.state?.cwd ?? null,
+    cwd: facts.events?.findLast(event => event.type === 'workspace-root/change')?.data?.cwd ?? facts.row?.cwd ?? facts.state?.cwd ?? null,
     row: facts.row, queue: facts.queue, events: facts.events, eventsError: null, stateError: null,
     childRows: facts.childRows, allRows: facts.allRows,
     agentAvailable: facts.row?.agentAvailable ?? null, agentPresent: null, listReadable: facts.listError === false,
@@ -570,6 +571,7 @@ export async function recoverIssueExecution(options = {}) {
  * explicit evidence; refusal paths never touch the ledger.
  */
 async function recoverIssueLocked({
+  workingDirectory = null,
   repoKey,
   number,
   action = 'inspect',
@@ -723,7 +725,7 @@ async function recoverIssueLocked({
       spaceId: space.id,
       resume: true,
       admit: managed?.allowed ?? (() => gate?.canAct?.() !== false),
-    }, () => dispatchIssueExecution({ ...options, modelForRole }))
+    }, () => dispatchIssueExecution({ ...options, workingDirectory, modelForRole }))
     if (outcome.skipped) throw new Error('恢复投递未获准：' + outcome.reason)
     return outcome.record
   }
@@ -846,6 +848,20 @@ async function recoverIssueLocked({
   // 5b) reopen：无工作树验证/调查只核对绑定仓库工作区且保持只读预设，
   // 无需 Git 分支或 worktreeStore 登记；普通工作树仍完整执行 #75/Q97 保全门槛。
   const isNoWt = isNoWorktreeExecution(record)
+  async function occupantsOf(rows, target) {
+    const occupants = []
+    for (const row of rows) {
+      if (row.sessionId === record.sessionId) continue
+      if (!sameDirectory(row.cwd, target) && !sameDirectory(row.cwd, space.repo?.workspacePath)
+        && !agents?.get?.(row.sessionId)?.session) continue
+      try {
+        if (sameDirectory(await listedDirectory(row, agents, workingDirectory, sessionController, abort), target)) occupants.push(row)
+      } catch (error) {
+        if (!isNotFoundError(error)) throw new Error('无法核实原会话工作树占用，拒绝另开。')
+      }
+    }
+    return occupants
+  }
   let preservation = null
   let evidence
   if (isNoWt) {
@@ -868,7 +884,7 @@ async function recoverIssueLocked({
     if (session.status !== 'not-found' || (managed && session.row)) throw new Error('原会话仍可核对，不属于不可找回；拒绝另开。')
     if (session.listReadable !== true) throw new Error('原生会话列表不可读，无法核对占用；保持待核实，拒绝另开。')
     const canonicalWt = path.normalize(fs.realpathSync(preservation.registered ? preservation.registered.path : record.worktreePath))
-    const occupants = session.allRows.filter(item => item.sessionId !== record.sessionId && item.cwd !== undefined && item.cwd !== null && path.normalize(item.cwd) === canonicalWt)
+    const occupants = await occupantsOf(session.allRows, canonicalWt)
     const alive = []
     const unknown = []
     for (const row of occupants) {
@@ -928,7 +944,7 @@ async function recoverIssueLocked({
       verifyRecoveryCandidate({ currentRecord: current, currentIntake: freshIntake, currentSpace: liveSpace })
     }
     const check = preservationFacts(record, worktreeStore)
-    if (live.allRows.some(row => sameDirectory(row.cwd, canonicalWt))
+    if ((await occupantsOf(live.allRows, canonicalWt)).length
       || check.reasons.length || check.git.head !== preservation.git.head
       || current.worktreeId !== check.registered.id || current.branch !== check.registered.branch
       || current.baseCommit !== check.registered.baseCommit || current.worktreePath !== record.worktreePath) {

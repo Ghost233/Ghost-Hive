@@ -41,7 +41,7 @@
 //  - a running round's seat is still only released by the existing settle
 //    path with the native barrier (agent idle + subagent tree join), so
 //    unsettled subagent work keeps the seat (占位).
-import { syncExecution, readSessionEvents, withdrawQueuedDeliveriesOnHold } from './execution.js'
+import { listedDirectory, syncExecution, readSessionEvents, withdrawQueuedDeliveriesOnHold } from './execution.js'
 import { checkSharedWriterHeld } from './worktree.js'
 
 export const BOARD_CONTINUE_PREFIX = 'hive-board-continue:'
@@ -116,11 +116,11 @@ function assertWorkOrderOpen(intake) {
   if (intake.startIntent?.requested !== true) throw new Error('工单没有正式开工授权，看板不投递。')
 }
 
-async function assertSessionVerified({ sessionController, record, signal }) {
+async function assertSessionVerified({ sessionController, agents, workingDirectory, record, signal }) {
   const listed = await sessionController.list({}, signal)
   const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId)
   if (!row) throw new Error('原生工作区列表找不到登记会话 ' + record.sessionId + '，看板不投递。')
-  if (row.cwd !== undefined && row.cwd !== record.worktreePath) {
+  if (row.cwd !== undefined && await listedDirectory(row, agents, workingDirectory, sessionController, signal) !== record.worktreePath) {
     throw new Error('登记会话的工作目录与登记工作树不一致（原生核验失败），看板不投递。')
   }
 }
@@ -129,7 +129,7 @@ async function assertSessionVerified({ sessionController, record, signal }) {
  * Native stop from the board with verified receipt. Returns
  * { stopped, status: 'stopped'|'unverifiable', withdrawn, manualGate, seat }.
  */
-export async function stopManagedIssue({ executionStore, intakeStore = null, sessionController, agents, subagents, jobs = null, repoKey, number, signal, quiescenceTimeoutMs = 3_000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+export async function stopManagedIssue({ executionStore, intakeStore = null, sessionController, agents, workingDirectory, subagents, jobs = null, repoKey, number, signal, quiescenceTimeoutMs = 3_000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const record = managedRecordOf(executionStore, repoKey, number)
   if (!sessionController || typeof sessionController.cancel !== 'function') {
     throw new Error('原生会话控制器不可用，无法从看板停止。')
@@ -141,7 +141,7 @@ export async function stopManagedIssue({ executionStore, intakeStore = null, ses
     // recording any intent or cancelling anything.
     const registered = executionStore.getById(record.id)
     try {
-      await assertSessionVerified({ sessionController, record: registered, signal: abort })
+      await assertSessionVerified({ sessionController, agents, workingDirectory, record: registered, signal: abort })
     } catch (error) {
       return { ok: true, stopped: false, status: 'refused', reason: error.message, issueKey: record.issueKey, sessionId: registered.sessionId }
     }
@@ -287,7 +287,7 @@ const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms))
  * manual gate, keyed by a stable persisted request id. See the header for the
  * full discipline. Returns { continued, duplicate?, status, reason? }.
  */
-export async function continueManagedIssue({ executionStore, intakeStore = null, worktreeStore = null, sessionController, agents, subagents, jobs = null, repoKey, number, signal, afterSettled = null, settleTimeoutMs = 90_000, sleep = sleepDefault } = {}) {
+export async function continueManagedIssue({ executionStore, intakeStore = null, worktreeStore = null, sessionController, agents, workingDirectory, subagents, jobs = null, repoKey, number, signal, afterSettled = null, settleTimeoutMs = 90_000, sleep = sleepDefault } = {}) {
   const record = managedRecordOf(executionStore, repoKey, number)
   if (!sessionController || typeof sessionController.prompt !== 'function') {
     throw new Error('原生会话控制器不可用，无法从看板继续。')
@@ -307,7 +307,7 @@ export async function continueManagedIssue({ executionStore, intakeStore = null,
         throw new Error('主单已取消，子单不可从原计划继续。')
       }
       assertWorkOrderOpen(intake)
-      await assertSessionVerified({ sessionController, record: fresh, signal: abort })
+      await assertSessionVerified({ sessionController, agents, workingDirectory, record: fresh, signal: abort })
     } catch (error) {
       return { ok: true, continued: false, status: 'refused', reason: error.message, issueKey: record.issueKey, sessionId: record.sessionId, manualGate: fresh.manualGate ?? null, seat: fresh.seats.at(-1)?.status ?? null }
     }

@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnapshot } from './lib/workspace.js'
+import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnapshot, assertGroupedSession } from './lib/workspace.js'
 import path from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -1942,6 +1942,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         canActInSpace: id => current() && canActInSpace(id),
         readEvents: id => readSessionEvents(svc('sessionController'), id, AbortSignal.timeout(5000), { strict: true }),
       }, recoveredResults))
+      if (current()) void reminders.checkWaits()
       return recoveredResults
     } catch (error) {
       // A broken ledger cannot be used to build an in-flight snapshot.
@@ -1958,6 +1959,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // new evidence. Its alerts reach the inbox through the same stable event ids.
   let supervision = null
   const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], lifecycleGate: lifecycle, canActInSpace, canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
+  ctx.on('session/event', reminders.onWaitEvent)
+  ctx.effect(() => () => ctx.off?.('session/event', reminders.onWaitEvent), 'ghost-hive: release native wait listener')
   const eventNotifications = createEventNotificationService({ ctx, stateDir, pollStore, store, intakeStore, executionStore, managerHandoverStore, ownerHandoverStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
 
   // M3 关键事件汇报（#173）：只把关键阻塞、契约分歧、联验就绪、最终交付结论送当前主管。
@@ -2148,6 +2151,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!lifecycle.canAct()) return
     eventNotifications.retry().catch(() => {})
     reminders.scan().catch(() => {})
+    void reminders.checkWaits()
     periodicReports.tick().catch(() => {})
     // Recovery of deferred first-candidate reviews is a controlled retry of
     // queued work only; it never touches manual pool entries or wakes managers.
@@ -2437,6 +2441,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!lifecycle.canAct()) return
     eventNotifications.retry().catch(() => {})
     reminders.scan()
+    void reminders.checkWaits()
     resumePendingAdjudications()
     resumePendingReviews()
   }, 1500)
@@ -3894,6 +3899,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const progress = executorCiProgress(target, exec.agent)
       if (progress) return progress
       const result = await executeProgressQuery({
+        workingDirectory: svc('workingDirectory'),
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore,
@@ -4381,6 +4387,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           // the CURRENT registered execution session inside its own worktree.
           // Space must remain active and Hive lifecycle gate was checked above.
           const actor = assertStandaloneRecoveryCaller({
+            workingDirectory: svc('workingDirectory'),
             listSpaces: () => [store.getSpace(current.spaceId)].filter(Boolean),
             workspaceRegistry: registry,
             agent,
@@ -4399,12 +4406,20 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
             ? resolveNoWorktreeWorkspace({ space: scope, intake, workspaceRegistry: registry }).workspacePath
             : fs.realpathSync(current.worktreePath)
           const workspace = registry.list().find(item => item.sessionIds?.includes(sessionId))
-          if (workspace && workspaceDirectory(registry, workspace) === canonical
-            && (!current.sessions?.at(-1)?.workspaceId || current.sessions.at(-1).workspaceId === workspace.id)) return
+          const recordedId = current.sessions?.at(-1)?.workspaceId
+          if (workspace && (!recordedId || recordedId === workspace.id)) {
+            if (workspaceDirectory(registry, workspace) === canonical) return
+            if (!isNoWorktreeExecution(current) && workspace.id === scope.repo?.workspaceId) {
+              assertGroupedSession({ workspaceRegistry: registry, workspace, session: agent.session,
+                workingDirectory: svc('workingDirectory'), repo: scope.repo, worktreePath: canonical })
+              return
+            }
+          }
         }
         throw new Error('当前会话无权恢复 ' + ref.key + '：请在本空间已登记的总管主会话或该工单当前执行会话下达指令。')
       }
       return recoverIssueExecution({
+        workingDirectory: svc('workingDirectory'),
         repoKey: ref.repoKey,
         number: ref.number,
         action,
@@ -4531,6 +4546,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (!execution) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚无受管执行登记，不能交接。`)
       let closedRepair = null
       const moved = await handoverIssueExecution({
+        workingDirectory: svc('workingDirectory'),
         assertCurrent: () => assertCurrentHandover(ref, existing, execution, exec.agent, kind, closedRepair),
         space,
         intake: existing,
@@ -4569,7 +4585,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         const synced = syncPostDeliveryRepairsAfterHandover({ repairStore: postDeliveryRepairStore, execution: moved.execution, handover: moved.handover, reviewIds: (moved.reviews ?? []).map(review => review.id), at: moved.handover.at })
         for (const repair of synced) {
           const dispatched = await dispatchPostDeliveryRepair({
-            repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), repairId: repair.id, signal: exec.signal,
+            repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), agents: svc('agents'), workingDirectory: svc('workingDirectory'), repairId: repair.id, signal: exec.signal,
             intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.settings?.()?.paused === true,
             at: new Date().toISOString(), canAct: () => canActInSpace(space.id) ? { allowed: true } : { allowed: false, reason: 'space-not-active' },
           })
@@ -4690,6 +4706,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const repo = allSpaceRepos(space).find(candidate => repositoryKey(candidate) === existing.repoKey)
       if (!repo) throw new Error(`工单所属仓库 ${existing.repoKey} 未绑定到当前空间。`)
       return recoverIssueFromTicket({
+        workingDirectory: svc('workingDirectory'),
         assertCurrent: () => assertCurrentHandover(ref, existing, execution, exec.agent, 'user-designated'),
         ref,
         space,
@@ -5087,7 +5104,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
               availability: { urgency: args.repairUrgency === 'urgent' ? 'urgent' : 'normal' },
             })
             const dispatched = await dispatchPostDeliveryRepair({
-              repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), repairId: opened.repair.id, signal: exec.signal,
+              repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), agents: svc('agents'), workingDirectory: svc('workingDirectory'), repairId: opened.repair.id, signal: exec.signal,
               intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.settings?.()?.paused === true,
               at: new Date().toISOString(), canAct: () => canActInSpace(target.space.id) ? { allowed: true } : { allowed: false, reason: 'space-not-active' },
             })
@@ -5961,6 +5978,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (!record?.sessionId) throw new Error(`工单 ${ref.owner}/${ref.repo}#${ref.number} 尚无受管执行会话登记，未派发过执行，不能通过总管继续。`)
       if (record.spaceId !== existing.spaceId) throw new Error('受管执行的来源空间已变化，请重新核对工单。')
       return continueManagedIssue({
+        workingDirectory: svc('workingDirectory'),
         executionStore,
         intakeStore,
         worktreeStore,
