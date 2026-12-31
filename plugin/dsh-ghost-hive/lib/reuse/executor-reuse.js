@@ -568,7 +568,7 @@ export async function prepareDispatchReuse({
               fromWorktreePath: source.worktreePath, toWorktreePath: freshTarget.worktreePath, branch: freshTarget.branch,
               workspaceId: moved.workspaceId, fromWorkspaceIds: moved.fromOwners.map(owner => owner.id),
             }
-            next.status = 'dispatched'; next.lastError = null
+            next.status = 'prepared'; next.lastError = null
           })
         } catch (error) {
           const rolled = await moved.rollback()

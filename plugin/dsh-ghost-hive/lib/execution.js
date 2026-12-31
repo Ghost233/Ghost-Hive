@@ -213,7 +213,7 @@ export async function probeRequest({ sessionController, sessionId, requestId, si
   let stateError = null
   try { state = await sessionController.state({ sessionId }, signal) } catch (error) { stateError = String(error?.message ?? error) }
   const logged = events.find(event => requestIdsOf(event).includes(requestId)) ?? null
-  const queued = Array.isArray(state?.queue) ? state.queue.find(item => item?.rpcId === requestId) ?? null : null
+  const queued = Array.isArray(state?.queue) ? nativeWorkQueue(state.queue).find(item => item?.rpcId === requestId) ?? null : null
   return {
     requestId,
     inLog: logged !== null,
@@ -599,8 +599,8 @@ export async function syncExecution({
         if (delivery.status !== 'rejected') delivery.status = observed.endSeq === null ? 'accepted' : 'observed'
       }
       const seat = next.seats.at(-1)
-      if (seat?.status === 'held') next.status = compaction.running || turns.open ? 'active' : 'dispatched'
-      else next.status = 'settled'
+      if (seat?.status !== 'held' && next.deliveries.length && next.deliveries.at(-1).status !== 'rejected') next.status = 'settled'
+      else if (roundForSeat(next)?.delivery.status === 'accepted') next.status = compaction.running || turns.open ? 'active' : 'dispatched'
       next.pureWaitingInput = false
     })
 
@@ -628,17 +628,21 @@ export async function syncExecution({
       if (Array.isArray(queue)) {
         for (const delivery of next.deliveries) {
           if (delivery.sessionId !== next.sessionId || !['requested', 'unknown'].includes(delivery.status)) continue
-          if (!queue.some(item => item?.rpcId === delivery.id)) continue
+          if (!nativeWorkQueue(queue).some(item => item?.rpcId === delivery.id)) continue
           delivery.status = 'accepted'
           delivery.acceptedAt ??= new Date().toISOString()
           delivery.error = null
           if (delivery === next.deliveries.at(-1) && next.lastError?.phase === 'prompt-unknown') next.lastError = null
         }
       }
+      const current = roundForSeat(next)
+      if (!current) return
+      if (current.delivery.status === 'rejected') { next.status = 'failed'; return }
+      if (['unknown', 'requested'].includes(current.delivery.status)) { next.status = 'waiting-verification'; return }
       const isWaitingInput = gate.failures.some(reason => String(reason).startsWith('pending-input:'))
       const hasRunningOrUnverified = gate.failures.some(reason => !NON_ACTIVITY.has(reason) && !String(reason).startsWith('pending-input:'))
       const deliveryUnknown = next.deliveries.some(item => item?.status === 'unknown')
-      next.status = isWaitingInput ? 'waiting-input' : 'active'
+      next.status = isWaitingInput ? 'waiting-input' : current.delivery.userSeq == null ? 'dispatched' : 'active'
       next.pureWaitingInput = Boolean(isWaitingInput && !hasRunningOrUnverified && !deliveryUnknown)
     })
     const round = roundForSeat(record)
@@ -910,8 +914,9 @@ async function assertOriginalExecutionQuiet({ sessionController, record, origina
     error.code = 'ORIGINAL_EXECUTION_PENDING'
     throw error
   }
-  if (Array.isArray(state?.queue) && state.queue.length > 0) {
-    const error = new Error('原执行会话仍有 ' + state.queue.length + ' 条排队请求，拒绝重复派发。')
+  const pending = nativeWorkQueue(state?.queue)
+  if (pending.length > 0) {
+    const error = new Error('原执行会话仍有 ' + pending.length + ' 条排队请求，拒绝重复派发。')
     error.code = 'ORIGINAL_EXECUTION_QUEUED'
     throw error
   }
@@ -1293,7 +1298,7 @@ export async function dispatchIssueExecution({
         next.originalSessionId ??= opened.sessionId
         next.sessionId = opened.sessionId
         next.sessions.push({ sessionId: opened.sessionId, openedAt: new Date().toISOString(), reason, replaces, verifiedAt: null, workspaceId: opened.workspace.id })
-        next.status = 'dispatched'
+        next.status = 'prepared'
         next.lastError = null
       })
       try {
@@ -1370,6 +1375,23 @@ export async function dispatchIssueExecution({
       record = reread
     }
 
+    // Recheck the provisional key under the issue lock. A native user/message
+    // is sufficient evidence to reconcile through syncExecution without writing again.
+    let observedFirst = false
+    const retryFirst = originalSessionId !== null && !hasPriorDeliveries && requestedDelivery !== null
+      && priorRecord?.seats.at(-1)?.evidence?.deliveryId === requestedDelivery
+    if (retryFirst) {
+      const events = await readSessionEvents(sessionController, originalSessionId, abort).catch(() => null)
+      if (!events || summarizeTurns(events).open || executionStore.getById(record.id).manualGate?.active) {
+        const reason = !events ? 'session-log-unreadable' : summarizeTurns(events).open ? 'open-turn' : 'manual-held'
+        executionStore.releaseSeat(record.id, { reason: 'native-session-precheck', evidence: { reason, deliveryId: requestedDelivery } })
+        throw Object.assign(new Error('原会话无法确认可投递：' + reason), { code: 'ORIGINAL_EXECUTION_UNVERIFIED' })
+      }
+      const receipt = summarizeDelivery(events, requestedDelivery)
+      observedFirst = Boolean(receipt && (priorRecord.sessions.at(-1)?.reason !== 'reused' || events.some(event =>
+        event.seq === receipt.userSeq && Date.parse(event.time) >= Date.parse(priorRecord.sessions.at(-1).openedAt))))
+    }
+
     // Validate the session directory before the final manual gate, then re-read the
     // mutable environment synchronously immediately before registering a delivery.
     const workspaceId = record.sessions.at(-1).workspaceId
@@ -1394,9 +1416,9 @@ export async function dispatchIssueExecution({
           : 'manual-gate-latched-precheck'
         executionStore.releaseSeat(record.id, {
           reason: releaseReason,
-          evidence: { ...(verdict.evidence ?? {}), deliveryId: requestedDelivery ?? record.dispatchId },
+          evidence: { ...(verdict.evidence ?? {}), reason: redactSensitiveText(String(verdict.reason ?? 'precheck')).slice(0, 300), deliveryId: requestedDelivery ?? record.dispatchId },
         })
-        const error = new Error('投递前人工门闩落下，取消本轮：' + String(verdict.reason ?? 'manual hold'))
+        const error = new Error('投递前检查未通过，取消本轮：' + String(verdict.reason ?? 'manual hold'))
         error.code = releaseReason === 'ci-wait-invalidated-precheck' ? 'CI_WAIT_INVALIDATED_CANCELLED' : 'MANUAL_HELD_CANCELLED'
         throw error
       }
@@ -1449,6 +1471,7 @@ export async function dispatchIssueExecution({
       next.deliveries.push({ id: effectiveDelivery, sessionId: next.sessionId, requestedAt: new Date().toISOString(), acceptedAt: null, userSeq: null, turn: null, endSeq: null, endKind: null, endError: null, modelFailure: null, provider: null, model: null, status: 'requested', error: null, iteration: requirement ? structuredClone(requirement) : null })
       next.seats.at(-1).deliveryId = effectiveDelivery
     })
+    if (observedFirst) return syncExecution({ executionStore, userEvents, executionId: record.id, sessionController, agents, subagents, jobs, signal: abort })
 
     let promptResult = null
     let promptError = null
@@ -1480,7 +1503,10 @@ export async function dispatchIssueExecution({
         if (outcome === 'rejected') delivery.error = redactSensitiveText(String(promptResult?.reason ?? promptResult?.message ?? '原生投递被明确拒绝')).slice(0, 1000)
       }
       next.lastPrompt = { outcome, at: new Date().toISOString(), probe, error: promptError === null ? null : redactSensitiveText(String(promptError.message)).slice(0, 1000) }
-      if (outcome === 'unknown') next.status = 'waiting-verification'
+      if (next.seats.at(-1)?.id !== heldSeat.id || next.seats.at(-1)?.status !== 'held') return
+      if (outcome === 'accepted') next.status = 'dispatched'
+      else if (outcome === 'unknown') next.status = 'waiting-verification'
+      else next.status = 'failed'
     })
     if (outcome === 'unknown') {
       executionStore.update(record.id, next => {
