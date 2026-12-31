@@ -538,3 +538,45 @@ test('occupancy fallback reuses formal participants and device holds with global
   })
   assert.deepEqual(preferred.metrics.occupancy, { occupied: 2, capacity: 8, paused: true, source: 'capacity' })
 })
+test('stopped execution keeps continue available and distinguishes a new tested commit from the failed candidate', () => {
+  const candidate = 'a'.repeat(40)
+  const execution = heldExecution({ status: 'settled', seats: [], manualGate: { active: true, reason: 'stopped' },
+    deliveries: [{ status: 'observed', endKind: 'aborted' }] })
+  const review = { spaceId: execution.spaceId, issueKey: execution.issueKey, executionId: execution.id, status: 'fix-requested',
+    currentCandidate: { commit: candidate }, rounds: [{ verdict: 'fail', candidateCommit: candidate }] }
+  const snapshot = () => buildBoardSnapshot({ intakes: [intake({ startIntent: { requested: true } })], executions: [execution], reviews: [review] })
+  const run = { sessionId: execution.sessionId, branch: execution.branch, cwd: execution.worktreePath, head: 'b'.repeat(40), exitCode: 0 }
+  execution.testRuns = [run]
+  assert.equal(snapshot().rows[0].currentWork.code, 'fix-requested')
+  execution.testRuns.unshift({ ...run, head: candidate })
+  const row = snapshot().rows[0]
+  assert.equal(row.status, 'stopped')
+  assert.equal(row.currentWork.code, 'awaiting-resubmission')
+  assert.equal(row.controls.continue.allowed, true)
+  assert.equal(snapshot().metrics.completedToday, 0)
+  run.head = candidate
+  assert.equal(snapshot().rows[0].currentWork.code, 'fix-requested')
+  execution.manualGate.active = false
+  assert.equal(snapshot().rows[0].status, 'aborted')
+  execution.deliveries[0].endKind = 'completed'
+  for (const status of ['fix-requested', 'in-review', 'passed']) {
+    review.status = status
+    assert.equal(snapshot().rows[0].currentWork.code, status)
+  }
+  review.executionId = 'previous'
+  assert.equal(snapshot().rows[0].currentWork.code, 'settled')
+  execution.deliveries.push({ status: 'accepted' })
+  assert.equal(snapshot().rows[0].status, 'waiting-verification')
+  execution.deliveries.push({ status: 'unknown' })
+  assert.equal(snapshot().rows[0].status, 'blocked')
+})
+
+test('only a still-blocking prerequisite explains a pending row', () => {
+  const after = 'github.com/acme-org/other#42'
+  const queue = { ready: false, after, blockers: [`等待 ${after} 成功交付并通过独立审查`] }
+  const snapshot = () => buildBoardSnapshot({ intakes: [intake({ startIntent: { requested: true }, queue })] }).rows[0]
+  assert.equal(snapshot().status, 'waiting-dependency')
+  assert.equal(snapshot().currentWork.after, after)
+  queue.blockers = ['other']
+  assert.equal(snapshot().status, 'pending')
+})
