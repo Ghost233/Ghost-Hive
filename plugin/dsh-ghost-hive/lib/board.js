@@ -76,7 +76,38 @@ function deriveStatus(record, execution, sources) {
   return 'taken-over'
 }
 
-function currentWorkOf(status, execution, queueEntry) {
+// Keep queue membership independent of the labels shown on the board.
+function displayStatus(status, record, execution) {
+  if (['closed', 'running', 'waiting-input', 'waiting-verification'].includes(status)) return status
+  if (execution?.manualGate?.active && execution.manualGate.reason === 'stopped') return 'stopped'
+  if (status === 'settled') {
+    const latest = execution.deliveries?.at(-1)
+    if (latest?.status === 'rejected' || latest?.status === 'unknown' || execution.status === 'failed') return 'blocked'
+    if (latest?.endKind === 'aborted' || latest?.endKind === 'interrupted') return 'aborted'
+    if (latest?.endKind && latest.endKind !== 'completed') return 'blocked'
+    if (!latest?.endKind && !releasesSeat(execution)) return 'waiting-verification'
+  }
+  const { after, blockers } = record.queue ?? {}
+  if (status === 'pending' && after && blockers?.includes(`等待 ${after} 成功交付并通过独立审查`)) return 'waiting-dependency'
+  return status
+}
+
+function roundWork(status, execution, review) {
+  if (!execution?.id || review?.executionId !== execution.id) return { code: status }
+  if (review.status === 'fix-requested') {
+    const run = execution.testRuns?.at(-1)
+    const candidate = review.currentCandidate?.commit
+    // A different tested HEAD is evidence of a commit, never of resubmission or acceptance.
+    if (candidate && run?.head && execution.sessionId && run.sessionId === execution.sessionId
+      && run.head !== candidate && run.head !== execution.baseCommit && execution.testRuns.some(test => test.head === candidate)
+      && run.branch === execution.branch && run.cwd === execution.worktreePath && run.exitCode === 0
+      && !review.rounds?.some(round => round.candidateCommit === run.head)) return { code: 'awaiting-resubmission' }
+  }
+  if (['fix-requested', 'in-review', 'passed', 'adjudication-required'].includes(review.status)) return { code: review.status }
+  return { code: status }
+}
+
+function currentWorkOf(status, execution, queueEntry, record, review) {
   switch (status) {
     case 'running': return { code: 'running', branch: execution?.branch ?? null, worktreePath: execution?.worktreePath ?? null }
     case 'waiting-input': return { code: 'waiting-input' }
@@ -90,7 +121,10 @@ function currentWorkOf(status, execution, queueEntry) {
       return { code: 'queued', rank: queueEntry?.rank ?? null }
     }
     case 'pending': return { code: 'pending' }
-    case 'settled': return { code: 'settled' }
+    case 'waiting-dependency': return { code: status, after: record.queue.after }
+    case 'stopped':
+    case 'aborted':
+    case 'settled': return roundWork(status, execution, review)
     case 'blocked': return { code: 'blocked' }
     case 'closed': return { code: 'closed' }
     default: return { code: 'taken-over' }
@@ -157,9 +191,7 @@ function suppressionOf(record, execution, queueEntry, status, resourceQueued) {
   return null
 }
 
-function reviewSummaryOf(reviews, record, key) {
-  if (!Array.isArray(reviews) || reviews.length === 0) return null
-  const review = reviews.filter(item => item?.spaceId === record.spaceId && item?.issueKey === key).at(-1) ?? null
+function reviewSummaryOf(review) {
   if (!review) return null
   const lastRound = Array.isArray(review.rounds) && review.rounds.length > 0 ? review.rounds.at(-1) : null
   return {
@@ -460,6 +492,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
     const seat = latestSeatOf(execution)
     const queueEntry = queueByKey.get(key) ?? null
     const status = statusByScopedKey.get(scopedId)
+    const visibleStatus = displayStatus(status, record, execution)
     // Completion evidence: a verifiably CLOSED issue (checked via the GitHub
     // state recorded at intake) with its occurrence time. A settled/released
     // seat only proves the round stopped and never counts here.
@@ -487,7 +520,8 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       : suppressionOf(record, execution, queueEntry, status, resourceQueued)
     const deferred = suppression?.code === 'deferred' || record?.hold?.active === true || nonEmptyText(record?.queue?.hold) !== null || record?.deferred === true || record?.deferred?.active === true
     const actionable = ACTIONABLE.has(status) && suppression === null
-    const review = reviewSummaryOf(reviews, record, key)
+    const latestReview = Array.isArray(reviews) ? reviews.findLast(item => item?.spaceId === record.spaceId && item?.issueKey === key) : null
+    const review = reviewSummaryOf(latestReview)
     const controls = controlsOf({ record, execution, seat, deferred, canActSpace })
     if (parentStopped) controls.continue = { allowed: false, reason: suppression?.detail ?? '主单已取消' }
     const manager = managerSessionOf(record)
@@ -513,8 +547,8 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       title: record.title,
       url: record.url,
       issueState: record.issueState ?? null,
-      status,
-      currentWork: parentStopped && seat?.status !== 'held' ? { code: 'held', reason: suppression.detail } : failure ? { code: 'preparation-failed', reason: failure.code } : currentWorkOf(status, execution, queueEntry),
+      status: visibleStatus,
+      currentWork: parentStopped && seat?.status !== 'held' ? { code: 'held', reason: suppression.detail } : failure ? { code: 'preparation-failed', reason: failure.code } : currentWorkOf(visibleStatus, execution, queueEntry, record, latestReview),
       progress,
       document: {
         checklist,

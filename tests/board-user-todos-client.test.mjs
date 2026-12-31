@@ -25,7 +25,7 @@ function loadFactory() {
   const anchor = "    return {\n      inject: ['slots', 'layout', 'connection', 'locale'],"
   const code = clientSource.replace(
     anchor,
-    '    window.__testCapture({ BoardPage, TaskDetailDrawer, UserTodoSection })\n' + anchor,
+    '    window.__testCapture({ BoardPage, TaskDetailDrawer, UserTodoSection, PANEL_DICTS, statusBadgeOf, workTextOf })\n' + anchor,
   )
   const h = (type, props, ...children) => ({
     type,
@@ -339,4 +339,22 @@ test('TaskDetailDrawer renders runtime vs document split, direct links, particip
   assert.ok(openPartBtn, 'participant row provides keyboard-accessible locate session button')
   openPartBtn.props.onClick()
   assert.deepEqual(opened, ['sess-part'])
+})
+test('board labels distinguish interruption, review and dependency from delivery in both locales', () => {
+  const { PANEL_DICTS, statusBadgeOf, workTextOf } = loadFactory()
+  for (const locale of ['zh', 'en']) {
+    const t = key => PANEL_DICTS[locale][key]
+    for (const status of ['settled', 'stopped', 'aborted', 'waiting-dependency']) {
+      const badge = statusBadgeOf({ status }, t)
+      assert.ok(textOf(badge))
+      assert.doesNotMatch(badge.props.className, /badge-ok/)
+      assert.doesNotMatch(textOf(badge), /完成|delivered/i)
+    }
+    for (const code of ['settled', 'stopped', 'aborted', 'awaiting-resubmission', 'fix-requested', 'in-review', 'passed', 'adjudication-required']) {
+      const work = workTextOf({ currentWork: { code } }, t)
+      assert.ok(work)
+      assert.doesNotMatch(work, /已交付|delivered/i)
+    }
+    assert.match(workTextOf({ currentWork: { code: 'waiting-dependency', after: KEY + '#32' } }, t), /service-alpha#32/)
+  }
 })
