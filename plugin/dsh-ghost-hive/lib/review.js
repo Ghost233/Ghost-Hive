@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
 import { FINDING_CATEGORIES, REVIEW_AXES, MAX_REPAIR_ROUNDS, MAX_REVIEW_ROUNDS, reviewerLineupOf } from './review-store.js'
 import { inspectSceneDrift, planReverification, pausedManualChange } from './manual-change.js'
 import { readSessionEvents } from './execution.js'
@@ -631,6 +631,30 @@ export function observeReviewTestRuns({ ctx, executionStore, canRecord, exec = e
   })
 }
 
+// Older testRuns store only the root call and digest. Require a unique child pair
+// before exposing a digest reference. The observer supplies the foreground exit
+// code and clean HEAD binding. A nested command is never eligible for direct rerun.
+function verifiedNestedTest(events, call, result, run, expectedPath) {
+  const children = events.filter(event => event.seq > call.seq && event.seq < result.seq
+    && (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch')
+    && event.data?.rootCallId === run.rootCallId)
+  const matches = children.filter(({ data }) => data.name === 'bash'
+    && typeof data.arguments?.command === 'string' && testCommandDigest(data.arguments.command) === run.commandDigest)
+  if (matches.length !== 2) return false
+  const [start, end] = matches
+  const { subCallId, arguments: args } = start.data
+  if (start.type !== 'tool/ptc-dispatch-start' || end.type !== 'tool/ptc-dispatch' || start.seq >= end.seq
+    || typeof subCallId !== 'string' || !subCallId || end.data.subCallId !== subCallId
+    || children.filter(event => event.data.subCallId === subCallId).length !== 2
+    || matches.some(event => (event.sessionId != null && event.sessionId !== run.sessionId)
+      || event.data.parentCallId !== run.rootCallId || event.data.host)
+    || !isDeepStrictEqual(args, end.data.arguments) || end.data.isError !== false
+    || canonical(end.data.meta?.cwd) !== expectedPath) return false
+  const command = testCommandOf(args.command)
+  return command !== '' && !isGitMutationCommand(command) && !args.run_in_background && !args.sandbox_permissions
+    && (testCommandMarker.test(args.command) || args.description?.startsWith?.('[HIVE-TEST] ') === true)
+}
+
 async function readVerifiedCandidateTestRuns({ record, executionStore, sessionController, signal, digests = null }) {
   if (!record || !executionStore || !sessionController) return []
   const expectedPath = canonical(record.worktreePath)
@@ -694,6 +718,7 @@ async function readVerifiedCandidateTestRuns({ record, executionStore, sessionCo
     const result = matchedResults[0]
     const sameSession = event => event.sessionId == null || event.sessionId === run.sessionId
     if (!sameSession(call) || !sameSession(result)) return []
+    if (call.data.name === 'run_code') commandVerified = verifiedNestedTest(events, call, result, run, expectedPath)
     return [{
       run,
       seq: result.seq,
