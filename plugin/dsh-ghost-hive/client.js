@@ -1286,7 +1286,10 @@ window.__ModuleLoader__.load({
         stRunning: '执行中',
         stWaitingInput: '待答复',
         stWaitingVerification: '待验证',
-        stSettled: '本轮完成',
+        stSettled: '本轮结束',
+        stStopped: '已停止',
+        stAborted: '已中止',
+        stDependency: '等待依赖',
         stBlocked: '受阻',
         stClosed: '已关闭',
         workTakenOver: '等待开工授权',
@@ -1297,7 +1300,15 @@ window.__ModuleLoader__.load({
         workRunning: '执行中',
         workWaitingInput: '等待用户答复',
         workWaitingVerification: '等待验证',
-        workSettled: '本轮已交付',
+        workSettled: '交付结果待核实',
+        workStopped: '等待手动继续',
+        workAborted: '执行中止，结果待核实',
+        workFixRequested: '审查未通过，待修复并提交复审',
+        workResubmit: '已有新提交，待提交复审',
+        workReviewing: '审查中',
+        workPassed: '候选版本审查通过',
+        workAdjudication: '审查待裁决',
+        workDependency: '等待前置工单交付并通过审查',
         workBlocked: '需人工处理',
         workClosed: '工单已关闭',
         latestTakeover: '已接管',
@@ -1408,7 +1419,7 @@ window.__ModuleLoader__.load({
         latestSeatReleased: '席位归还',
         latestIssueClosed: '工单关闭',
         latestDeliveryAccepted: '回执受理',
-        latestDeliveryObserved: '回合送达',
+        latestDeliveryObserved: '已收到派发回执',
         latestDeliveryRejected: '回执拒绝',
         latestDeliveryUnknown: '回执未知',
         latestAutoResendBlocked: '补发受阻',
@@ -2453,7 +2464,10 @@ window.__ModuleLoader__.load({
         stRunning: 'Running',
         stWaitingInput: 'Awaiting answer',
         stWaitingVerification: 'Awaiting verification',
-        stSettled: 'Round delivered',
+        stSettled: 'Round ended',
+        stStopped: 'Stopped',
+        stAborted: 'Interrupted',
+        stDependency: 'Waiting for dependency',
         stBlocked: 'Blocked',
         stClosed: 'Closed',
         workTakenOver: 'Awaiting start authorization',
@@ -2464,7 +2478,15 @@ window.__ModuleLoader__.load({
         workRunning: 'Executing',
         workWaitingInput: 'Waiting for the user',
         workWaitingVerification: 'Waiting for verification',
-        workSettled: 'Round delivered',
+        workSettled: 'Delivery unconfirmed',
+        workStopped: 'Waiting for manual continuation',
+        workAborted: 'Execution interrupted, outcome unconfirmed',
+        workFixRequested: 'Changes requested before resubmission',
+        workResubmit: 'New commit recorded, awaiting resubmission',
+        workReviewing: 'Under review',
+        workPassed: 'Candidate passed review',
+        workAdjudication: 'Review awaiting adjudication',
+        workDependency: 'Waiting for delivery and review approval',
         workBlocked: 'Needs human action',
         workClosed: 'Issue closed',
         latestTakeover: 'Taken over',
@@ -2575,7 +2597,7 @@ window.__ModuleLoader__.load({
         latestSeatReleased: 'Seat released',
         latestIssueClosed: 'Issue closed',
         latestDeliveryAccepted: 'Receipt accepted',
-        latestDeliveryObserved: 'Round delivered',
+        latestDeliveryObserved: 'Dispatch observed',
         latestDeliveryRejected: 'Receipt rejected',
         latestDeliveryUnknown: 'Receipt unknown',
         latestAutoResendBlocked: 'Auto re-send blocked',
@@ -4496,7 +4518,10 @@ window.__ModuleLoader__.load({
       'running': { label: 'stRunning', tone: 'ok' },
       'waiting-input': { label: 'stWaitingInput', tone: 'warn' },
       'waiting-verification': { label: 'stWaitingVerification', tone: 'info' },
-      'settled': { label: 'stSettled', tone: 'ok' },
+      'settled': { label: 'stSettled', tone: 'muted' },
+      'stopped': { label: 'stStopped', tone: 'danger' },
+      'aborted': { label: 'stAborted', tone: 'danger' },
+      'waiting-dependency': { label: 'stDependency', tone: 'warn' },
       'blocked': { label: 'stBlocked', tone: 'danger' },
       'closed': { label: 'stClosed', tone: 'muted' },
     }
@@ -4536,6 +4561,14 @@ window.__ModuleLoader__.load({
         case 'waiting-input': return t('workWaitingInput')
         case 'waiting-verification': return t('workWaitingVerification')
         case 'settled': return t('workSettled')
+        case 'stopped': return t('workStopped')
+        case 'aborted': return t('workAborted')
+        case 'fix-requested': return t('workFixRequested')
+        case 'awaiting-resubmission': return t('workResubmit')
+        case 'in-review': return t('workReviewing')
+        case 'passed': return t('workPassed')
+        case 'adjudication-required': return t('workAdjudication')
+        case 'waiting-dependency': return `${t('workDependency')} · ${work.after.replace(/^github\.com\//, '')}`
         case 'preparation-failed': return t('prepTitle') + ' · ' + t(preparationHint(work.reason))
         case 'blocked': return t('workBlocked')
         case 'closed': return t('workClosed')
@@ -5128,7 +5161,7 @@ window.__ModuleLoader__.load({
       const [still, setStill] = useState(false)
       const [hover, setHover] = useState(null)
       const selected = rows.find(row => row.key === hover) ?? rows[0]
-      const colors = { running: '#0db395', queued: '#6094fe', blocked: '#ed526b', 'waiting-input': '#eea018', 'waiting-verification': '#a181f2', settled: '#78bda9' }
+      const colors = { running: '#0db395', queued: '#6094fe', blocked: '#ed526b', 'waiting-input': '#eea018', 'waiting-verification': '#a181f2', settled: '#8894a6', stopped: '#ed526b', aborted: '#ed526b', 'waiting-dependency': '#eea018' }
       const label = row => t(STATUS_META[row.status]?.label ?? 'stPending')
       return h('section', { className: 'hive-panel hive-swarm', 'data-still': still, 'aria-label': t('swarm') },
         h('header', null, h('strong', null, t('swarm'), ' · ', rows.length),
