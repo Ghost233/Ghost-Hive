@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { registerRuleSettings } from './lib/approval-stats/settings.js'
 import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnapshot, assertGroupedSession } from './lib/workspace.js'
 import path from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
@@ -2554,6 +2555,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // delivery/CI/execution state after boot; never blindly resend.
   try { executorFollowUps.start()?.catch?.(() => {}) } catch (error) { try { svc('logger')?.warn?.('dsh-ghost-hive follow-up start: ' + String(error?.message ?? error)) } catch { /* optional */ } }
 
+  registerRuleSettings(ctx, stateDir)
   diagnosticsService = registerHiveDiagnosticsRemote(ctx, {
     store,
     executionStore,

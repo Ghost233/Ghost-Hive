@@ -27,17 +27,18 @@ const server = http.createServer((req, res) => {
     const tools = Array.isArray(body.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(Boolean) : []
     const users = messages.filter(m => m.role === 'user').map(m => textOf(m.content))
     const all = users.join('\n')
-    // The auxiliary Auto review request carries no tool declarations; the main agent does.
-    const review = tools.length === 0
+    const verdict = tools.length === 1 && tools[0] === 'verdict'
+    const review = verdict || tools.length === 0
     const marker = [...all.matchAll(/\[HIVE-APPROVAL mode=([a-z0-9-]+) slot=([a-z0-9-]+)\]/g)].at(-1)
     const mode = marker?.[1] ?? null
     const slot = marker?.[2] ?? null
     let call = null; let text = null; let decision = null
     if (review) {
-      // Installed Auto review uses a closed protocol: allow has exactly risk+decision;
-      // a reviewer denial under the Auto 'ask' policy is routed to the user by the Host.
       decision = /deny|ask/.test(mode ?? '') ? 'deny' : 'allow'
-      text = decision === 'allow' ? '{"risk":"low","decision":"allow"}' : '{"risk":"high","decision":"deny","reason":"Isolated #109 reviewer explicitly denies fixture"}'
+      if (verdict) {
+        const index = Number([...all.matchAll(/<tool-call[^>]*index=["']([0-9]+)["']/g)].at(-1)?.[1])
+        call = { name: 'verdict', arguments: { verdicts: [{ index, risk: decision === 'allow' ? 'low' : 'high', userApproval: 'direct', outcome: decision, rationale: 'Isolated test verdict.' }] } }
+      } else text = decision === 'allow' ? '{"risk":"low","decision":"allow"}' : '{"risk":"high","decision":"deny","reason":"Isolated #109 reviewer explicitly denies fixture"}'
     } else if (marker) {
       const lastUser = messages.map((m, i) => [m, i]).filter(([m]) => m.role === 'user').at(-1)?.[1] ?? 0
       let calls = 0; for (let i = lastUser + 1; i < messages.length; i++) if (messages[i].role === 'assistant' && messages[i].tool_calls) calls += messages[i].tool_calls.length

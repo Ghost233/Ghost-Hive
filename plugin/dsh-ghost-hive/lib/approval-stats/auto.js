@@ -1,72 +1,20 @@
-// Explicit, opt-in Auto composition. Do not load beside the standalone Auto row.
+// Only the opt-in composition owns the Auto preset. Keep the official config and fallback.
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
-import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { dshPath } from '@deepseek-ai/dsh-home-paths'
-import { openRules, wrapReview, simpleCommand, grantableTool } from './rules.js'
-import { collectApprovalStats } from './collect.js'
+import { wrapReview, singleNativeCall } from './rules.js'
 
-// Resolve the installed profile's peer from its own manifest, including symlinked bundles.
 const resolvePeer = createRequire(path.join(process.env.DSH_PROFILE_DIR, 'package.json'))
 const peer = '@deepseek-ai/dsh-experimental-auto-review'
-const metadata = resolvePeer(peer + '/package.json')
-const { apply: applyAuto, inject: autoServices } = await import(pathToFileURL(resolvePeer.resolve(peer)).href)
-
+const official = await import(pathToFileURL(resolvePeer.resolve(peer)).href)
+export const Config = official.Config
 export const name = 'ghost-hive-auto-review'
-export const inject = [...autoServices, 'workspaceRegistry', 'sessionController']
+export const inject = [...official.inject, 'hiveRuleSettings']
 
-class RuleSettings extends TypertRemoteService {
-  constructor(ctx, store, owners) {
-    super(ctx, 'hiveRuleSettings')
-    this.store = store
-    this.owners = owners
-  }
-  async manage(input, signal) {
-    if (this.ctx.invocation?.peer?.principal?.kind !== 'owner') throw new Error('仅宿主所有者可以管理授权')
-    const { action, sessionId, workspaceId, rule, id } = input
-    if (action === 'choices') {
-      const choices = new Map()
-      await collectApprovalStats({ sessionController: this.ctx.sessionController, window: input.window, signal,
-        onUsage(classification, args, source) {
-          if (classification.groupKey !== input.key || classification.kind !== input.kind || choices.size >= 50) return
-          if (input.kind === 'command' && (!simpleCommand(args.command) || Object.keys(args).some(k => !['command', 'description'].includes(k)))) return
-          if (input.kind === 'tool' && !grantableTool(classification.command)) return
-          const candidate = input.kind === 'command' ? { commands: [args.command] } : { tool: classification.command, args }
-          const key = JSON.stringify(candidate)
-          if (key.length <= 1024 && !choices.has(key)) choices.set(key, { candidate, source })
-        },
-      })
-      return [...choices.values()]
-    }
-    if (action === 'add') this.store.add({ ...rule, sessionId, workspaceId })
-    else if (action === 'remove') this.store.remove(id)
-    else if (action !== 'list') throw new Error('未知操作')
-    return { rules: this.store.list(), targets: this.owners() }
-  }
-}
-Remote({ name: 'manage' })(RuleSettings.prototype.manage, {
-  name: 'manage', private: false, static: false,
-  addInitializer(init) { init.call(Object.create(RuleSettings.prototype)) },
-})
-
-export function apply(ctx) {
-  if (metadata.version !== '0.4.0-alpha.1' || typeof ctx.tools.guard !== 'function') return applyAuto(ctx)
-  const registry = ctx.workspaceRegistry
-  const owners = () => registry.list().flatMap(w => (w.sessionIds ?? []).map(sessionId => ({ sessionId, workspaceId: w.id, title: w.title ?? w.id })))
-  const profile = createHash('sha256').update(path.resolve(process.env.DSH_PROFILE_DIR)).digest('hex')
-  let store
-  try {
-    store = openRules(dshPath('data', 'dsh-ghost-hive', 'auto-rules', profile + '.json'), sid => {
-      const matches = registry.list().filter(w => w.sessionIds?.includes(sid))
-      return matches.length === 1 ? matches[0].id : undefined
-    })
-  } catch {
-    console.warn('Ghost Hive: could not load allow rules, using original Auto Review')
-    return applyAuto(ctx)
-  }
-  new RuleSettings(ctx, store, owners)
+export async function apply(ctx, config) {
+  const settings = ctx.get('hiveRuleSettings')
+  if (!settings?.store || typeof ctx.tools.guard !== 'function') return official.apply(ctx, config)
+  const store = { match: exec => settings.connected && settings.enabled && singleNativeCall(exec) ? settings.store.match(exec) : undefined }
   const hits = new WeakMap()
   const preset = session => ctx.permissionPresets.current(session)
   ctx.tools.guard(exec => {
@@ -75,10 +23,18 @@ export function apply(ctx) {
   })
   // Decorate only the listener registered by this invocation. The shared Context,
   // all other policies, and the official fallback implementation stay untouched.
+  let wrapped = false
   const local = new Proxy(ctx, { get(target, key) {
     if (key !== 'on') return Reflect.get(target, key, target)
-    return (event, fn, ...options) => target.on(event, event === 'tools/pre-execute'
-      ? wrapReview(store, preset, fn, hits) : fn, ...options)
+    return (event, fn, ...options) => {
+      if (event !== 'tools/pre-execute') return target.on(event, fn, ...options)
+      wrapped = true
+      return target.on(event, wrapReview(store, preset, fn, hits), ...options)
+    }
   } })
-  return applyAuto(local)
+  await official.apply(local, config)
+  ctx.effect(() => {
+    settings.connected = wrapped
+    return () => { settings.connected = false; settings.enabled = false }
+  }, 'ghost-hive: Auto rule activation')
 }

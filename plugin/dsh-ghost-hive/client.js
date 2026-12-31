@@ -554,7 +554,7 @@ window.__ModuleLoader__.load({
       return { DiagnosticsSection, DIAG_DICTS, createSnapshotStore, viewerSessionFromList, observableValue, filterFlowMessages, MessageFlowPanel }
     })()
 
-    const { ApprovalStatsSection, STATS_DICTS } = (() => {
+    const { ApprovalStatsSection, AllowlistSection, STATS_DICTS } = (() => {
       const STATS_SCOPED_CSS = [
         '.hive-rules form,.hive-rules label{display:grid;gap:8px;min-width:0}.hive-rules form{margin-top:12px}.hive-rules select,.hive-rules textarea{font:inherit;color:inherit;background:var(--bg,Canvas);padding:8px;border:1px solid currentColor;border-radius:8px;max-width:100%;min-width:0}.hive-rules code,.hive-stats-detail button{white-space:pre-wrap;overflow-wrap:anywhere}.hive-rules div{overflow-wrap:anywhere}.hive-rules button{justify-self:start}',
         '.hive-stats-surface{display:flex;flex-direction:column;gap:14px;padding:8px 0 24px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.55}',
@@ -606,7 +606,11 @@ window.__ModuleLoader__.load({
           loadFailed: '读取审批统计失败。',
           filterCommands: '筛选命令（汇总仍含全部记录）', noCommands: '未找到匹配的命令。',
           windowLabel: '时间窗口', sortLabel: '查看方式',
-          rules: 'Auto 精确授权',
+          rules: '自动审核白名单',
+          rulesSwitch: '本次宿主运行期间启用白名单',
+          rulesOff: '已关闭。保存的规则不会生效。',
+          rulesOn: '已启用。仅适用于自动模式下单独发起的原生调用。混合调用和 run_code 仍由官方审核。',
+          disconnected: '未接入自动审核。可以先保存或撤销规则。请按插件说明启用 Hive 的 Auto 适配器，勿与独立 Auto 同时加载。',
           target: '授权目标',
           scope: '范围',
           workspace: '工作区',
@@ -623,7 +627,7 @@ window.__ModuleLoader__.load({
           notice: '仅跳过 Auto 模型审查。其他原生检查照常执行。',
           confirm: '确认添加',
           remove: '撤销',
-          inactive: '需宿主所有者及已启用的精确授权适配器。',
+          inactive: '仅宿主所有者可管理白名单，请确认管理服务可用。',
           pick: '选择具体调用',
           none: '没有可安全添加的调用',
           win24: '24 小时', win7: '7 天（默认）', win30: '30 天',
@@ -643,7 +647,11 @@ window.__ModuleLoader__.load({
         en: {
           section: 'Ghost Hive command & approval stats',
           title: 'Recent command and approval statistics',
-          rules: 'Auto allow rules',
+          rules: 'Auto review allowlist',
+          rulesSwitch: 'Enable allowlist until the host restarts',
+          rulesOff: 'Off. Saved rules are inactive.',
+          rulesOn: 'On for single native calls in Auto mode. Mixed calls and run_code stay under official review.',
+          disconnected: 'Auto review is disconnected. Rules can be saved or revoked. Follow the plugin guide to enable the Hive Auto adapter without loading standalone Auto alongside it.',
           target: 'Target',
           scope: 'Scope',
           workspace: 'Workspace',
@@ -660,7 +668,7 @@ window.__ModuleLoader__.load({
           notice: 'Skips only Auto model review. Other native checks still apply.',
           confirm: 'Confirm addition',
           remove: 'Revoke',
-          inactive: 'Requires the host owner and the optional Auto adapter.',
+          inactive: 'Check host owner access and availability of the rule service.',
           pick: 'Select exact call',
           none: 'No eligible calls',
           subtitle: 'Read-only summary of visible native session logs, grouped by command and subcommand across windows and views. Statistics never grant permissions or add allow rules.',
@@ -719,7 +727,13 @@ window.__ModuleLoader__.load({
         }
         const button = (text, onClick) => h('button', { type: 'button', className: 'hive-stats-btn', disabled: pending, onClick }, text)
         return h('section', { className: 'hive-stats-panel hive-rules' },
-          h('strong', null, t('rules')), error && h('p', { role: 'alert' }, error),
+          h('strong', null, t('rules')),
+          data && h('p', { role: 'status' }, t(!data.connected ? 'disconnected' : data.enabled ? 'rulesOn' : 'rulesOff')),
+          data && h('label', { style: { display: 'flex', alignItems: 'center' } },
+            h('input', { type: 'checkbox', checked: data.enabled === true, disabled: pending || !data.connected,
+              onChange: e => send({ action: 'toggle', enabled: e.target.checked }) }), t('rulesSwitch')),
+          data && button(t('refresh'), () => send({ action: 'list' })),
+          error && h('p', { role: 'alert' }, error),
           !data ? button(t('refresh'), () => send({ action: 'list' })) : h('form', { onSubmit: prepare, onChange: () => setPreview(null) },
             h('label', null, t('target'), h('select', { required: true, value: selection ? target : '', onChange: e => setTarget(e.target.value) },
               h('option', { value: '' }, t('choose')), ...data.targets.map(item => h('option', { key: item.sessionId, value: item.sessionId }, item.title + ' · ' + item.sessionId)))),
@@ -826,7 +840,12 @@ window.__ModuleLoader__.load({
               h('ul', { className: 'hive-stats-unobservable' }, ...report.observability.unobservable.map(item => h('li', { key: item.id }, item.summary)))),
             h('p', { className: 'hive-stats-hint' }, t('hint'))) : null)
       }
-      return { ApprovalStatsSection, STATS_DICTS }
+      function AllowlistSection({ t, manage }) {
+        const [draft, setDraft] = useState({ mode: 'command', value: '' })
+        return h('div', { className: 'hive-stats-surface' }, h('style', null, STATS_SCOPED_CSS),
+          h(ApprovalRules, { t, manage, draft, setDraft }))
+      }
+      return { ApprovalStatsSection, AllowlistSection, STATS_DICTS }
     })()
 
     const PANEL_DICTS = {
@@ -1426,6 +1445,7 @@ window.__ModuleLoader__.load({
         alertLocal: '本机通知不可用，请在此查看',
         alertRetry: '协管提醒尚未送齐，将重试',
         alertHide: '暂时收起',
+        settingsAllowlist: '自动审核白名单',
         settingsCapacity: '并发名额',
         settingsCapabilities: '外部能力',
         schedOn: '运行中',
@@ -2592,6 +2612,7 @@ window.__ModuleLoader__.load({
         alertLocal: 'Desktop notifications unavailable. Check here.',
         alertRetry: 'Team reminder pending. Retrying.',
         alertHide: 'Dismiss',
+        settingsAllowlist: 'Auto review allowlist',
         settingsCapacity: 'Concurrency',
         settingsCapabilities: 'Capabilities',
         schedOn: 'Running',
@@ -7721,10 +7742,10 @@ window.__ModuleLoader__.load({
         value: choice === 'custom' ? parseCustomCapacity(custom) : Number(choice) }
     }
 
-    function SettingsPage({ t, callRemote, startModelDraft, copyModelDraft, settingsRequest }) {
+    function SettingsPage({ t, ruleProps, callRemote, startModelDraft, copyModelDraft, settingsRequest }) {
       const [section, setSection] = useState(settingsRequest?.section ?? 'roles')
       useEffect(() => { if (settingsRequest) setSection(settingsRequest.section) }, [settingsRequest])
-      const groups = [['roles', 'modelSettingsTitle'], ['services', 'serviceModelsTab'], ['scheduling', 'schedTitle'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
+      const groups = [['roles', 'modelSettingsTitle'], ['services', 'serviceModelsTab'], ['scheduling', 'schedTitle'], ['allowlist', 'settingsAllowlist'], ['capacity', 'settingsCapacity'], ['capabilities', 'settingsCapabilities']]
       const groupProps = id => ({ className: 'hive-settings-group', hidden: section !== id, 'data-settings-section': id, id: `hive-settings-${id}` })
       const [refresh, setRefresh] = useState(0)
       const [modelPayload, setModelPayload] = useState(undefined)
@@ -7793,6 +7814,7 @@ window.__ModuleLoader__.load({
         h('div', groupProps('scheduling'),
           h('p', { className: 'hive-subtitle' }, t('settingsSubtitle')),
           h(SchedulingSettings, { t, callRemote, refresh })),
+        h('div', groupProps('allowlist'), section === 'allowlist' && h(AllowlistSection, ruleProps)),
         h('div', groupProps('capacity'),
           h('p', { className: 'hive-subtitle' }, t('settingsSubtitle')),
           error ? h('div', { className: 'hive-card' },
@@ -8645,7 +8667,7 @@ window.__ModuleLoader__.load({
 
     const HIVE_TABS = [['board', 'navBoard'], ['inbox', 'navInbox'], ['inspections', 'navInspections'], ['automation', 'navAutomation'], ['spaces', 'navSpaces'], ['settings', 'navSettings']]
 
-    function HivePanel({ t, callRemote, openSession, unarchiveSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }) {
+    function HivePanel({ t, ruleProps, callRemote, openSession, unarchiveSession, startConsult, discuss, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }) {
       const [tab, setTab] = useState('board')
       const pageRef = useRef(null)
       useEffect(() => avoidRecoveryCard(pageRef.current), [])
@@ -8748,7 +8770,7 @@ window.__ModuleLoader__.load({
                       : tab === 'inspections' ? h(InspectionHistoryPage, { t, callRemote, openSession, continueInspection, openModels: () => { requestSection({ section: 'services' }); switchPage('settings') } })
                       : tab === 'automation' ? h(AutomationPage, { t, callRemote })
                       : tab === 'spaces' ? h(SpacesPage, { t, callRemote, openSession, unarchiveSession, startConsult })
-                      : h(SettingsPage, { t, callRemote, startModelDraft, copyModelDraft, settingsRequest })),
+                      : h(SettingsPage, { t, ruleProps, callRemote, startModelDraft, copyModelDraft, settingsRequest })),
                   wizardVisible && wizardMinimized
                     ? h('div', { className: 'hive-wizard-chip' },
                         h('button', { type: 'button', className: 'hive-btn hive-btn-primary', onClick: restoreWizard }, t('wizResume')))
@@ -8774,6 +8796,11 @@ window.__ModuleLoader__.load({
         const t = ctx.locale.bind(NS)
         const tDiag = ctx.locale.bind(DIAG_NS)
         const tStats = ctx.locale.bind(STATS_NS)
+        const ruleProps = { t: tStats, manage: async input => {
+          const result = await ctx.connection.rpc.call('/api', 'hiveRuleSettings/manage', { args: { input } })
+          if (!result?.ok) throw new Error(result?.error?.message ?? tStats('inactive'))
+          return result.value
+        } }
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
           if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling' || method === 'setServiceModel' || method === 'cancelIssues')) statusStore.kick()
@@ -8975,7 +9002,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
         }
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, callRemote, openSession, unarchiveSession: typeof ctx.get('uiWorkspace')?.unarchiveSession === 'function' ? unarchiveSession : undefined, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }),
+          name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, ruleProps, callRemote, openSession, unarchiveSession: typeof ctx.get('uiWorkspace')?.unarchiveSession === 'function' ? unarchiveSession : undefined, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }),
         }, HivePanel)), 'ghost-hive: main panel')
         ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: () => t('panel'), locale: NS,
@@ -9057,11 +9084,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({
             name: 'settings.section', id: 'ghost-hive-approval-stats', order: 61, label: () => t('section'), locale: STATS_NS,
             inject: () => ({ t: tStats, load: (window, sort) => callRemote('approvalStats', { options: { window, sort } }),
-              manage: async input => {
-                const result = await ctx.connection.rpc.call('/api', 'hiveRuleSettings/manage', { args: { input } })
-                if (!result?.ok) throw new Error(result?.error?.message ?? t('inactive'))
-                return result.value
-              },
+              manage: ruleProps.manage,
             }),
           }, ApprovalStatsSection)), 'ghost-hive: approval stats settings section')
         }

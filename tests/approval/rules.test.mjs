@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openRules, wrapReview } from '../../plugin/dsh-ghost-hive/lib/approval-stats/rules.js'
+import { openRules, wrapReview, singleNativeCall } from '../../plugin/dsh-ghost-hive/lib/approval-stats/rules.js'
 function fixture() {
   const file = join(mkdtempSync(join(tmpdir(), 'hive-rules-')), 'rules.json')
   const owners = { a: 'w', b: 'w', c: 'z' }
@@ -57,6 +57,25 @@ test('tool names require explicit all-arguments intent, containers cannot be gra
   assert.ok(store.match(exec))
   for (const extra of [{name:'read_more'}, {host:{id:'remote'}}, {agent:null}]) assert.ok(!store.match({...exec,...extra}))
 })
+test('only a matching single native call is eligible for an Auto exception', () => {
+  const requested = { type: 'tool-call', id: 'one', name: 'read', arguments: '{"file_path":"doc"}' }
+  const content = [requested]
+  const exec = { token: Symbol(), rootCallId: 'one', callId: 'one', name: 'read', arguments: { file_path: 'doc' },
+    agent: { session: { deriveMessages: () => [{ role: 'assistant', content }] } } }
+  assert.equal(singleNativeCall(exec), true)
+  for (const change of [{ parent: {} }, { callId: 'two' }, { token: null }, { agent: null }, { name: 'run_code' }, { arguments: {} }]) {
+    assert.equal(singleNativeCall({ ...exec, ...change }), false)
+  }
+  content.push({ ...requested, id: 'two' })
+  assert.equal(singleNativeCall(exec), false)
+  content.pop()
+  exec.arguments.sandbox_permissions = 'require_escalated'
+  requested.arguments = JSON.stringify(exec.arguments)
+  assert.equal(singleNativeCall(exec), false)
+  requested.arguments = '{'
+  assert.equal(singleNativeCall(exec), false)
+})
+
 test('only Auto hits delegate without model, preserve denial and reject late revocation', async () => {
   const { store, call } = fixture()
   const added = store.add(rule)
