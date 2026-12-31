@@ -53,6 +53,69 @@ function settle(store, number) {
   if (record?.seats.at(-1)?.status === 'held') store.releaseSeat(record.id, { reason: 'test-settled' })
 }
 
+test('a later verified maintenance receipt reopens only the failed fetch through normal admission', async t => {
+  const { createOwnerAsyncService } = await import('../plugin/dsh-ghost-hive/lib/owner-async.js')
+  const stateDir = tempDir(t)
+  const intake = intakeRecord(24, { issueState: 'OPEN' })
+  const other = intakeRecord(25, { issueState: 'OPEN' })
+  const key = REPO + '#24'
+  const intakeStore = fakeIntake([intake, other, intakeRecord(531, { queue: { ready: false, after: key } })])
+  const repo = { workspaceId: 'edge', workspacePath: stateDir, remote: { host: 'github.com', owner: 'acme-org', repo: 'service-alpha', name: 'origin' }, devBranch: { remote: 'origin', name: 'origin/test' } }
+  const space = { id: intake.spaceId, name: intake.spaceName, repo }
+  const store = { getSpace: () => space, listSpaces: () => [space] }
+  const executionStore = openExecutionStore(path.join(stateDir, 'executions.json'))
+  function fail(record, code) {
+    const issueKey = REPO + '#' + record.number
+    const result = executionStore.acquireSeat({ space, intake: record, slot: { slotId: 'slot-' + record.number, status: 'granted', spaceId: space.id, issueKey, resources: [] } })
+    executionStore.update(result.record.id, row => { row.status = 'failed'; row.lastError = { phase: 'preparation', code } })
+    executionStore.releaseSeat(result.record.id, { reason: 'preparation-failed' })
+  }
+  fail(intake, 'FETCH_FAILED')
+  fail(other, 'WORKSPACE_NOT_ROOT')
+  const released = Date.parse(executionStore.getByIssue(REPO, 24).seats.at(-1).releasedAt)
+  const at = delta => new Date(released + delta).toISOString()
+  const task = { taskId: 'pin', spaceId: space.id, repoKey: REPO, workspaceId: repo.workspaceId, workspacePath: stateDir,
+    source: 'delegated-session', delegate: { sessionId: 'native' }, status: 'succeeded', operation: 'account-pin',
+    authorizationId: 'grant', startedAt: at(1), finishedAt: at(2), verification: { verified: true, accountFixed: true, remoteVerified: true, ignoreActive: true, branch: 'test' } }
+  const grant = { operation: task.operation, status: 'active', targetRepoKeys: [REPO] }
+  function boot(patch = {}, later = {}) {
+    fs.writeFileSync(path.join(stateDir, 'owner-tasks.json'), JSON.stringify({ version: 1, tasks: { pin: { ...task, ...patch }, ...later }, authorizations: { grant } }))
+    const ownerAsync = createOwnerAsyncService({ stateDir, store })
+    t.after(() => ownerAsync.dispose())
+    const fake = makeDispatch(executionStore, { delay: true })
+    const { capacityService } = createCapacityService({}, { executionStore, intakeStore, ownerAsync, store }, {
+      capacity: 3, capacityResolveSpace: () => space, capacityDispatchOverride: fake.dispatch,
+    })
+    return { capacityService, calls: fake.calls }
+  }
+  for (const patch of [{ startedAt: at(-2), finishedAt: at(-1) }, { workspaceId: 'other' }, { repoKey: 'github.com/acme-org/other' },
+    { status: 'failed' }, { verification: { ...task.verification, remoteVerified: false } }, { verification: { ...task.verification, branch: 'main' } },
+    { operation: 'check-status' }, { params: { check: true } }, { authorizationId: null }]) {
+    assert.deepEqual(boot(patch).capacityService.backfill.preview().wouldGrant, [], JSON.stringify(patch))
+  }
+  const check = { ...task, operation: 'check-status', authorizationId: null, taskId: 'check', finishedAt: at(5) }
+  assert.deepEqual(boot({}, { check }).capacityService.backfill.preview().wouldGrant, [key])
+  assert.deepEqual(boot({}, { check: { ...check, verification: { ...check.verification, remoteVerified: false } } }).capacityService.backfill.preview().wouldGrant, [])
+  repo.devBranch.name = 'refs/heads/test'
+  const { capacityService: service, calls } = boot()
+  const preview = () => service.backfill.preview().wouldGrant
+  for (const change of [{ hold: { active: true } }, { scope: { state: 'cancelled' } }, { startIntent: { requested: true, revoked: true } }, { queue: { ready: false } }]) {
+    const before = { ...intake }
+    Object.assign(intake, change)
+    assert.deepEqual(preview(), [], JSON.stringify(change))
+    for (const k of Object.keys(change)) delete intake[k]
+    Object.assign(intake, before)
+  }
+  service.backfill.setPaused(true)
+  assert.deepEqual(preview(), [])
+  service.backfill.setPaused(false)
+  assert.deepEqual(preview(), [key])
+  assert.equal(calls.length, 0)
+  await Promise.all([service.tick(), service.tick()])
+  assert.deepEqual(calls.map(c => c.issueKey), [key])
+  assert.deepEqual(preview(), [])
+})
+
 test('preparation retry is bound to the latest failure, original authorization and one issue', async t => {
   const { HiveRemoteService } = await import('../plugin/dsh-ghost-hive/lib/service.js')
   const { buildBoardSnapshot } = await import('../plugin/dsh-ghost-hive/lib/board.js')

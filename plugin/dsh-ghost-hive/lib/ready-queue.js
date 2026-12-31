@@ -286,7 +286,7 @@ export function countEffectiveUnlockables(items) {
  * Saved plan items are authoritative for items covered by a plan; a standalone intake
  * falls back to the queue snapshot saved at takeover time.
  */
-export function collectReadyQueue(intakes, { startAuthorizationOf = null, executionOf = null, isBusinessCandidate = null, preparationIssue = null } = {}) {
+export function collectReadyQueue(intakes, { startAuthorizationOf = null, executionOf = null, isBusinessCandidate = null, preparationIssue = null, canRetryFetch = null } = {}) {
   const records = (Array.isArray(intakes) ? intakes : [])
     .filter(record => record?.repoKey && Number.isSafeInteger(record.number))
   const recordByKey = new Map()
@@ -355,6 +355,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
     if (typeof executionOf === 'function') {
       try { execution = executionOf(record.repoKey, record.number) } catch { execution = null }
     }
+    const failure = preparationIssue !== key && preparationFailure(record, execution)
     const waitingRelease = saved.waitingRelease === true || item?.queue?.waitingRelease === true
       || (Boolean(record.safeWait?.resolvedAt) && !record.safeWait?.consumedAt)
       || (execution?.safeWait?.active === false && Boolean(execution?.safeWait?.resolvedAt) && !execution?.safeWait?.consumedAt)
@@ -388,7 +389,7 @@ export function collectReadyQueue(intakes, { startAuthorizationOf = null, execut
       // the record's shared authorization. Other records keep the persisted flag.
       startRequested: record.startIntent?.requested === true || handoffAuthorized,
       holdReason: holdTextOf(saved.hold ?? item?.queue?.hold) ?? (item?.replanBlocked?.length ? item.replanBlocked.map(entry => entry.reason).join('；') : null)
-        ?? (preparationIssue !== key && preparationFailure(record, execution) ? '开工准备失败，等待在收件箱重新检查并继续' : null),
+        ?? (failure && canRetryFetch?.(record, failure) !== true ? '开工准备失败，等待在收件箱重新检查并继续' : null),
       readyAt: item?.queue?.readyAt ?? saved.readyAt ?? record.createdAt ?? null,
       ready: true,
     })
