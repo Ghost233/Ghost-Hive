@@ -11,7 +11,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { workspaceDirectory } from '../workspace.js'
+import { workspaceDirectory, ownsDirectory, repositoryWorkspace, createInWorkspace } from '../workspace.js'
 
 const execFileAsync = promisify(execFile)
 const defaultExec = (cwd, args) => execFileAsync('git', ['-C', cwd, ...args], { maxBuffer: 8 * 1024 * 1024 })
@@ -312,7 +312,7 @@ export async function reusedSessionGuard({ workingDirectory, agents, sessionCont
   return () => {
     if (!agent || (agent.status !== undefined && agent.status !== 'idle')) return false
     const owners = workspaceOwners(workspaceRegistry, sessionId)
-    return owners.length === 1 && owners[0].id === workspaceId && sameDir(owners[0].dir, expected)
+    return owners.length === 1 && owners[0].id === workspaceId && ownsDirectory(owners[0].dir, expected)
       && sameDir(effectiveCwd({ workingDirectory, agent }), expected)
   }
 }
@@ -355,6 +355,8 @@ async function resolveTargetWorkspace({ workspaceRegistry, worktreePath, issueKe
   const dir = canonical(worktreePath)
   if (dir === null) throw new Error('worktree-missing')
   if (!workspaceRegistry || typeof workspaceRegistry.list !== 'function' || typeof workspaceRegistry.create !== 'function') throw new Error('workspace-registry-unavailable')
+  const bound = repositoryWorkspace(workspaceRegistry, dir)
+  if (bound) return bound
   const matches = (workspaceRegistry.list() ?? []).filter(item => {
     try { return sameDir(workspaceDirectory(workspaceRegistry, item), dir) } catch { return false }
   })
@@ -422,6 +424,8 @@ async function moveSessionAtomically({
   let targetWorkspace
   try { targetWorkspace = await resolveTargetWorkspace({ workspaceRegistry, worktreePath: dir, issueKey }) }
   catch (error) { return { ok: false, reason: 'workspace-target-' + String(error?.message ?? error), restored: true } }
+  const root = workspaceDirectory(workspaceRegistry, targetWorkspace)
+  if (root !== dir && agent.session?.header?.cwd !== root) return { ok: false, reason: 'session-origin-mismatch', restored: true }
   if (!sameDir(effectiveCwd({ workingDirectory, agent }), dir)) {
     try { await workingDirectory.set(agent, dir, signal) }
     catch (error) {
@@ -446,7 +450,7 @@ async function moveSessionAtomically({
     }
     const reread = workspaceRegistry.get ? workspaceRegistry.get(targetWorkspace.id) ?? target : target
     const owners = workspaceOwners(workspaceRegistry, sessionId)
-    if (!Array.isArray(reread.sessionIds) || !reread.sessionIds.includes(sessionId) || owners.length !== 1 || owners[0].id !== targetWorkspace.id || !sameDir(owners[0].dir, dir)) {
+    if (!Array.isArray(reread.sessionIds) || !reread.sessionIds.includes(sessionId) || owners.length !== 1 || owners[0].id !== targetWorkspace.id || !ownsDirectory(owners[0].dir, dir)) {
       throw new Error('workspace-membership-unverified')
     }
     if (!sameDir(effectiveCwd({ workingDirectory, agent }), dir)) throw new Error('cwd-switch-unverified')
@@ -509,7 +513,7 @@ export async function prepareDispatchReuse({
       const cwd = effectiveCwd({ workingDirectory, agent: native.agent })
       if (!sameDir(cwd, source.worktreePath)) return { action: 'fallback', reason: 'effective-cwd-mismatch', sessionId, sourceExecutionId: source.id }
       const owners = workspaceOwners(workspaceRegistry, sessionId)
-      if (owners.length !== 1 || !owners[0].id || !sameDir(owners[0].dir, source.worktreePath)) {
+      if (owners.length !== 1 || !owners[0].id || !ownsDirectory(owners[0].dir, source.worktreePath)) {
         return { action: 'fallback', reason: 'workspace-ownership-mismatch', sessionId, sourceExecutionId: source.id, owners }
       }
       const sourceCandidate = latestCandidateOf(reviewStore, source.issueKey)
@@ -540,7 +544,7 @@ export async function prepareDispatchReuse({
       const afterNative = await readNativeIdle({ agents, sessionController, sessionId, signal })
       const afterOwners = workspaceOwners(workspaceRegistry, sessionId)
       const afterCwd = effectiveCwd({ workingDirectory, agent: moved.agent })
-      const afterWellFormed = afterNative.ok && sameDir(afterCwd, freshTarget.worktreePath) && afterOwners.length === 1 && afterOwners[0].id === moved.workspaceId && sameDir(afterOwners[0].dir, freshTarget.worktreePath)
+      const afterWellFormed = afterNative.ok && sameDir(afterCwd, freshTarget.worktreePath) && afterOwners.length === 1 && afterOwners[0].id === moved.workspaceId && ownsDirectory(afterOwners[0].dir, freshTarget.worktreePath)
       if (!afterWellFormed) {
         const rolled = await moved.rollback()
         if (rolled.restored) restoreSourceCheckpoint()
@@ -553,7 +557,7 @@ export async function prepareDispatchReuse({
         head: targetVerification.head, previousHead: verification.head, previousBranch: verification.branch,
         workspaceId: moved.workspaceId, fromWorkspaceIds: moved.fromOwners.map(owner => owner.id), verifiedAt: at,
         sourceCheckpoint: checkpointSummary(sourceCheckpoint),
-        evidence: { source: verification, target: targetVerification, ownership: { from: moved.fromOwners, to: { id: moved.workspaceId, dir: freshTarget.worktreePath } } },
+        evidence: { source: verification, target: targetVerification, ownership: { from: moved.fromOwners, to: { id: moved.workspaceId, dir: workspaceDirectory(workspaceRegistry, moved.workspace) } } },
       }
       if (freshTarget.sessionId === null) {
         let updated
@@ -589,11 +593,11 @@ export async function prepareDispatchReuse({
 /** Open a fresh native session in the ticket's own worktree after an unsafe switch. */
 export async function openFallbackSession({
   executionStore, executionId, sessionController, workspaceRegistry, worktreePath, issueKey,
-  replacesSessionId, reason, signal, reviewStore = null, reviewId = null,
+  replacesSessionId, reason, signal, reviewStore = null, reviewId = null, agents, workingDirectory,
 }) {
   if (!sessionController || typeof sessionController.create !== 'function') throw new Error('session-controller-unavailable')
   const workspace = await resolveTargetWorkspace({ workspaceRegistry, worktreePath, issueKey })
-  const created = await sessionController.create({ workspaceId: workspace.id })
+  const created = await createInWorkspace({ sessionController, workspaceRegistry, workspace, worktreePath, agents, workingDirectory, signal })
   const sessionId = created?.sessionId
   if (typeof sessionId !== 'string' || sessionId === '') throw new Error('session-create-failed')
   await ensureFallbackMembership({ workspaceRegistry, workspaceId: workspace.id, sessionId, worktreePath })
@@ -614,13 +618,13 @@ async function ensureFallbackMembership({ workspaceRegistry, workspaceId, sessio
   let workspace = workspaceRegistry?.get ? workspaceRegistry.get(workspaceId) : null
   if (workspace && Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId)) {
     const owners = workspaceOwners(workspaceRegistry, sessionId)
-    if (owners.length === 1 && owners[0].id === workspaceId && sameDir(owners[0].dir, dir)) return { workspaceId, workspace }
+    if (owners.length === 1 && owners[0].id === workspaceId && ownsDirectory(owners[0].dir, dir)) return { workspaceId, workspace }
   }
   if (workspace && typeof workspace.attachSession === 'function') {
     try { await workspace.attachSession(sessionId) } catch { /* verify below */ }
     workspace = workspaceRegistry.get(workspaceId) ?? workspace
     const owners = workspaceOwners(workspaceRegistry, sessionId)
-    if (owners.length === 1 && owners[0].id === workspaceId && sameDir(owners[0].dir, dir)) return { workspaceId, workspace }
+    if (owners.length === 1 && owners[0].id === workspaceId && ownsDirectory(owners[0].dir, dir)) return { workspaceId, workspace }
   }
   throw new Error('fallback-workspace-membership-unverified')
 }
@@ -658,7 +662,7 @@ export async function prepareRepairReuse({
     const openFallback = async (reason, acquired = null) => {
       const opened = await openFallbackSession({
         executionStore, executionId, sessionController, workspaceRegistry, worktreePath: target.worktreePath,
-        issueKey: review.issueKey, replacesSessionId: targetSessionId, reason, signal, reviewStore, reviewId: review.id,
+        agents, workingDirectory, issueKey: review.issueKey, replacesSessionId: targetSessionId, reason, signal, reviewStore, reviewId: review.id,
       })
       if (reviewStore && review.id && typeof reviewStore.recordExecutorTransfer === 'function') {
         const lineage = executionStore.getById(executionId).sessions.map(entry => entry.sessionId)
@@ -680,7 +684,7 @@ export async function prepareRepairReuse({
       if (!current.ok) return false
       if (!sameDir(effectiveCwd({ workingDirectory, agent: current.agent }), target.worktreePath)) return false
       const owners = workspaceOwners(workspaceRegistry, targetSessionId)
-      if (owners.length !== 1 || owners[0].id !== workspaceId || !sameDir(owners[0].dir, target.worktreePath)) return false
+      if (owners.length !== 1 || owners[0].id !== workspaceId || !ownsDirectory(owners[0].dir, target.worktreePath)) return false
       return (await inspectWorktree({ ...target, exec })).ok
     }
     if (sameDir(cwd, target.worktreePath)) {
@@ -705,7 +709,7 @@ export async function prepareRepairReuse({
     const parkedRecord = owning.find(item => item.id !== executionId && sameDir(item.worktreePath, cwd))
     if (!parkedRecord) return openFallback('unregistered-session-cwd')
     const ownerCheck = workspaceOwners(workspaceRegistry, targetSessionId)
-    if (ownerCheck.length !== 1 || !sameDir(ownerCheck[0].dir, parkedRecord.worktreePath)) return openFallback('parked-workspace-ownership-mismatch')
+    if (ownerCheck.length !== 1 || !ownsDirectory(ownerCheck[0].dir, parkedRecord.worktreePath)) return openFallback('parked-workspace-ownership-mismatch')
     const parkedCandidate = latestCandidateOf(reviewStore, parkedRecord.issueKey)
     const parkedCheck = await inspectWorktree({ worktreePath: parkedRecord.worktreePath, branch: parkedRecord.branch, candidate: parkedCandidate?.commit ?? null, exec })
     if (!parkedCheck.ok) return openFallback('parked-' + parkedCheck.reason)
@@ -754,7 +758,8 @@ export async function preparePrFollowup({ executionStore, reviewStore, execution
   const expected = record.worktreePath
   const owners = workspaceOwners(native.workspaceRegistry, sessionId)
   if (owners.length !== 1) return { safe: false, reason: 'session-workspace-unverified' }
-  if (!sameDir(owners[0].dir, expected)) {
+  const agent = await nativeAgent({ ...native, sessionId })
+  if (!ownsDirectory(owners[0].dir, expected) || !sameDir(effectiveCwd({ ...native, agent }), expected)) {
     if (!review || review.branch !== record.branch || !sameDir(review.worktreePath, expected)) return { safe: false, reason: 'session-reuse-unsafe' }
     const plan = await prepareReviewRepair({ ...native, reviewId: review.id, targetSessionId: sessionId, executionId, executionStore, reviewStore })
     if (plan.sessionId !== sessionId || !['reuse', 'continue'].includes(plan.action)) return { safe: false, reason: plan.reason ?? 'executor-changed' }
@@ -766,7 +771,7 @@ export async function preparePrFollowup({ executionStore, reviewStore, execution
     const idle = await readNativeIdle({ ...native, sessionId })
     if (!idle.ok || !sameDir(effectiveCwd({ ...native, agent: idle.agent }), expected)) return false
     const current = workspaceOwners(native.workspaceRegistry, sessionId)
-    return current.length === 1 && sameDir(current[0].dir, expected) && ownsSeat() && !busy()
+    return current.length === 1 && ownsDirectory(current[0].dir, expected) && ownsSeat() && !busy()
   })
   return await verify() ? { safe: true, verify } : { safe: false, reason: 'session-reuse-unsafe' }
 }
@@ -837,7 +842,7 @@ export async function prepareSwitchBack({
       if (!current.ok) return false
       if (!sameDir(effectiveCwd({ workingDirectory, agent: current.agent }), target.worktreePath)) return false
       const owners = workspaceOwners(workspaceRegistry, targetSessionId)
-      if (owners.length !== 1 || owners[0].id !== workspaceId || !sameDir(owners[0].dir, target.worktreePath)) return false
+      if (owners.length !== 1 || owners[0].id !== workspaceId || !ownsDirectory(owners[0].dir, target.worktreePath)) return false
       return (await verifyTargetWorktree({ record: executionStore.getById(executionId) ?? freshExecution, ...target, exec })).ok
     }
     const saved = freshExecution.switchCheckpoint?.active === true ? freshExecution.switchCheckpoint : null
@@ -870,7 +875,7 @@ export async function prepareSwitchBack({
     const parkedRecord = owning.find(item => item.id !== executionId && sameDir(item.worktreePath, cwd))
     if (!parkedRecord) return { action: 'wait', reason: 'unregistered-session-cwd', sessionId: targetSessionId }
     const ownerCheck = workspaceOwners(workspaceRegistry, targetSessionId)
-    if (ownerCheck.length !== 1 || !sameDir(ownerCheck[0].dir, parkedRecord.worktreePath)) {
+    if (ownerCheck.length !== 1 || !ownsDirectory(ownerCheck[0].dir, parkedRecord.worktreePath)) {
       return { action: 'wait', reason: 'parked-workspace-ownership-mismatch', sessionId: targetSessionId }
     }
     const parkedCandidate = latestCandidateOf(reviewStore, parkedRecord.issueKey)?.commit ?? null

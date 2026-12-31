@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import { workspaceDirectory, assertExecutionWorkspace } from './workspace.js'
+import { workspaceDirectory, assertExecutionWorkspace, repositoryWorkspace, createInWorkspace, assertGroupedSession } from './workspace.js'
 import { assertBusinessIssue, checkSharedWriterHeld, isNoWorktreeMode, prepareIssueWorktree, WorktreePreparationError } from './worktree.js'
 import { verifyStartAuthorization } from './batch-authorization.js'
 import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
@@ -818,7 +818,7 @@ export function sameDirectory(left, right) {
   try { return fs.realpathSync(left) === fs.realpathSync(right) } catch { return false }
 }
 
-export async function ensureExecutionWorkspace({ workspaceRegistry, worktreePath, issueKey, workspaceId }) {
+export async function ensureExecutionWorkspace({ workspaceRegistry, worktreePath, issueKey, workspaceId, repo }) {
   if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') {
     throw new Error('缺少 workspaceRegistry，不能建立可在原生工作区找回的执行会话。')
   }
@@ -827,11 +827,14 @@ export async function ensureExecutionWorkspace({ workspaceRegistry, worktreePath
   if (workspaceId) {
     workspace = workspaceRegistry.get(workspaceId)
   } else {
+    const bound = repositoryWorkspace(workspaceRegistry, canonical, repo)
+    if (bound) return bound
     const matches = workspaceRegistry.list().filter(item => workspaceDirectory(workspaceRegistry, item) === canonical)
     if (matches.length > 1) throw new Error('多个执行工作区指向同一工作树，无法确定归属。')
     workspace = matches[0] ?? await workspaceRegistry.create(canonical, `Hive · ${issueKey}`)
   }
   assertExecutionWorkspace(workspaceRegistry, workspace, canonical)
+  if (repo && workspaceDirectory(workspaceRegistry, workspace) !== canonical && workspace.id !== repo.workspaceId) throw new Error('执行会话工作区与仓库登记不一致。')
   return workspace
 }
 
@@ -845,10 +848,9 @@ export async function assertWorkspaceMembership({ workspaceRegistry, workspace, 
   return { workspaceId: reread.id }
 }
 
-export async function createExecutionSession({ sessionController, workspaceRegistry, worktreePath, issueKey }) {
-  const workspace = await ensureExecutionWorkspace({ workspaceRegistry, worktreePath, issueKey })
-  const created = await sessionController.create({ workspaceId: workspace.id })
-  return { sessionId: created.sessionId, workspace }
+export async function createExecutionSession(options) {
+  const workspace = await ensureExecutionWorkspace(options)
+  return createInWorkspace({ ...options, workspace, worktreePath: fs.realpathSync(options.worktreePath) })
 }
 
 function assertStableKey({ space, intake, record, delivery }) {
@@ -1045,7 +1047,7 @@ export async function dispatchIssueExecution({
     const normalizedDeveloperIds = Array.isArray(developerSessionIds)
       ? [...new Set(developerSessionIds.filter(id => typeof id === 'string' && id.trim() !== '').map(id => id.trim()))]
       : null
-    if (space?.multiRepoMode) assertBusinessIssue(space, intake)
+    const repo = space?.multiRepoMode ? assertBusinessIssue(space, intake) : space.repo
     if (intake?.standalone) {
       await assertStandaloneScene({ space, intake, execution: priorRecord, workspaceRegistry, env })
       if (!explicitNew && priorRecord?.sessionId) {
@@ -1225,7 +1227,9 @@ export async function dispatchIssueExecution({
     if (exists && reusedSession === null && !escalateNewSession) {
       const listed = await sessionController.list({}, abort)
       const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId) ?? null
-      const cwdMismatch = row !== null && row.cwd !== undefined && !sameDirectory(row.cwd, effectiveWorkspacePath)
+      const live = liveSessions?.get?.(record.sessionId) ?? agents?.get?.(record.sessionId)?.session
+      const cwd = live && workingDirectory?.get ? workingDirectory.get(live) : row?.cwd
+      const cwdMismatch = row !== null && cwd !== undefined && !sameDirectory(cwd, effectiveWorkspacePath)
       const needsSwitchBack = !effectiveNoWorktree && openNewSession !== 'user-requested' && workingDirectory && agents && row !== null && (cwdMismatch || record.switchCheckpoint?.active === true)
       if (needsSwitchBack) {
         const switched = await prepareSwitchBack({
@@ -1253,7 +1257,7 @@ export async function dispatchIssueExecution({
         throw new Error(`执行会话 ${record.sessionId} 的工作树归属无法回读（记录 ${effectiveWorkspacePath}，实际 ${row?.cwd ?? '未知'}）；拒绝复用或另开。`)
       }
       if (reusedSession === null) {
-        const workspace = await ensureExecutionWorkspace({ workspaceRegistry, worktreePath: effectiveWorkspacePath, issueKey: record.issueKey, workspaceId: record.sessions.at(-1)?.workspaceId })
+        const workspace = await ensureExecutionWorkspace({ workspaceRegistry, repo, worktreePath: effectiveWorkspacePath, issueKey: record.issueKey, workspaceId: record.sessions.at(-1)?.workspaceId })
         const membership = shared ? { workspaceId: workspace.id } : await assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId: record.sessionId, worktreePath: effectiveWorkspacePath })
         record = executionStore.update(record.id, next => {
           next.sessions.at(-1).verifiedAt = new Date().toISOString()
@@ -1282,7 +1286,7 @@ export async function dispatchIssueExecution({
       const replaces = record.sessionId
       let opened
       try {
-        opened = await createExecutionSession({ sessionController, workspaceRegistry, worktreePath: effectiveWorkspacePath, issueKey: record.issueKey })
+        opened = await createExecutionSession({ sessionController, workspaceRegistry, repo, agents, workingDirectory, signal: abort, worktreePath: effectiveWorkspacePath, issueKey: record.issueKey })
       } catch (error) {
         fail(executionStore, record.id, 'session-creation', error)
         const gate = await gatherGate({ sessionController, agents, subagents, jobs, sessionId: record.sessionId, signal: abort }).catch(() => null)
@@ -1395,9 +1399,10 @@ export async function dispatchIssueExecution({
     // Validate the session directory before the final manual gate, then re-read the
     // mutable environment synchronously immediately before registering a delivery.
     const workspaceId = record.sessions.at(-1).workspaceId
-    const checkEnvironment = workspaceRegistry.environments || workspaceRegistry.get(workspaceId)?.defaultEnvironmentId !== undefined
+    const grouped = !effectiveNoWorktree && repo?.workspaceId && workspaceId === repo.workspaceId && !sameDirectory(repo.workspacePath, effectiveWorkspacePath)
+    const checkEnvironment = grouped || workspaceRegistry.environments || workspaceRegistry.get(workspaceId)?.defaultEnvironmentId !== undefined
     const verifyShared = shared ? await reusedSessionGuard({ workingDirectory, agents, sessionController, workspaceRegistry, sessionId: record.sessionId, workspaceId, expected: effectiveWorkspacePath, signal: abort }) : null
-    if (checkEnvironment && !shared) {
+    if (checkEnvironment && !shared && !grouped) {
       const rows = await sessionController.list({}, abort)
       const row = rows.items.find(item => item.sessionId === record.sessionId)
       if (!sameDirectory(row?.cwd, effectiveWorkspacePath)) throw new Error('投递前无法核实执行会话工作目录。')
@@ -1449,8 +1454,17 @@ export async function dispatchIssueExecution({
     }
     if (checkEnvironment) {
       const latest = workspaceRegistry.get(workspaceId)
-      assertExecutionWorkspace(workspaceRegistry, latest, fs.realpathSync(effectiveWorkspacePath))
-      if (latest.id !== workspaceId || !latest.sessionIds.includes(record.sessionId)) throw new Error('投递前无法核实执行会话所在工作区。')
+      try {
+        if (grouped) {
+          const session = liveSessions?.get?.(record.sessionId) ?? agents?.get?.(record.sessionId)?.session
+          assertGroupedSession({ workspaceRegistry, workspace: latest, session, workingDirectory, repo, worktreePath: effectiveWorkspacePath })
+        } else assertExecutionWorkspace(workspaceRegistry, latest, fs.realpathSync(effectiveWorkspacePath))
+        if (latest.id !== workspaceId || !latest.sessionIds.includes(record.sessionId)) throw new Error('投递前无法核实执行会话所在工作区。')
+      } catch (error) {
+        const current = executionStore.getById(record.id)?.seats.at(-1)
+        if (current?.id === heldSeat.id && current.status === 'held' && !current.deliveryId) executionStore.releaseSeat(record.id, { reason: 'session-ownership-unverified' })
+        throw error
+      }
     }
     if (!effectiveNoWorktree) {
       const writerCheck = checkSharedWriterHeld({ worktreeStore, worktreeId: record.worktreeId, issueKey: record.issueKey, action: '投递' })

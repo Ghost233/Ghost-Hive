@@ -22,7 +22,7 @@ async function waitFor(label, check, timeoutMs = 2000) {
 }
 
 function setup(multi = false) {
-  const root = tempDir()
+  const root = fs.realpathSync(tempDir())
   const store = openHiveStore(path.join(root, 'spaces.json'))
   const space = store.createSpace({ name: 'Exchange Space', multiRepoMode: multi })
   const mainPath = path.join(root, 'main')
@@ -279,6 +279,28 @@ test('requests outside the receiver write scope are escalated to the manager ins
     assert.deepEqual(f.calls.filter(call => call.type === 'preset'), [])
     assert.equal(JSON.stringify({ space: f.store.getSpace(f.spaceId), record: f.execB }), before)
   } finally { fs.rmSync(f.root, { recursive: true, force: true }) }
+})
+
+test('same workspace routes executor questions and owner replies only in the registered worktree', async t => {
+  const f = setup(true)
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }))
+  const root = f.workspacePaths.get('ws-main')
+  const dir = path.join(root, '.worktree', 'issue-34')
+  fs.mkdirSync(dir, { recursive: true })
+  const id = f.execA.sessionId
+  f.workspaceMembers.delete('ws-wt-34')
+  f.workspaceMembers.get('ws-main').add(id)
+  f.executionStore.update(f.execA.id, next => { next.worktreePath = dir; next.sessions[0].workspaceId = 'ws-main' })
+  let current = dir
+  f.ctx.workingDirectory = { get: session => session.id === id ? current : root }
+  const request = { spaceId: f.spaceId, exchangeId: 'shared-owner', fromSessionId: id, target: 'owner', repository: 'ws-main', ticket: 'acme-org/service#34', message: '确认接口版本' }
+  const result = await f.service.submitExchange(request)
+  assert.equal(result.targetSessionId, 'session-owner')
+  assert.equal(result.delivered, true)
+  f.emit('session-owner', 'assistant/message', { message: { content: [{ type: 'text', text: f.replyText('shared-owner') }] } })
+  await waitFor('reply', () => f.calls.some(call => call.request?.sessionId === id && call.request?.requestId === 'hive:exchange-reply:shared-owner'))
+  current = root
+  await assert.rejects(f.service.submitExchange({ ...request, exchangeId: 'wrong-dir' }), { code: 'SOURCE_WORKSPACE_MISMATCH' })
 })
 
 test('any write request to the read-only owner is escalated; a normal owner exchange routes its reply back', async () => {

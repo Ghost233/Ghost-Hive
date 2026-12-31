@@ -202,7 +202,7 @@ async function main() {
     const ping = await waitUntil('production Hive/probe loaded', async () => { const value = await call('GET', '/ping'); return value.entryLoaded ? value : null }, 30_000, 200)
     check('H01', 'Isolated real Host boots with the production plugin and built-in capacity/message channel (no rule installed)', ping.ok && ping.entryLoaded, { pid: ping.pid, profile: PROFILE })
     const status = () => call('GET', '/status')
-    const s0 = await call('POST', '/seed-space', { workspacePath: checkout })
+    const s0 = await call('POST', '/seed-space', { workspacePath: checkout, resumeIsolated: true })
     const initial = await status()
     check('H02', 'Empty queue with full/committed state has zero executions and zero formal-dispatch model requests', initial.integrationsReady !== false && initial.executions.length === 0 && mockEntries().length === 0, { executions: initial.executions.length, mockEntries: mockEntries().length, spaceId: s0.space.id })
 
@@ -249,6 +249,17 @@ async function main() {
       const accepted = execution?.deliveries?.some(delivery => delivery.status === 'accepted' || delivery.status === 'observed')
       return execution?.sessionId && accepted ? current : null
     }, 45_000, 150)
+    const checkWorkspace = (snapshot, number) => {
+      const row = snapshot.executions.find(record => record.number === number)
+      const policy = row?.sandbox
+      const worktree = path.join(checkout, '.worktree', `issue-${number}`)
+      check(`ROOT${number}`, 'Executor belongs to the repository workspace with its own worktree write root',
+        snapshot.workspaceCount === initial.workspaceCount && row?.workspaceId === s0.workspace.id
+        && policy?.mode === 'workspace-write' && policy.workspaceRoot === worktree && row.worktreePath === worktree
+        && !(policy.additionalWritableRoots ?? []).some(root => root === checkout || root.startsWith(checkout + path.sep)),
+        { workspaceId: row?.workspaceId, workspaceCount: snapshot.workspaceCount, root: policy?.workspaceRoot })
+    }
+    checkWorkspace(started12, 12)
     const exec12 = executionOf(12)
     check('H06', 'Page closed (zero browser clients): first formal dispatch reaches the real execution model turn and keeps its native seat held', firstRequest.event === 'request' && firstRequest.issueNumber === 12 && firstRequest.holdDispatch === true && exec12?.seats?.at(-1)?.status === 'held' && exec12?.deliveries?.length === 1 && exec12.deliveries[0].eventId === 'formal-dispatch:' + REPO_KEY + '#12:start:1', { url: host.url, pageClientsUsed: evidence.pageClientsUsed, firstRequest, execution: { sessionId: exec12?.sessionId, delivery: exec12?.deliveries?.[0], seat: exec12?.seats?.at(-1) } })
 
@@ -296,6 +307,7 @@ async function main() {
     await sleep(800)
     const finalExec12 = executionOf(12)
     const finalExec13 = executionOf(13)
+    checkWorkspace(await status(), 13)
     const requests = mockEntries().filter(entry => entry.event === 'request')
     check('H09', 'After first order completes and frees capacity, second order auto-backfills once in the real Host', secondRequest.issueNumber === 13 && finalExec12.seats.at(-1).status === 'released' && finalExec13.seats.at(-1).status === 'released' && finalExec13.deliveries.length === 1 && finalExec13.deliveries[0].eventId === 'formal-dispatch:' + REPO_KEY + '#13:start:1', { request13: secondRequest, seat12: finalExec12.seats.at(-1).status, seat13: finalExec13.seats.at(-1).status, delivery13: finalExec13.deliveries[0] })
     check('H10', 'No duplicate formal dispatch: exactly one real execution-model request per order after release', dispatchEntries(12).length === 1 && dispatchEntries(13).length === 1 && requests.filter(entry => entry.issueNumber !== null).length === 2, { executionRequests: requests.filter(entry => entry.issueNumber !== null).map(entry => ({ issueNumber: entry.issueNumber, holdDispatch: entry.holdDispatch })), dispatch12: dispatchEntries(12).length, dispatch13: dispatchEntries(13).length })

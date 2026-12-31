@@ -1,7 +1,8 @@
+import { nativeWorkQueue } from '../reuse/executor-reuse.js'
 import { executorResultGuidance } from '../skills/executor-protocol.js'
 import fs from 'node:fs'
 import { applyRoleModelToSession, createExecutionSession, ensureExecutionWorkspace, assertWorkspaceMembership, probeRequest, readSessionEvents, summarizeTurns } from '../execution.js'
-import { workspaceDirectory } from '../workspace.js'
+import { workspaceDirectory, listedDirectory, assertGroupedSession, worktreeRepository } from '../workspace.js'
 import { gitFacts, preservationFacts } from '../recovery.js'
 import { assertSpaceManagerSession, findCallerRepos } from '../intake.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
@@ -112,7 +113,7 @@ async function readOldSessionFacts({ sessionController, sessionId, issueKey, req
   if (notFound) return { status: 'not-found', running: null, pendingInput: null, queue: null, turns: null, lastARequestSeq: null, activeA: null, unknownFields: ['native-events', 'native-state', 'native-turns', 'native-activity'], historical: 'unknown', error: String((eventsError ?? stateError)?.message ?? 'session not found').slice(0, 300) }
   if (unreadable) return { status: 'unreadable', running: null, pendingInput: null, queue: null, turns: null, lastARequestSeq: null, activeA: null, unknownFields, historical: 'unknown', error: String((eventsError ?? stateError)?.message ?? 'native unreadable').slice(0, 300) }
   const turns = summarizeTurns(events)
-  const queue = Array.isArray(state.queue) ? state.queue : null
+  const queue = Array.isArray(state.queue) ? nativeWorkQueue(state.queue) : null
   if (queue === null) unknownFields.push('native-queue')
   const markers = [`[HIVE-DISPATCH issue=${issueKey}`, `[HIVE-REVIEW-FIX issue=${issueKey}`, `[HIVE-HANDOVER issue=${issueKey}`, `[HIVE-ADJUDICATION-RETURN issue=${issueKey}`]
   const triggers = events.filter(event => event.type === 'user/message' && (requestIdsOfEvent(event).some(id => requestIds.has(id)) || (Array.isArray(event.data?.content) && event.data.content.some(part => typeof part?.text === 'string' && markers.some(marker => part.text.includes(marker))))))
@@ -331,7 +332,7 @@ async function preflightTargetConflicts({ record, reviewRecords, adjudications, 
   }
 }
 
-async function verifyTargetSession({ sessionController, sessionId, worktreePath, abort }) {
+async function verifyTargetSession({ sessionController, sessionId, worktreePath, abort, agents, workingDirectory }) {
   try {
     await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 1 }, abort)
   } catch (error) {
@@ -343,7 +344,7 @@ async function verifyTargetSession({ sessionController, sessionId, worktreePath,
   const row = Array.isArray(listed?.items) ? listed.items.find(item => item.sessionId === sessionId) ?? null : null
   if (!row) return { ok: false, reason: '目标会话不在原生会话列表中' }
   if (row.cwd !== undefined && row.cwd !== null) {
-    const actual = canonical(row.cwd)
+    const actual = canonical(listedDirectory(row, agents, workingDirectory))
     const expected = canonical(worktreePath)
     if (actual === null || expected === null || actual !== expected) return { ok: false, reason: `目标会话工作目录 ${row.cwd} 与登记工作树不一致` }
   }
@@ -404,20 +405,22 @@ export async function handoverIssueExecution(options = {}) {
       resolveModel = () => configured
     }
     options.assertCurrent?.()
+    const repo = allSpaceRepos(space).find(item => repositoryKey(item) === record.repoKey)
+    const { agents, workingDirectory } = options
     let targetSessionId = requestedTarget
     let membership = null
     let createdTarget = false
     try {
       if (targetSessionId === null) {
-        const opened = await createExecutionSession({ sessionController, workspaceRegistry, worktreePath: record.worktreePath, issueKey: record.issueKey })
+        const opened = await createExecutionSession({ sessionController, workspaceRegistry, repo, agents, workingDirectory, signal: abort, worktreePath: record.worktreePath, issueKey: record.issueKey })
         targetSessionId = opened.sessionId
         createdTarget = true
         membership = await assertWorkspaceMembership({ workspaceRegistry, workspace: opened.workspace, sessionId: targetSessionId, worktreePath: record.worktreePath })
       } else {
-        const target = await verifyTargetSession({ sessionController, sessionId: targetSessionId, worktreePath: record.worktreePath, abort })
+        const target = await verifyTargetSession({ sessionController, agents, workingDirectory, sessionId: targetSessionId, worktreePath: record.worktreePath, abort })
         if (!target.ok) throw new HandoverError('HANDOVER_TARGET_UNAVAILABLE', `接任会话 ${targetSessionId} 不可用：${target.reason}；未切换，保留原归属。`)
         if (workspaceRegistry && typeof workspaceRegistry.get === 'function') {
-          const workspace = await ensureExecutionWorkspace({ workspaceRegistry, worktreePath: record.worktreePath, issueKey: record.issueKey, workspaceId: record.sessions.at(-1)?.workspaceId })
+          const workspace = await ensureExecutionWorkspace({ workspaceRegistry, repo, worktreePath: record.worktreePath, issueKey: record.issueKey, workspaceId: record.sessions.at(-1)?.workspaceId })
           membership = await assertWorkspaceMembership({ workspaceRegistry, workspace, sessionId: targetSessionId, worktreePath: record.worktreePath })
         }
       }
@@ -456,6 +459,10 @@ export async function handoverIssueExecution(options = {}) {
       '只处理独立审查仍确认的剩余工作，提交新候选并复验，按同一审查登记提交独立复审。',
     ].join('\n') : ''
     options.assertCurrent?.()
+    if (repo && membership?.workspaceId === repo.workspaceId && worktreeRepository(record.worktreePath)) {
+      const session = agents?.get?.(targetSessionId)?.session
+      assertGroupedSession({ workspaceRegistry, workspace: workspaceRegistry.get(repo.workspaceId), session, workingDirectory, repo, worktreePath: record.worktreePath })
+    }
     let promptResult = null
     let promptError = null
     try {

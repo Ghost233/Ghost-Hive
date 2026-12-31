@@ -499,7 +499,7 @@ function resolveServiceModelsOf(service, catalog = null) {
 function nativeServicesOf(service) {
   const ctx = service.ctx
   const get = name => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
-  return { sessionController: get('sessionController'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs'), userQuestions: get('userQuestions') }
+  return { sessionController: get('sessionController'), workingDirectory: get('workingDirectory'), agents: get('agents'), subagents: get('subagents'), jobs: get('jobs'), userQuestions: get('userQuestions') }
 }
 
 // Plain function form so trusted fixtures calling the Remote prototype directly

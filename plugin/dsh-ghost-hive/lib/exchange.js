@@ -15,7 +15,7 @@
 import fs from 'node:fs'
 import { withoutQueuedDeliveries } from './consult.js'
 import { buildCoalescePrompt } from './coalesce/service.js'
-import { matchesBinding, workspaceDirectory, assertExecutionWorkspace } from './workspace.js'
+import { matchesBinding, workspaceDirectory, assertExecutionWorkspace, ownsDirectory } from './workspace.js'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
@@ -320,6 +320,15 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
     return repos.some(repo => repo.workspaceId === workspace.id && matchesBinding(ctx.workspaceRegistry, workspace, repo))
   }
 
+  function matchesExecutionDirectory(item, sessionId, worktreePath) {
+    const directory = workspaceDirectory(ctx.workspaceRegistry, item)
+    if (!ownsDirectory(directory, worktreePath)) return false
+    if (directory === worktreePath) return true
+    const live = ctx.get?.('sessions')?.get?.(sessionId) ?? ctx.sessions?.get?.(sessionId)
+    const workingDirectory = ctx.get?.('workingDirectory') ?? ctx.workingDirectory
+    return Boolean(live && workingDirectory?.get(live) === worktreePath)
+  }
+
   /** Pick one live workspace of this session, optionally constrained by recorded workspace id and worktree path. */
   function sessionWorkspace(space, sessionId, { workspaceId = null, worktreePath = null } = {}) {
     if (!sessionId) throw new ExchangeError('INVALID_SOURCE', '缺少原生调用会话身份，无法确认来源工作区。')
@@ -328,10 +337,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
     let candidates = all
     if (workspaceId) candidates = candidates.filter(item => item.id === workspaceId)
     if (worktreePath) {
-      candidates = candidates.filter(item => {
-        const directory = workspaceDirectory(ctx.workspaceRegistry, item)
-        return Boolean(directory && path.resolve(directory) === path.resolve(worktreePath))
-      })
+      candidates = candidates.filter(item => matchesExecutionDirectory(item, sessionId, worktreePath))
     }
     const workspace = candidates.find(item => belongsToSpace(space, item, sessionId))
     if (!workspace) {
@@ -416,10 +422,7 @@ export function createExchangeService({ ctx, store, stateDir, coalesce = null, e
     let candidates = all
     if (expectedWorkspaceId) candidates = candidates.filter(item => item.id === expectedWorkspaceId)
     if (worktreePath) {
-      candidates = candidates.filter(item => {
-        const directory = workspaceDirectory(ctx.workspaceRegistry, item)
-        return Boolean(directory && path.resolve(directory) === path.resolve(worktreePath))
-      })
+      candidates = candidates.filter(item => matchesExecutionDirectory(item, sessionId, worktreePath))
     }
     const workspace = candidates.find(item => belongsToSpace(space, item, sessionId))
     if (!workspace) {

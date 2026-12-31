@@ -1634,6 +1634,7 @@ export async function recoverIssueFromTicket(options) {
   }
   const brief = renderTicketRecoveryBrief(scene)
   const handoverResult = await handoverIssueExecution({
+    workingDirectory: options.workingDirectory,
     space: options.space,
     intake: options.intake,
     intakeStore: options.intakeStore,

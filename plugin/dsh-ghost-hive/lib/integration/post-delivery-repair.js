@@ -1,3 +1,4 @@
+import { listedDirectory } from '../workspace.js'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -385,7 +386,7 @@ function queueRepairWait(repairStore, repair, { reason, outcome = 'waiting-capac
 }
 
 /** Real latest-intake authorization, start-forbid policy and worktree/session path verification (read-only). */
-async function verifyRepairTargetAuthorizationAndPath({ repair, execution, assignee, executionStore, intakeStore, worktreeStore, startAuthorizationStore, sessionController, signal, verifiedRepairClose }) {
+async function verifyRepairTargetAuthorizationAndPath({ repair, execution, assignee, executionStore, intakeStore, worktreeStore, startAuthorizationStore, sessionController, agents, workingDirectory, signal, verifiedRepairClose }) {
   const worktreePath = execution.worktreePath
   if (!isText(worktreePath) || typeof sessionController?.list !== 'function') return { ok: false, kind: 'queued', reason: 'session-path-unreadable' }
   if (typeof verifiedRepairClose !== 'function' || !await verifiedRepairClose(execution, repair).catch(() => false)) {
@@ -395,7 +396,7 @@ async function verifyRepairTargetAuthorizationAndPath({ repair, execution, assig
   try { listed = await sessionController.list({}, signal ?? undefined) } catch (error) { return { ok: false, kind: 'queued', reason: 'session-path-unreadable', detail: '无法回读会话 cwd（' + String(error?.message ?? error).slice(0, 160) + '）。' } }
   const row = (listed?.items ?? []).find(item => item.sessionId === assignee) ?? null
   if (!row) return { ok: false, kind: 'queued', reason: 'session-ownership-unverified', detail: '原生会话列表中找不到修复目标会话。' }
-  if (!sameDirectory(row.cwd, worktreePath)) {
+  if (!sameDirectory(listedDirectory(row, agents, workingDirectory), worktreePath)) {
     return { ok: false, kind: 'queued', reason: 'session-path-mismatch', detail: '会话当前目录与登记工作树不一致（会话可能已切换其他工单现场）；拒绝复用。' }
   }
   if (!intakeStore?.getTakeover || !worktreeStore?.getByIssue || !startAuthorizationStore?.policy) {
@@ -425,6 +426,7 @@ async function verifyRepairTargetAuthorizationAndPath({ repair, execution, assig
  * without acquiring a fabricated seat or sending. Only an accepted/observed native receipt advances.
  */
 export async function dispatchPostDeliveryRepair({
+  agents, workingDirectory,
   repairStore, executionStore, sessionController, repairId, signal = null, at = new Date().toISOString(),
   canAct = null, urgency = null, intakeStore = null, worktreeStore = null, startAuthorizationStore = null,
   capacityBackfill = null, capacityPaused = null, capacityLimit = null, verifiedRepairClose = null,
@@ -462,7 +464,7 @@ export async function dispatchPostDeliveryRepair({
     }
     return { repair, dispatched: false, changed: false, stopped: true, reason: 'delivery-' + existing.status }
   }
-  const targetCheck = await verifyRepairTargetAuthorizationAndPath({ repair, execution, assignee, executionStore, intakeStore, worktreeStore, startAuthorizationStore, sessionController, signal, verifiedRepairClose })
+  const targetCheck = await verifyRepairTargetAuthorizationAndPath({ repair, execution, assignee, executionStore, intakeStore, worktreeStore, startAuthorizationStore, sessionController, agents, workingDirectory, signal, verifiedRepairClose })
   if (!targetCheck.ok && targetCheck.kind === 'blocked') return blockRepairDispatch(repairStore, repairId, targetCheck.reason, at, assignee)
   if (!targetCheck.ok) return queueRepairWait(repairStore, repair, { reason: targetCheck.reason, outcome: 'waiting-path-or-session', at, sessionId: assignee, detail: targetCheck.detail })
 
@@ -544,7 +546,7 @@ export async function dispatchPostDeliveryRepair({
         if (!currentExecution || currentExecution.sessionId !== assignee) return { proceed: false, reason: 'executor-changed' }
         const currentGate = executionGate(currentExecution)
         if (currentGate.blocked && currentGate.reason !== 'auto-resend-blocked') return { proceed: false, reason: currentGate.reason }
-        const nowTarget = await verifyRepairTargetAuthorizationAndPath({ repair: currentRepair, execution: currentExecution, assignee, executionStore, intakeStore, worktreeStore, startAuthorizationStore, sessionController, signal, verifiedRepairClose })
+        const nowTarget = await verifyRepairTargetAuthorizationAndPath({ repair: currentRepair, execution: currentExecution, assignee, executionStore, intakeStore, worktreeStore, startAuthorizationStore, sessionController, agents, workingDirectory, signal, verifiedRepairClose })
         if (!nowTarget.ok) return { proceed: false, reason: nowTarget.reason }
         if (typeof canAct === 'function' && !(await canAct())?.allowed) return { proceed: false, reason: 'not-allowed' }
         if (capacityBackfill?.snapshot().paused || TERMINAL.has(repairStore.getById(repairId)?.status)) return { proceed: false, reason: 'repair-inactive' }
@@ -596,7 +598,7 @@ export async function dispatchPostDeliveryRepair({
  */
 export function createPostDeliveryRepairBackfill({
   repairStore, executionStore, intakeStore = null, worktreeStore = null, startAuthorizationStore = null,
-  sessionController = null, nativeServices = null, capacityBackfill = null, paused = null, canAct = null, verifiedRepairClose = null,
+  sessionController = null, nativeServices = null, workingDirectory = null, capacityBackfill = null, paused = null, canAct = null, verifiedRepairClose = null,
   onDelivered = null, onTrackSession = null, now = () => new Date().toISOString(),
 } = {}) {
   let chain = Promise.resolve()
@@ -627,7 +629,7 @@ export function createPostDeliveryRepairBackfill({
       if (typeof onTrackSession === 'function' && isText(assignee)) onTrackSession(assignee)
       try {
         const res = await dispatchPostDeliveryRepair({
-          repairStore, executionStore, sessionController: resolveController(),
+          repairStore, executionStore, sessionController: resolveController(), agents: nativeServices?.()?.agents, workingDirectory,
           intakeStore, worktreeStore, startAuthorizationStore, capacityBackfill, verifiedRepairClose, capacityPaused: paused,
           repairId: candidate.id, at: now(),
           canAct: typeof canAct === 'function' ? () => canAct(candidate.spaceId) : null,
