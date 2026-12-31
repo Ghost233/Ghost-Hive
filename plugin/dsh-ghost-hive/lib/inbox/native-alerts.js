@@ -13,19 +13,7 @@ export async function desktopNotice(text) {
   return 'submitted' // The OS does not attest to visibility or user acknowledgement.
 }
 
-function receivers(space, record, registry, manager) {
-  const repo = allSpaceRepos(space).find(item => repositoryKey(item) === record.repoKey)
-  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
-  const result = new Set()
-  if (!repo) return result
-  for (const [binding, id] of [[primary, manager], [repo, repo?.owner?.sessionId]]) {
-    const ws = binding && registry?.get?.(binding.workspaceId)
-    if (id && id !== record.sessionId && matchesBinding(registry, ws, binding) && ws.sessionIds?.includes(id)) result.add(id)
-  }
-  return result
-}
-
-export function nativeAlerts({ executionStore, intakeStore, store, svc, clock, allowed, ledger, persist, managerOf, notice, desktop = desktopNotice }) {
+export function nativeAlerts({ executionStore, intakeStore, store, svc, clock, allowed, ledger, persist, resolveRole, notice, desktop = desktopNotice }) {
   const starts = new Map()
   let chain = Promise.resolve()
   function targets() {
@@ -72,6 +60,7 @@ export function nativeAlerts({ executionStore, intakeStore, store, svc, clock, a
       }
       const now = clock(), seat = record.seats.at(-1).id
       let row = rows[id]
+      if (row && row.seq == null && start && start.at - row.since < 5000 && row.kind === kind && start?.kind === kind && start.seq != null) { row.seq = start.seq; persist() }
       if (!row || row.kind !== kind || row.seat !== seat || (start?.kind === kind && start.seq !== row.seq)) {
         const prior = record.status === 'waiting-input' ? Date.parse(record.updatedAt) : NaN
         const since = start?.kind === kind ? start.at : Number.isFinite(prior) && prior <= now ? prior : now
@@ -93,20 +82,29 @@ export function nativeAlerts({ executionStore, intakeStore, store, svc, clock, a
       if (minutes < 15 || !valid(record)) continue
       const recipients = () => {
         const space = store?.getSpace?.(record.spaceId)
-        return space ? receivers(space, record, svc('workspaceRegistry'), managerOf(space)) : new Set()
+        const intake = intakeStore.listTakeovers().find(item => item.spaceId === record.spaceId && item.repoKey === record.repoKey && item.number === record.number)
+        const repo = space && allSpaceRepos(space).find(item => repositoryKey(item) === record.repoKey)
+        if (!repo || !intake) return [null]
+        const roles = intake.standalone ? ['owner'] : ['manager', 'owner']
+        return roles.map(targetRole => {
+          const target = resolveRole({ spaceId: record.spaceId, targetRole, targetRepoKey: record.repoKey })
+          const binding = targetRole === 'manager' && space.multiRepoMode ? space.coordinationRepo : repo
+          const registry = svc('workspaceRegistry')
+          return target.ok && target.sessionId !== id && matchesBinding(registry, registry?.get?.(binding?.workspaceId), binding) ? target.sessionId : null
+        })
       }
-      const ids = recipients()
-      const expected = store?.getSpace?.(record.spaceId)?.multiRepoMode ? 2 : 1
+      const roles = recipients()
+      const ids = new Set(roles.filter(Boolean))
       for (const target of ids) {
         if (row.sent.includes(target)) continue
-        const canInject = () => valid(record) && starts.get(id) === start && recipients().has(target)
+        const canInject = () => valid(record) && starts.get(id) === start && recipients().includes(target)
         if (!canInject()) break
         const outcome = await notice({ sessionId: target, envelope: '[HIVE-REMINDER] ' + JSON.stringify({ issueKey: record.issueKey, sessionId: id, summary: text }),
           summary: text, agents: svc('agents'), sessionController: controller, canInject })
         if (!current()) return
         if (outcome.status === 'delivered') { row.sent.push(target); persist() }
       }
-      const pending = ids.size < expected || [...ids].some(target => !row.sent.includes(target))
+      const pending = roles.includes(null) || [...ids].some(target => !row.sent.includes(target))
       if (row.pending !== pending) { row.pending = pending; persist() }
     }
   }

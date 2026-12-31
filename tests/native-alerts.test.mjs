@@ -12,9 +12,10 @@ function fixture(t) {
   const row = { repoKey, number: 24, issueKey: repoKey + '#24', spaceId: 's', sessionId: 'worker', seats: [{ id: 'seat', status: 'held' }] }
   const space = { id: 's', managerSessionId: 'manager', repo: { workspaceId: 'ws', workspacePath: '/repo', owner: { sessionId: 'owner' }, remote: { host: 'github.com', owner: 'org', repo: 'repo' } } }
   const f = { now: 0, pending: ['approval'], desktop: [], messages: [], paused: false, busy: false, row, space }
-  const ctx = { workspaceRegistry: { get: () => ({ id: 'ws', path: '/repo', sessionIds: ['manager', 'owner'] }) },
+  const ctx = { workspaceRegistry: { list() { return [this.get()] }, get: () => ({ id: 'ws', path: '/repo', sessionIds: ['manager', 'owner'] }) },
     sessionController: { state: async () => ({ pendingInput: f.pending }), prompt: () => assert.fail('never start a turn') },
     agents: { get: id => ({ status: f.busy && id === 'owner' ? 'running' : 'idle', inject: () => f.messages.push(id) }) } }
+  f.registry = ctx.workspaceRegistry
   f.boot = () => createReminderService({ ctx, stateDir, store: { getSpace: () => space }, intakeStore: { listTakeovers: () => [row] },
     executionStore: { list: () => [row] }, canActInSpace: () => !f.paused, now: () => f.now,
     desktop: async text => { f.desktop.push(text); if (f.fail) throw Error('offline'); return 'submitted' } })
@@ -59,6 +60,29 @@ test('an existing wait is picked up on resume; a cancelled ticket prevents any a
   f.pending = []; await s.checkWaits()
   f.pending = ['approval']; f.row.cancelled = true; await s.checkWaits()
   assert.equal(f.desktop.length, 1); assert.deepEqual(s.nativeWaits(), [])
+  s.dispose()
+})
+
+test('a delayed duplicate does not reset the wait, archived owners are retried and standalone stays local', async t => {
+  const f = fixture(t), s = f.boot()
+  f.row.standalone = { repoKey: f.row.repoKey }
+  await s.checkWaits()
+  s.onWaitEvent({ id: 'worker' }, { type: 'approval/asked', seq: 12 })
+  await s.checkWaits(); assert.equal(f.desktop.length, 1)
+  f.now = 900000; f.registry.archivedSessionIds = ['owner']; await s.checkWaits()
+  assert.deepEqual(f.messages, []); assert.equal(s.nativeWaits()[0].pending, true)
+  f.registry.archivedSessionIds = []; await s.checkWaits()
+  assert.deepEqual(f.messages, ['owner']); assert.equal(s.nativeWaits()[0].pending, false)
+  s.dispose(); f.now += 1000; s.onWaitEvent({ id: 'worker' }, { type: 'approval/asked', seq: 77 }); await s.checkWaits()
+  assert.equal(f.desktop.length, 2)
+})
+
+test('coincident manager and owner get one message, absent owner is not counted delivered', async t => {
+  const f = fixture(t), s = f.boot()
+  f.space.repo.owner.sessionId = null; await s.checkWaits()
+  f.now = 900000; await s.checkWaits(); assert.equal(s.nativeWaits()[0].pending, true)
+  f.space.repo.owner.sessionId = 'manager'; await s.checkWaits()
+  assert.deepEqual(f.messages, ['manager']); assert.equal(s.nativeWaits()[0].pending, false)
   s.dispose()
 })
 
