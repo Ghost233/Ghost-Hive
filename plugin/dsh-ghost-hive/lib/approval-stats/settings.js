@@ -44,7 +44,8 @@ Remote({ name: 'manage' })(RuleSettings.prototype.manage, {
   addInitializer(init) { init.call(Object.create(RuleSettings.prototype)) },
 })
 
-export function registerRuleSettings(ctx, stateDir, profileDir = process.env.DSH_PROFILE_DIR) {
+export function registerRuleSettings(ctx, stateDir, fallbackDir = process.env.DSH_PROFILE_DIR) {
+  const profileDir = ctx.get?.('profileContext')?.dir ?? fallbackDir
   if (!profileDir) return
   const registry = ctx.workspaceRegistry
   const owners = () => registry.list().flatMap(w => (w.sessionIds ?? []).map(sessionId => ({ sessionId, workspaceId: w.id, title: w.title ?? w.id })))

@@ -4,7 +4,9 @@ import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 import { wrapReview, singleNativeCall } from './rules.js'
 
-const resolvePeer = createRequire(path.join(process.env.DSH_PROFILE_DIR, 'package.json'))
+const resolvePeer = createRequire(process.env.DSH_PROFILE_DIR
+  ? path.join(process.env.DSH_PROFILE_DIR, 'package.json')
+  : import.meta.url)
 const peer = '@deepseek-ai/dsh-experimental-auto-review'
 const official = await import(pathToFileURL(resolvePeer.resolve(peer)).href)
 export const Config = official.Config
