@@ -52,7 +52,13 @@ export function apply(ctx, config) {
     const intake = { id: 'intake-probe-' + caseIssue, spaceId: space.id, spaceName: space.name, mainSessionId: 'session-fixture', repoKey, host: 'github.com', owner, repo, number: caseIssue, url: 'https://github.com/' + owner + '/' + repo + '/issues/' + caseIssue, title: 'Native approval and exact whitelist sharing #109', issueState: 'OPEN', takeover: { state: 'taken-over', takenOverAt: now, sessionId: 'session-fixture', model: null }, startIntent: { requested: true, requestedAt: now, sessionId: 'session-fixture', model: null }, activity: [], createdAt: now, updatedAt: now }
     const slot = { slotId: 'slot-' + crypto.randomUUID(), status: 'granted', spaceId: space.id, issueKey: repoKey + '#' + caseIssue }
     const instruction = String(body.instruction ?? '')
-    const record = await dispatchIssueExecution({ space, intake, slot, worktreeStore, executionStore, sessionController: ctx.sessionController, workspaceRegistry: ctx.workspaceRegistry, agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs'), deliveryId: 'delivery-' + crypto.randomUUID(), instruction, env: process.env, beforePrompt: record => { const session = ctx.sessions.get(record.sessionId); if (!session) throw new Error('dispatched session not found before prompt'); ctx.permissionPresets.set(session, 'auto'); return undefined } })
+    // Web defaults to PTC even when an old standard default is configured. Pin only the fixture's new sessions.
+    const sessionController = new Proxy(ctx.sessionController, { get(target, key) {
+      if (key === 'create') return input => target.create({ ...input, agentPreset: body.agentPreset })
+      const value = target[key]
+      return typeof value === 'function' ? value.bind(target) : value
+    } })
+    const record = await dispatchIssueExecution({ workingDirectory: ctx.get('workingDirectory'), space, intake, slot, worktreeStore, executionStore, sessionController, workspaceRegistry: ctx.workspaceRegistry, agents: ctx.get('agents'), subagents: ctx.get('subagents'), jobs: ctx.get('jobs'), deliveryId: 'delivery-' + crypto.randomUUID(), instruction, env: process.env, beforePrompt: record => { const session = ctx.sessions.get(record.sessionId); if (!session) throw new Error('dispatched session not found before prompt'); ctx.permissionPresets.set(session, 'auto'); return undefined } })
     const sessionId = record.sessionId
     let end = null; let observed = []
     const deadline = Date.now() + (body.timeoutMs ?? 45_000)
@@ -100,7 +106,10 @@ export function apply(ctx, config) {
       if (req.method === 'POST' && req.url === '/rule') {
         const chunks = []; for await (const chunk of req) chunks.push(chunk)
         const { mode, slot, remove, target, rule } = JSON.parse(Buffer.concat(chunks).toString())
-        const store = ctx.get('hiveRuleSettings').store
+        const settings = ctx.get('hiveRuleSettings')
+        if (!settings?.connected) throw new Error('Auto adapter not connected')
+        settings.enabled = true
+        const store = settings.store
         if (remove) store.remove(remove)
         else if (target && fixtureSessions.has(target)) {
           const ws = ctx.workspaceRegistry.list().find(item => item.sessionIds.includes(target))

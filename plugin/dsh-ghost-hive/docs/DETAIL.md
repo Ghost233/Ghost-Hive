@@ -1,5 +1,7 @@
 # Ghost Hive 项目空间（单仓、多仓协作、项目空间设置页、负责人咨询与迭代协调）
 
+**自动审核白名单**：进入「项目空间 → 设置 → 自动审核白名单」预览、添加和撤销规则。默认关闭。要在自动模式使用，请在宿主启动前按 [接入说明](auto-review.md) 配置官方 Auto 与 Hive 适配器，再由宿主所有者开启本次运行的白名单。
+
 - `hive_create_space`：创建项目空间。默认创建单仓空间（`multiRepoMode: false`）；显式传入 `multiRepoMode: true` 时创建多仓协作空间。
 - `hive_enable_multi_repo`：启用多仓协作模式并指定协调工作区。若空间已绑定单仓，可直接将该已绑定仓库升级为协调仓（保留任务和会话历史，解除原业务负责人及开发分支绑定）；否则按 `workspaceId` 或已登记的精确 `workspacePath` 绑定新的协调仓。
 - `hive_bind_workspace`：按 `workspaceId` 或已登记的精确 `workspacePath` 手动绑定已有原生工作区，并指定已有开发分支（支持本地分支、`origin/dev` 或 `refs/remotes/...` 远端跟踪分支，不切换当前分支）。单仓空间仅允许绑定一个仓库；多仓协作空间必须先指定协调工作区，之后可绑定目录无父子关系的多个业务仓库。

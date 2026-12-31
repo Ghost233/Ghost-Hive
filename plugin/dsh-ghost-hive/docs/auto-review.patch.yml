@@ -1,6 +1,5 @@
 # Opt in only at a fresh Host start with the official Auto Review peer installed.
 - id: auto-review
   disabled: true
-- insert:
-    - id: hive-auto
-      name: 'dsh-ghost-hive/auto-review'
+- id: hive-auto
+  disabled: false
