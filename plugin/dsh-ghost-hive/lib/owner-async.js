@@ -817,6 +817,7 @@ export function createOwnerAsyncService({
   inspectRepo = inspectRepository,
   planAccount = accountPlan,
   applyPinAccount = pinAccount,
+  onRepositoryReady = null,
   initWorktreeIgnore = initializeWorktreeIgnore,
   maxMaintenanceConcurrency = DEFAULT_MAX_MAINTENANCE_CONCURRENCY,
   maxDelegateConcurrency = DEFAULT_MAX_DELEGATE_CONCURRENCY,
@@ -906,6 +907,29 @@ export function createOwnerAsyncService({
       return { space, repo, locked: true }
     }
     return { space, repo, locked: false }
+  }
+
+  // A maintenance receipt can clear only an earlier fetch failure. The scheduler still
+  // checks the original start permission. A failed retry releases a newer seat.
+  function canRetryFetch(record, failure) {
+    if (disposed || failure?.code !== 'FETCH_FAILED' || !spaceCanAct(record.spaceId)) return false
+    const released = Date.parse(failure.at)
+    const task = Object.values(ledger.tasks).findLast(t => t.spaceId === record.spaceId && t.repoKey === record.repoKey
+      && ['worktree-ignore', 'account-pin', 'check-status'].includes(t.operation))
+    if (!task || task.operation === 'check-status' || task.params?.check === true || task.source !== 'delegated-session'
+      || !task.delegate?.sessionId || initReadiness(task) !== 'ready' || task.verification?.verified !== true
+      || !(Date.parse(task.startedAt) > released && Date.parse(task.finishedAt) >= Date.parse(task.startedAt))
+      || (record.standalone && record.standalone.workspaceId !== task.workspaceId)) return false
+    const auth = ledger.authorizations[task.authorizationId]
+    if (auth?.operation !== task.operation || !auth.targetRepoKeys?.includes(task.repoKey)) return false
+    try {
+      const { repo, locked } = assertTaskRunnable(task, { checkLock: true })
+      const remote = repo.devBranch?.remote || 'origin'
+      const branch = repo.devBranch?.name ?? ''
+      return !locked && remote === repo.remote?.name && !!task.verification.branch
+        && (branch === task.verification.branch || branch === `${remote}/${task.verification.branch}`)
+        && (!repo.boundAt || Date.parse(repo.boundAt) <= Date.parse(task.startedAt))
+    } catch { return false }
   }
 
   function resolveRecipientForTask(task) {
@@ -2061,7 +2085,13 @@ export function createOwnerAsyncService({
       if (isDelegate) activeDelegate = Math.max(0, activeDelegate - 1)
       else activeMaintenance = Math.max(0, activeMaintenance - 1)
       updateBatchAggregate(task.batchId)
-      if (!disposed && jobEpoch === epoch) pumpQueue()
+      if (!disposed && jobEpoch === epoch) {
+        pumpQueue()
+        if (onRepositoryReady && ['worktree-ignore', 'account-pin'].includes(task.operation) && task.params?.check !== true && initReadiness(task) === 'ready') {
+          try { onRepositoryReady(task.spaceId, task.repoKey) }
+          catch (error) { ctx?.logger?.warn?.('Hive 初始化后调度复查失败：' + safeText(error?.message, 160)) }
+        }
+      }
     }
   }
 
@@ -2740,6 +2770,7 @@ export function createOwnerAsyncService({
 
   return {
     submit,
+    canRetryFetch,
     executeMaintenance,
     status,
     listExceptions,

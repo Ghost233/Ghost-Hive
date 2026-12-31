@@ -283,6 +283,60 @@ test('an accepted delegate cannot be paused and blindly dispatched twice', async
   assert.equal(runs, 1)
 })
 
+test('finishing a native pin rechecks authorization and retries a failed fetch only once even after restart', async t => {
+  const { createCapacityService } = await import('../plugin/dsh-ghost-hive/lib/capacity-service.js')
+  const { openExecutionStore } = await import('../plugin/dsh-ghost-hive/lib/execution-store.js')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-fetch-retry-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const repo = makeRepoBinding(await makeTempGitRepo(root, 'svc', { gitignore: '/.worktree/\n' }), 'svc')
+  const space = { id: 's', name: 'Project', managerSessionId: 'mgr', repo }
+  const store = makeStore(space), stateDir = path.join(root, 'state')
+  const executionStore = openExecutionStore(path.join(root, 'executions.json'))
+  const repoKey = 'github.com/acme-org/svc', issueKey = repoKey + '#24'
+  const intake = { repoKey, number: 24, issueState: 'OPEN', spaceId: space.id, spaceName: space.name,
+    title: 'fix', queue: { ready: true }, startIntent: { requested: true }, createdAt: new Date().toISOString() }
+  const intakeStore = { listTakeovers: () => [intake] }
+  function fail() {
+    const slot = { slotId: 'slot', status: 'granted', spaceId: space.id, issueKey, resources: [] }
+    const { record } = executionStore.acquireSeat({ space, intake, slot })
+    executionStore.update(record.id, r => { r.status = 'failed'; r.lastError = { phase: 'preparation', code: 'FETCH_FAILED' } })
+    executionStore.releaseSeat(record.id, { reason: 'preparation-failed' })
+  }
+  fail()
+  let allow = false, attempts = 0, nudges = 0, capacity
+  const account = { login: 'alice', name: 'Alice Example', email: 'alice@example.invalid', origin: repo.remote.url }
+  const ownerAsync = sessionService({ store, stateDir, executionStore, inspectRepo: async () => repo,
+    planAccount: async () => ({ ...account, fixed: true }),
+    exec: (file, args, opts) => args.includes('ls-remote') ? Promise.resolve({ stdout: 'a'.repeat(40) + '\trefs/heads/main' }) : execFileAsync(file, args, opts),
+    onRepositoryReady: (id, key) => { nudges++; capacity.onRepositoryReady(id, key) },
+  })
+  t.after(() => ownerAsync.dispose())
+  const create = service => createCapacityService({}, { executionStore, intakeStore, store, ownerAsync: service }, {
+    capacity: 2, capacityResolveSpace: () => space,
+    startAuthorization: { peek: () => ({ effect: allow ? 'allow' : 'deny' }), recheck: async () => ({ effect: allow ? 'allow' : 'deny' }), preflight: async () => ({ changed: false }) },
+    capacityDispatchOverride: async () => { attempts++; fail(); throw new Error('fetch failed again') },
+  }).capacityService
+  capacity = create(ownerAsync)
+  const agent = makeUserAgent('mgr', '为 acme-org/svc 固定 GitHub 账号 alice，提交姓名 Alice Example，邮箱 alice@example.invalid')
+  const pin = async requestId => {
+    await ownerAsync.submit({ spaceId: space.id, requestId, operation: 'account-pin', params: account, authorization: { source: 'user-turn' } }, { agent })
+    return waitFor(() => ownerAsync.status({ requestId }, { agent }).items[0]?.finishedAt)
+  }
+  await pin('denied')
+  assert.equal(nudges, 1)
+  assert.deepEqual(capacity.backfill.preview().wouldGrant, [])
+  assert.equal(attempts, 0)
+  allow = true
+  await pin('permitted')
+  await waitFor(() => attempts === 1)
+  await capacity.tick()
+  const restarted = createOwnerAsyncService({ store, stateDir })
+  t.after(() => restarted.dispose())
+  await create(restarted).tick()
+  assert.equal(attempts, 1)
+  assert.equal(executionStore.getByIssue(repoKey, 24).seats.length, 2)
+})
+
 test('account maintenance reports local pin and actual branch access separately', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-pin-check-'))
   const repo = makeRepoBinding(await makeTempGitRepo(root, 'svc'), 'svc')

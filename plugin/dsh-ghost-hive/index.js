@@ -942,6 +942,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     ownerHandoverStore,
     managerHandoverStore,
     canActInSpace: id => canActInSpace(id),
+    onRepositoryReady: (spaceId, repoKey) => capacity.capacityService?.onRepositoryReady(spaceId, repoKey),
     exec: execFileAsync,
   })
   if (typeof ctx.effect === 'function') ctx.effect(() => () => ownerAsync.dispose(), 'dsh-ghost-hive.owner-async')
@@ -2445,7 +2446,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
-      managerHandoverStore, deliveryReuse,
+      managerHandoverStore, deliveryReuse, ownerAsync,
       reviewPool,
       pendingFirstReview: (execution, head) => autoReviewCoordinator?.hasPendingCandidate(execution, head) === true,
       multiRepo: { allSpaceRepos, repositoryKey },

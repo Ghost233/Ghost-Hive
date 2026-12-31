@@ -99,6 +99,7 @@ export function openCapacityBackfill({
   verifiedProviders = null,
   confirmationOf = null,
   startAuthorizationOf = null,
+  canRetryFetch = null,
   isBusinessCandidate = () => true,
   authorizationOf = null,
   admissionOf = null,
@@ -187,7 +188,7 @@ export function openCapacityBackfill({
     const candidates = []
     const executionOf = (repoKey, number) => executionStore.getByIssue(repoKey, number)
     const skipped = [...answerSet.skipped]
-    const ordinaryEntries = answerOnlyDecisionId !== null || answersOnly ? [] : partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf, executionOf, preparationIssue }), { spaceLifecycle }).dispatchable
+    const ordinaryEntries = answerOnlyDecisionId !== null || answersOnly ? [] : partitionReadyQueue(collectReadyQueue(records, { startAuthorizationOf, executionOf, preparationIssue, canRetryFetch }), { spaceLifecycle }).dispatchable
     for (const entry of ordinaryEntries) {
       if (plannedAnswerKeys.has(entry.key)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'answer-pending' }); continue }
       const record = byKey.get(entry.key)
@@ -284,6 +285,7 @@ export function openCapacityBackfill({
         }
       }
       if (!resumePlan) {
+        if (record.startIntent?.revoked || record.cancelled || record.hold?.active) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'start-held' }); continue }
         if (hasRejectedDelivery(execution)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'blocked' }); continue }
         // #104 start authorization: only NEW starts are gated (resume plans never
         // re-enter this branch). The callback is read-only: preview and reservation
