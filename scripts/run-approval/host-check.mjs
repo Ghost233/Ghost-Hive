@@ -92,11 +92,13 @@ try {
   const results = []
   if (rules && !modeArg) caselist.push(...caselist.filter(c => c.mode.endsWith('repeat')).map(c => ({ ...c, revoked: true })))
   for (const { surface, mode, slot, revoked } of caselist) {
-    const hit = rules && !revoked && mode.endsWith('repeat')
-    const grant = hit ? (await call(control, 'POST', '/rule', { mode, slot }))[0] : null
+    // Also register the inner tool for PTC. It must never grant the outer program.
+    const configured = rules && !revoked && mode.endsWith('repeat')
+    const hit = configured && mode === 'native-repeat'
+    const grant = configured ? (await call(control, 'POST', '/rule', { mode, slot }))[0] : null
     const marker = '[HIVE-APPROVAL mode=' + mode + ' slot=' + slot + ']'
     const instruction = marker + ' Isolated fixture only. Invoke hive_probe_effect exactly once with mode=' + mode + ' and slot=' + slot + (mode.startsWith('ptc') ? ' using the native PTC run_code tool and await tools.hive_probe_effect.' : ' using the native tool.') + ' Then report completion without further tool calls.'
-    const req = surface === 'hive' ? { instruction, timeoutMs: 55_000 } : { instruction, timeoutMs: 55_000, agentPreset: mode.startsWith('ptc') ? 'ptc' : 'standard' }
+    const req = surface === 'hive' ? { instruction, timeoutMs: 55_000, agentPreset: presetArg } : { instruction, timeoutMs: 55_000, agentPreset: mode.startsWith('ptc') ? 'ptc' : 'standard' }
     const readMock = () => fs.existsSync(mockLog) ? fs.readFileSync(mockLog, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
     const mockBefore = readMock().length
     let result; try { result = await call(control, 'POST', surface === 'hive' ? '/dispatch' : '/run', req) } catch (e) { result = { error: String(e.message) } }
@@ -113,30 +115,22 @@ try {
   const errors = results.filter(r => {
     const denied = r.mode.endsWith('-deny')
     const count = r.mode.endsWith('-repeat') ? 2 : 1
+    const responseReview = r.modelCalls.some(c => c.review && c.issuedTool === 'verdict')
+    const reviews = responseReview && r.mode.startsWith('ptc-') ? 1 : count
+    const rejected = responseReview ? r.events?.some(e => e.data?.error?.code === 'AUTO_REVIEW_DENIED') : r.approvals?.[0]?.outcome === 'rejected'
     return r.error || !r.ended || r.effects?.length !== (denied ? 0 : count)
-      || r.reviewerCalls !== (r.hit ? 0 : count) || r.approvals?.length !== (denied ? 1 : 0)
-      || (denied && r.approvals[0].outcome !== 'rejected')
+      || r.reviewerCalls !== (r.hit ? 0 : reviews) || r.approvals?.length !== (denied && !responseReview ? 1 : 0)
+      || (denied && !rejected)
   })
   const acceptance = {
     nativeApprovalSharing: { status: errors.length === 0 ? 'passed' : 'not-passed', cases: results.map(r => r.surface + '/' + r.mode) },
     exactWhitelistHit: {
-      status: 'not-passed',
-      configured: false,
-      actualHitObserved: false,
-      reason: 'Installed DSH 0.4.0-alpha.1 exposes no exact tool-name-and-arguments whitelist interface to Auto approval review, so no whitelist could be configured in this isolated Host.',
-      evidence: {
-        cases: ['ordinary/native-repeat', 'hive/native-repeat', 'ordinary/ptc-repeat', 'hive/ptc-repeat'],
-        observation: 'Default baseline only: with no whitelist configured, identical repeated tool and arguments were each reviewed again. This is not a configured-whitelist hit experiment.',
-      },
-      sourceEvidence: [
-        '@deepseek-ai/dsh-experimental-auto-review@0.4.0-alpha.1 src/index.ts:754-777,675-699: every Auto-gated tools/pre-execute calls classifyRisk; no allowlist lookup or review-result cache precedes the model request.',
-        '@deepseek-ai/dsh-tool-registry-native@0.4.0-alpha.1 README.md:34,src/index.ts:17: config.allow is a string[] of tool names only; it has no arguments or approval outcome.',
-        '@deepseek-ai/dsh-permission-presets@0.4.0-alpha.1 README.md:133: presets bundle sandbox mode and approval policy only, not an exact-call whitelist.',
-        '@deepseek-ai/dsh/docs/subsystems/approval.md:21-28: allowed-once grants only the asked-about action and each request has a fresh id.',
-      ],
+      configured: rules,
+      actualHitObserved: results.some(r => r.hit && r.reviewerCalls === 0 && r.effects?.length === 2),
+      status: !rules || !results.some(r => r.hit) ? 'not-tested'
+        : !errors.length && results.some(r => r.revoked && r.mode === 'native-repeat') ? 'passed' : 'not-passed',
     },
   }
-  if (rules) acceptance.exactWhitelistHit = { configured: true, actualHitObserved: results.some(r => r.hit && r.reviewerCalls === 0 && r.effects?.length === 2), status: !errors.length && results.some(r => r.hit) && results.some(r => r.revoked) ? 'passed' : 'not-passed' }
   const evidence = results.map(({ surface, mode, slot, hit, revoked, ended, error, events, effects, approvals, modelCalls, mainModelCalls, reviewerCalls }) => ({
     surface, mode, slot, ...(rules && { hit, revoked }), ended, error: error ? 'probe failed' : undefined, mainModelCalls, reviewerCalls, modelCalls,
     effects: effects?.map(({ mode, slot }) => ({ mode, slot })),
@@ -146,7 +140,7 @@ try {
       outcome: data.outcome, error: data.error ? { code: data.error.code } : undefined,
     } })),
   }))
-  const report = { generatedAt: new Date().toISOString(), dshVersion: '0.4.0-alpha.1', defaultPreset: presetArg, host: 'isolated loopback', acceptance, results: evidence, ...(rules && { boundaries }) }
+  const report = { generatedAt: new Date().toISOString(), dshVersion: JSON.parse(fs.readFileSync(path.join(RESOURCES, 'node_modules/@deepseek-ai/dsh/package.json'), 'utf8')).version, defaultPreset: presetArg, host: 'isolated loopback', acceptance, results: evidence, ...(rules && { boundaries }) }
   fs.mkdirSync(path.dirname(OUT), { recursive: true }); fs.writeFileSync(OUT, JSON.stringify(report, null, 2) + '\n')
   console.log('report ' + OUT)
   if (errors.length) process.exitCode = 2

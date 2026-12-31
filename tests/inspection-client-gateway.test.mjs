@@ -78,8 +78,61 @@ function createRealGateway(t) {
   services.hiveRemote = remote
   const gateway = new TypertGatewayService(baseCtx, {})
   const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal }
-  return { issueKey, gateway, peer, targets }
+  return { issueKey, gateway, peer, targets, baseCtx, services, root }
 }
+
+test('owner can prepare rules without Auto and toggle only while connected', async t => {
+  const { gateway, peer, baseCtx, services, root } = createRealGateway(t)
+  const { registerRuleSettings } = await import('../plugin/dsh-ghost-hive/lib/approval-stats/settings.js')
+  const { Context } = await import('@deepseek-ai/cordis')
+  const ctx = new Context()
+  ctx.provide('workspaceRegistry', { list: () => [{ id: 'ws', sessionIds: ['worker'] }] })
+  const settings = services.hiveRuleSettings = registerRuleSettings(ctx, root, root)
+  baseCtx.reflect.props.hiveRuleSettings = { type: 'service' }
+  baseCtx.extend = fields => ctx.extend(fields)
+  const rpc = (input, user = peer) => gateway.dispatchRpc('hiveRuleSettings/manage', { args: { input } }, new AbortController().signal, user)
+  const list = await rpc({ action: 'list' })
+  assert.ok(list.ok, list.error?.message)
+  assert.equal(list.value.enabled, false)
+  assert.equal(list.value.connected, false)
+  const panel = mountClient({ rpcCall: (_api, endpoint, body) => gateway.dispatchRpc(endpoint, JSON.parse(JSON.stringify(body)), new AbortController().signal, peer) })
+  const paint = async () => { panel.renderRoot(); await panel.flush(); panel.renderRoot() }
+  await paint()
+  panel.findButton('设置').props.onClick()
+  await paint()
+  panel.findButton('自动审核白名单').props.onClick()
+  await paint()
+  assert.match(panel.textOf(panel.getTree()), /未接入自动审核/)
+  assert.ok(panel.findButton('预览授权范围'))
+  const controls = () => panel.allNodes(panel.getTree()).find(n => n.props?.className?.includes('hive-rules'))
+  const field = type => panel.allNodes(controls()).find(n => n.type === type)
+  assert.equal(field('input').props.disabled, true)
+  field('select').props.onChange({ target: { value: 'worker' } })
+  await paint()
+  field('textarea').props.onChange({ target: { value: 'git status' } })
+  await paint()
+  field('form').props.onSubmit({ preventDefault() {} })
+  await paint()
+  assert.equal(settings.store.list().length, 0)
+  await panel.findButton('确认添加').props.onClick()
+  await paint()
+  assert.equal(settings.store.list()[0].scope, 'workspace')
+  await panel.findButton('撤销').props.onClick()
+  await paint()
+  assert.equal(settings.store.list().length, 0)
+  const toggle = { action: 'toggle', enabled: true }
+  assert.equal((await rpc(toggle)).ok, false)
+  const add = { action: 'add', sessionId: 'worker', workspaceId: 'ws', rule: { commands: ['git status'] } }
+  const guest = { ...peer, principal: { kind: 'remote' } }
+  assert.equal((await rpc(add, guest)).ok, false)
+  const saved = await rpc(add)
+  assert.equal(saved.value.rules.length, 1)
+  settings.connected = true
+  assert.equal((await rpc(toggle, guest)).ok, false)
+  assert.equal((await rpc(toggle)).ok, true)
+  assert.equal((await rpc({ action: 'list' })).value.enabled, true)
+  assert.equal((await rpc({ action: 'remove', id: saved.value.rules[0].id })).value.rules.length, 0)
+})
 
 function mountClient({ rpcCall }) {
   const registeredDicts = new Map()

@@ -78,6 +78,18 @@ export function openRules(file, ownerOf) {
   }
 }
 
+// Never split an official response-level decision or grant a run_code subcall.
+export function singleNativeCall(exec) {
+  if (!exec.token || exec.parent !== undefined || !exec.rootCallId || exec.callId !== exec.rootCallId || exec.name === 'run_code') return false
+  try {
+    const message = exec.agent.session.deriveMessages().findLast(m => m.role === 'assistant' && m.content.some(c => c.type === 'tool-call' && c.id === exec.rootCallId))
+    const calls = message?.content.filter(c => c.type === 'tool-call')
+    if (calls?.length !== 1 || calls[0].name !== exec.name) return false
+    const args = JSON.parse(calls[0].arguments === '' ? '{}' : calls[0].arguments)
+    return args?.sandbox_permissions === undefined && isDeepStrictEqual(args, exec.arguments)
+  } catch { return false }
+}
+
 export function wrapReview(store, preset, original, hits = new WeakMap()) {
   return async (exec, next) => {
     const session = exec.agent?.session
