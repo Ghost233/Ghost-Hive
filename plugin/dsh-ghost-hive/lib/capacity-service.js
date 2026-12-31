@@ -12,7 +12,7 @@ import { reconcileIssueExecution, recoverIssueExecution } from './recovery.js'
 import { dispatchIssueExecution, executionGate, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
 import { preparationFailure } from './events.js'
-import { openCapacityBackfill, recordHasUnknownDelivery, releasesSeat } from './scheduler.js'
+import { openCapacityBackfill, pendingFirstPrompt, recordHasUnknownDelivery, releasesSeat } from './scheduler.js'
 import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
 import { isSummaryIntake } from './owner/convert.js'
 import { isNoWorktreeMode, WorktreePreparationError } from './worktree.js'
@@ -40,13 +40,14 @@ import { createMessageChannel } from './messages/channel.js'
 import { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './standalone/scene.js'
 import { assertTargetMatches, isNoWorktreeExecution, normalizeVerificationTarget, resolveNoWorktreeWorkspace } from './no-worktree.js'
 import { verifyCandidateStateForRecovery } from './candidate-artifact.js'
+import { nativeWorkQueue } from './reuse/executor-reuse.js'
 import { createManagerDispatchFollowup } from './manager-dispatch-followup.js'
 
 export function nativeDispatchBlock(state) {
   if (!state || typeof state.running !== 'boolean' || !Array.isArray(state.queue)) return 'session-unrecoverable'
   if (state.running) return 'session-active'
   if (state.pendingInput?.length) return 'waiting-decision'
-  if (state.queue.length) return 'execution-queued'
+  if (nativeWorkQueue(state.queue).length) return 'execution-queued'
   return null
 }
 
@@ -675,7 +676,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     const state = await n.sessionController.state({ sessionId: record.sessionId }, AbortSignal.timeout(5000))
     if (Array.isArray(state?.pendingInput) && state.pendingInput.length > 0) evidence.pendingInput = state.pendingInput
     evidence.nativeRunning = state?.running === true
-    evidence.queueLength = Array.isArray(state?.queue) ? state.queue.length : 0
+    evidence.queueLength = nativeWorkQueue(state?.queue).length
     try {
       evidence.events = await readSessionEvents(n.sessionController, record.sessionId, AbortSignal.timeout(5000))
       evidence.eventsReadable = true
@@ -783,7 +784,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
     if (state?.running) throw skipResume('session-active', '原执行会话仍在运行')
     if (standalone && Array.isArray(state?.pendingInput) && state.pendingInput.length > 0) throw skipResume('waiting-decision', '原执行仍在等待回答：' + state.pendingInput.join(','))
-    if (standalone && Array.isArray(state?.queue) && state.queue.length > 0) throw skipResume('execution-queued', '原执行会话仍有 ' + state.queue.length + ' 条排队请求')
+    if (standalone && nativeWorkQueue(state?.queue).length) throw skipResume('execution-queued', '原执行会话仍有 ' + nativeWorkQueue(state.queue).length + ' 条排队请求')
     const listed = await n.sessionController.list({}, AbortSignal.timeout(5000))
     const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId)
     if (!row) throw skipResume('session-unrecoverable', '原生列表找不到原执行会话')
@@ -856,6 +857,13 @@ export function createCapacityService(ctx, deps, config = {}) {
         error.authorization = startVerdict ?? null
         throw error
       }
+    }
+    const prior = !resume && executionStore.getByIssue(intake.repoKey, intake.number)
+    const pendingSeat = pendingFirstPrompt(prior)
+    if (pendingSeat) {
+      const state = await n.sessionController.state({ sessionId: prior.sessionId }, AbortSignal.timeout(5000)).catch(() => null)
+      const blocked = nativeDispatchBlock(state)
+      if (blocked) throw skipResume(blocked, '原会话暂不可投递，等待复查')
     }
     const skipBefore = !resume && typeof intakeStore?.getActiveConfirmationSkip === 'function'
       ? intakeStore.getActiveConfirmationSkip({ spaceId: intake.spaceId, issueKey: `${intake.repoKey}#${intake.number}` })
@@ -1017,11 +1025,12 @@ export function createCapacityService(ctx, deps, config = {}) {
       const latest = nativeServices()
       const events = resume ? await readSessionEvents(latest.sessionController, freshRecord.sessionId, AbortSignal.timeout(5000)).catch(() => null) : []
       if (events === null) return { proceed: false, reason: '投递前原生日志不可读，保持等待' }
+      if (pendingSeat && freshRecord.manualGate?.active) return { proceed: false, reason: 'manual-held' }
       let state
       try { state = await latest.sessionController.state({ sessionId: freshRecord.sessionId }, AbortSignal.timeout(5000)) }
-      catch { return { proceed: false, reason: '投递前原生会话状态不可读，保持等待' } }
+      catch { state = null }
       const blocked = nativeDispatchBlock(state)
-      if (blocked) return { proceed: false, reason: blocked }
+      if (blocked) return { proceed: false, reason: blocked, releaseReason: 'native-session-precheck' }
       if (!resume) return { proceed: true }
       const turns = summarizeUserTurns(events, freshRecord.deliveries.map(delivery => delivery.id), { includeOpen: true, extraAutomaticIds: boardContinueAutomaticIds(freshRecord), humanEvents: latest.userEvents?.(events, freshRecord.sessionId, freshRecord.spaceId) })
       const plan = planManualGate({ gate: freshRecord.manualGate ?? null, turns })
@@ -1185,7 +1194,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       sharedDelivery: arranged.sharedDelivery,
       noWorktree: arranged.noWorktree ? true : null,
       // 自动续做只认原会话：#22 的每工单锁内会继续核对，丢失或变更不另开。
-      originalSessionId: resume ? executionStore.getByIssue(intake.repoKey, intake.number)?.sessionId ?? null : null,
+      originalSessionId: resume ? executionStore.getByIssue(intake.repoKey, intake.number)?.sessionId ?? null : pendingSeat ? prior.sessionId : null,
       // #224 on-the-fly reuse of a settled native session from the same space/repo.
       workingDirectory: typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory,
       reviewStore,
@@ -1368,6 +1377,11 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (args?.deliveryId) {
         const prior = dispatchFailureMeta.get(args.deliveryId) ?? {}
         const existingExec = executionStore?.getByIssue?.(args.intake.repoKey, args.intake.number) ?? null
+        const pendingSeat = pendingFirstPrompt(existingExec)
+        if (pendingSeat && pendingSeat.evidence.deliveryId === args.deliveryId && !args.resume
+          && ['MANUAL_HELD_CANCELLED', 'RESUME_SKIP', 'ORIGINAL_EXECUTION_QUEUED', 'ORIGINAL_EXECUTION_ACTIVE', 'ORIGINAL_EXECUTION_PENDING', 'ORIGINAL_EXECUTION_UNVERIFIED', 'ORIGINAL_EXECUTION_ROUND_OPEN'].includes(error?.code)) {
+          waitForFirstPrompt(args.intake, existingExec, pendingSeat)
+        }
         dispatchFailureMeta.set(args.deliveryId, {
           ...prior,
           spaceId: args.intake?.spaceId ?? args.space?.id ?? prior.spaceId ?? null,
@@ -1480,6 +1494,42 @@ export function createCapacityService(ctx, deps, config = {}) {
   let expansionWakePending = false
   let expansionBackoff = expansionRetryBase
   const retryTimers = new Set()
+  // Wait without taking seats. Re-enter normal admission only after the original
+  // session clears. A new seat, stop, or a plugin teardown invalidates this wait.
+  const waitingFirst = new Set()
+  function waitForFirstPrompt(intake, record, seat, delay = 1000) {
+    if (disposed || !gateOpen() || waitingFirst.has(seat.id)) return
+    waitingFirst.add(seat.id)
+    const timer = setTimeout(async () => {
+      retryTimers.delete(timer)
+      const eligible = () => {
+        if (disposed || !gateOpen() || settings?.paused() || capacityBackfill.paused) return false
+        const current = freshIntakeOf(intake)
+        const live = executionStore.getById(record.id)
+        return current && current.id === intake.id && !startStopReason(current) && !pausedSpaceReason(current.spaceId)
+          && !current.startIntent?.revoked && !current.cancelled && current.queue?.ready !== false
+          && live?.sessionId === record.sessionId && pendingFirstPrompt(live)?.id === seat.id
+      }
+      let retry = false
+      try {
+        if (!eligible()) return
+        const state = await nativeServices().sessionController.state({ sessionId: record.sessionId }, AbortSignal.timeout(5000)).catch(() => null)
+        if (!eligible()) return
+        if (nativeDispatchBlock(state)) { retry = true; return }
+        const events = await readSessionEvents(nativeServices().sessionController, record.sessionId, AbortSignal.timeout(5000)).catch(() => null)
+        if (!eligible()) return
+        if (!events || summarizeTurns(events).open) { retry = true; return }
+        runTick()
+      } catch (error) { getSvc('logger')?.warn?.('Hive 首次投递复查失败：' + String(error?.code ?? 'unknown')) }
+      finally {
+        waitingFirst.delete(seat.id)
+        if (retry) waitForFirstPrompt(intake, record, seat, Math.min(30000, delay * 2))
+      }
+    }, delay)
+    retryTimers.add(timer)
+    timer.unref?.()
+  }
+
   // Reserve+launch synchronously and register every session this run starts, so a
   // settle-triggered backfill also manages the sessions it just dispatched (the
   // chain keeps going). Used by both the public entry points and the settle path.

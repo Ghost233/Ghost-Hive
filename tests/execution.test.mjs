@@ -449,6 +449,7 @@ test('an explicit accepted:false is recorded as rejected, never accepted, and re
   const deps = makeDeps(t)
   deps.sessionController.setNextPromptMode('reject')
   const record = await deps.dispatch()
+  assert.equal(record.status, 'failed')
   assert.equal(record.deliveries[0].status, 'rejected')
   assert.equal(record.deliveries[0].acceptedAt, null)
   assert.equal(record.seats.at(-1).status, 'released')
@@ -495,6 +496,8 @@ test('a beforePrompt veto cancels the round before any native prompt write: seat
     beforePrompt: async (record) => ({ proceed: false, reason: '人工门闩在复核期间落下：stopped', evidence: { manualGate: record.manualGate } }),
   }), error => { failure = error; return error.code === 'MANUAL_HELD_CANCELLED' })
   assert.match(String(failure?.message), /人工门闩/)
+  assert.equal((await deps.sync()).status, 'prepared')
+  assert.match(deps.record().seats.at(-1).evidence.reason, /stopped/)
   const record = deps.record()
   assert.equal(record.seats.at(-1).status, 'released')
   assert.equal(record.seats.at(-1).releaseReason, 'manual-gate-latched-precheck')

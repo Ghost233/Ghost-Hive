@@ -64,6 +64,17 @@ export function hasRejectedDelivery(record) {
   return Array.isArray(record?.deliveries) && record.deliveries.some(delivery => delivery?.status === 'rejected')
 }
 
+// Only an undelivered first seat can reuse its provisional request key.
+export function pendingFirstPrompt(record) {
+  const seat = record?.seats?.at(-1)
+  if (!record?.sessionId || record.deliveries?.length !== 0 || record.manualGate?.active || record.autoResendBlocked
+    || seat?.status !== 'released' || seat.deliveryId !== null || !seat.evidence?.deliveryId) return null
+  if (seat.releaseReason === 'native-session-precheck') return seat
+  // v0.3.3 retained just the provisional key on a generic precheck veto.
+  if (seat.releaseReason === 'manual-gate-latched-precheck' && Object.keys(seat.evidence).length === 1) return seat
+  return null
+}
+
 function defaultDeliveryId({ entry, record, sequence }) {
   return 'hive-backfill-' + entry.number + '-' + ((record?.deliveries?.length ?? 0) + 1) + '-' + sequence
 }
@@ -285,7 +296,7 @@ export function openCapacityBackfill({
         }
       }
       if (!resumePlan) {
-        if (record.startIntent?.revoked || record.cancelled || record.hold?.active) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'start-held' }); continue }
+        if (record.startIntent?.revoked || record.cancelled || record.hold?.active || execution?.manualGate?.active) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'start-held' }); continue }
         if (hasRejectedDelivery(execution)) { skipped.push({ key: entry.key, issueKey: entry.key, reason: 'blocked' }); continue }
         // #104 start authorization: only NEW starts are gated (resume plans never
         // re-enter this branch). The callback is read-only: preview and reservation
@@ -441,7 +452,8 @@ export function openCapacityBackfill({
       const resumePlan = entry.resumePlan ?? null
       try {
         record = byKey.get(entry.key)
-        deliveryId = resumePlan?.deliveryId ?? nextDeliveryId({ entry, record, sequence: sequence++ })
+        const pendingSeat = !resumePlan && pendingFirstPrompt(executionStore.getByIssue(record.repoKey, record.number))
+        deliveryId = resumePlan?.deliveryId ?? pendingSeat?.evidence?.deliveryId ?? nextDeliveryId({ entry, record, sequence: sequence++ })
         space = resolveSpace(record)
       } catch (error) {
         reservations.delete(entry.issueKey)
