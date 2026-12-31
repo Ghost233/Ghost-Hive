@@ -85,7 +85,7 @@ export function nativeAlerts({ executionStore, intakeStore, store, svc, clock, a
         const intake = intakeStore.listTakeovers().find(item => item.spaceId === record.spaceId && item.repoKey === record.repoKey && item.number === record.number)
         const repo = space && allSpaceRepos(space).find(item => repositoryKey(item) === record.repoKey)
         if (!repo || !intake) return [null]
-        const roles = intake.standalone ? ['owner'] : ['manager', 'owner']
+        const roles = repo === space.coordinationRepo ? ['manager'] : intake.standalone ? ['owner'] : ['manager', 'owner']
         return roles.map(targetRole => {
           const target = resolveRole({ spaceId: record.spaceId, targetRole, targetRepoKey: record.repoKey })
           const binding = targetRole === 'manager' && space.multiRepoMode ? space.coordinationRepo : repo

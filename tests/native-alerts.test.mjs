@@ -86,6 +86,14 @@ test('coincident manager and owner get one message, absent owner is not counted 
   s.dispose()
 })
 
+test('the coordination repository has no extra owner recipient', async t => {
+  const f = fixture(t), s = f.boot()
+  Object.assign(f.space, { multiRepoMode: true, coordinationRepo: f.space.repo, businessRepos: [] })
+  await s.checkWaits(); f.now = 900000; await s.checkWaits()
+  assert.deepEqual(f.messages, ['manager']); assert.equal(s.nativeWaits()[0].pending, false)
+  s.dispose()
+})
+
 test('native approval event alerts without opening inbox or starting the supervision model', async t => {
   const f = fixture(t), s = f.boot()
   const event = { type: 'approval/asked', seq: 42, data: { reason: 'secret command' } }
