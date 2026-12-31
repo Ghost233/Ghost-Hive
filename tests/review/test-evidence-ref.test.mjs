@@ -664,6 +664,48 @@ test('git87 real entry: compound/option/commented git mutation commands are reje
   assert.equal(git(h.wtA.path, ['status', '--porcelain']), '')
 })
 
+test('run_code exposes only uniquely paired foreground tests for review, never for direct rerun', async t => {
+  const h = await makeHarness(t)
+  const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
+  const record = h.host.reviewStore.getById(a.reviewId)
+  const push = (type, data) => h.pushEvent(SHARED_EXEC, type, data)
+  const rootCallId = 'rc-1'
+  const call = push('tool/call', { callId: rootCallId, turn: 3, step: 4, name: 'run_code' })
+  const child = (id, command, { exitCode = 0, args = {}, result = {}, omitStart = false } = {}) => {
+    const data = { rootCallId, parentCallId: rootCallId, subCallId: id, name: 'bash', arguments: { command, ...args } }
+    if (!omitStart) push('tool/ptc-dispatch-start', data)
+    push('tool/ptc-dispatch', { ...data, isError: false, meta: { cwd: a.wt.path }, ...result })
+    const commandDigest = testCommandDigest(command)
+    h.host.executionStore.recordTestRun({ executionId: a.execId, spaceId: record.spaceId, sessionId: SHARED_EXEC,
+      rootCallId, callSeq: call.seq, commandDigest, cwd: a.wt.path, head: a.wt.head, branch: a.wt.branch, exitCode })
+    return commandDigest
+  }
+  const good = child('one', '# [HIVE-TEST]\nnode --test private-suite')
+  const failed = child('two', 'npm test', { args: { description: '[HIVE-TEST] suite' }, exitCode: 1 })
+  const marked = name => `# [HIVE-TEST]\nnode --test ${name}`
+  child('error', marked('error'), { result: { isError: true } })
+  child('missing', marked('missing'), { omitStart: true })
+  child('foreign', marked('foreign'), { result: { rootCallId: 'other' } })
+  child('path', marked('path'), { result: { meta: { cwd: h.wtB.path } } })
+  child('background', marked('background'), { args: { run_in_background: true } })
+  child('mismatch', marked('mismatch'), { result: { arguments: { command: marked('other') } } })
+  child('duplicate-a', marked('duplicate'))
+  child('duplicate-b', marked('duplicate'))
+  const { seq } = push('tool/result', { turn: 3, step: 4, message: { toolCallId: rootCallId, isError: false } })
+  const read = await h.tool('hive_read_review').execute({ reviewId: a.reviewId }, h.execAs(REVIEWER_A))
+  assert.deepEqual(read.review.candidateTestRuns, [
+    { nativeSeq: seq, commandDigest: good, exitCode: 0 },
+    { nativeSeq: seq, commandDigest: failed, exitCode: 1 },
+  ])
+  assert.doesNotMatch(JSON.stringify(read), /private-suite/)
+  const submitted = await h.tool('hive_submit_review_round').execute({
+    reviewId: a.reviewId, axes: completedAxes(), findings: [], tests: [{ commandDigest: good, nativeSeq: seq }], skills: [],
+  }, h.execAs(REVIEWER_A))
+  assert.equal(submitted.verdict, 'pass')
+  await assert.rejects(resolveReviewRerunCommand({ record, test: submitted.round.tests[0],
+    executionStore: h.host.executionStore, sessionController: h.sessionController }), { code: 'TEST_RERUN_UNVERIFIED' })
+})
+
 test('resolve90: resolveReviewRerunCommand returns raw direct foreground bash command for unique verified runs only', async t => {
   const h = await makeHarness(t)
   const a = await h.registerIssueReview({ number: 101, title: 'Issue A', body: 'Accept A', wt: h.wtA, reviewerSessionId: REVIEWER_A, worktreeId: 'wt-a' })
