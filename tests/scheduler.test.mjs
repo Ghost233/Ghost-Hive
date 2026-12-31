@@ -78,8 +78,8 @@ test('a later verified maintenance receipt reopens only the failed fetch through
     source: 'delegated-session', delegate: { sessionId: 'native' }, status: 'succeeded', operation: 'account-pin',
     authorizationId: 'grant', startedAt: at(1), finishedAt: at(2), verification: { verified: true, accountFixed: true, remoteVerified: true, ignoreActive: true, branch: 'test' } }
   const grant = { operation: task.operation, status: 'active', targetRepoKeys: [REPO] }
-  function boot(patch = {}) {
-    fs.writeFileSync(path.join(stateDir, 'owner-tasks.json'), JSON.stringify({ version: 1, tasks: { pin: { ...task, ...patch } }, authorizations: { grant } }))
+  function boot(patch = {}, later = {}) {
+    fs.writeFileSync(path.join(stateDir, 'owner-tasks.json'), JSON.stringify({ version: 1, tasks: { pin: { ...task, ...patch }, ...later }, authorizations: { grant } }))
     const ownerAsync = createOwnerAsyncService({ stateDir, store })
     t.after(() => ownerAsync.dispose())
     const fake = makeDispatch(executionStore, { delay: true })
@@ -93,6 +93,10 @@ test('a later verified maintenance receipt reopens only the failed fetch through
     { operation: 'check-status' }, { params: { check: true } }, { authorizationId: null }]) {
     assert.deepEqual(boot(patch).capacityService.backfill.preview().wouldGrant, [], JSON.stringify(patch))
   }
+  const check = { ...task, operation: 'check-status', authorizationId: null, taskId: 'check', finishedAt: at(5) }
+  assert.deepEqual(boot({}, { check }).capacityService.backfill.preview().wouldGrant, [key])
+  assert.deepEqual(boot({}, { check: { ...check, verification: { ...check.verification, remoteVerified: false } } }).capacityService.backfill.preview().wouldGrant, [])
+  repo.devBranch.name = 'refs/heads/test'
   const { capacityService: service, calls } = boot()
   const preview = () => service.backfill.preview().wouldGrant
   for (const change of [{ hold: { active: true } }, { scope: { state: 'cancelled' } }, { startIntent: { requested: true, revoked: true } }, { queue: { ready: false } }]) {
