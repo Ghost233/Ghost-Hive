@@ -26,12 +26,6 @@ export function verifyBindingSnapshot(registry, snapshot) {
   if (workspaceDirectory(registry, current) !== snapshot.path) throw new Error('工作区主目录已变更，请重新核对仓库。')
 }
 
-// SessionController.list reports header.cwd even after a Host directory switch.
-export function listedDirectory(row, agents, workingDirectory) {
-  const session = agents?.get?.(row?.sessionId)?.session
-  return session && workingDirectory?.get ? workingDirectory.get(session) : row?.cwd
-}
-
 export function callerDirectory(session) {
   const change = session?.snapshotEvents?.().findLast(event => event.type === 'workspace-root/change')
   return change ? change.data.cwd : session?.header?.cwd
@@ -77,7 +71,7 @@ export async function createInWorkspace({ sessionController, workspaceRegistry, 
   if (shared && (!ownsDirectory(root, worktreePath) || !workingDirectory?.set || !workingDirectory.get)) throw new Error('无法隔离工单写入目录，拒绝在仓库主目录执行。')
   const { sessionId } = await sessionController.create({ workspaceId: workspace.id })
   if (shared) {
-    const agent = agents?.get?.(sessionId) ?? (await sessionController.resolveAgent({ sessionId }, signal))?.agent
+    const agent = agents?.get?.(sessionId) ?? (await sessionController.resolveAgent(sessionId))?.agent
     if (!agent?.session) throw Object.assign(new Error('无法获取执行会话核实写入目录。'), { code: 'DELEGATE_PERMISSION_LOCK_REQUIRED' })
     if (agent.session.header?.cwd !== root || workingDirectory.get(agent.session) !== root) throw new Error('执行会话初始目录与仓库绑定不一致。')
     await workingDirectory.set(agent, worktreePath, signal)

@@ -1,9 +1,8 @@
-import { listedDirectory } from '../workspace.js'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { orderReadyQueue, withPriorityClass } from '../ready-queue.js'
-import { deliverReviewFix, executionGate } from '../execution.js'
+import { listedDirectory, deliverReviewFix, executionGate } from '../execution.js'
 import { planCapacity, heldFromExecutions, DEFAULT_CAPACITY } from '../capacity.js'
 import { verifyStartAuthorization } from '../batch-authorization.js'
 import { resolveStartPolicy } from '../authorization/start-policy.js'
@@ -396,7 +395,7 @@ async function verifyRepairTargetAuthorizationAndPath({ repair, execution, assig
   try { listed = await sessionController.list({}, signal ?? undefined) } catch (error) { return { ok: false, kind: 'queued', reason: 'session-path-unreadable', detail: '无法回读会话 cwd（' + String(error?.message ?? error).slice(0, 160) + '）。' } }
   const row = (listed?.items ?? []).find(item => item.sessionId === assignee) ?? null
   if (!row) return { ok: false, kind: 'queued', reason: 'session-ownership-unverified', detail: '原生会话列表中找不到修复目标会话。' }
-  if (!sameDirectory(listedDirectory(row, agents, workingDirectory), worktreePath)) {
+  if (!sameDirectory(await listedDirectory(row, agents, workingDirectory, sessionController, signal), worktreePath)) {
     return { ok: false, kind: 'queued', reason: 'session-path-mismatch', detail: '会话当前目录与登记工作树不一致（会话可能已切换其他工单现场）；拒绝复用。' }
   }
   if (!intakeStore?.getTakeover || !worktreeStore?.getByIssue || !startAuthorizationStore?.policy) {

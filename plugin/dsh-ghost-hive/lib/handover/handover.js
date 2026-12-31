@@ -1,8 +1,8 @@
 import { nativeWorkQueue } from '../reuse/executor-reuse.js'
 import { executorResultGuidance } from '../skills/executor-protocol.js'
 import fs from 'node:fs'
-import { applyRoleModelToSession, createExecutionSession, ensureExecutionWorkspace, assertWorkspaceMembership, probeRequest, readSessionEvents, summarizeTurns } from '../execution.js'
-import { workspaceDirectory, listedDirectory, assertGroupedSession, worktreeRepository } from '../workspace.js'
+import { listedDirectory, applyRoleModelToSession, createExecutionSession, ensureExecutionWorkspace, assertWorkspaceMembership, probeRequest, readSessionEvents, summarizeTurns } from '../execution.js'
+import { workspaceDirectory, assertGroupedSession, worktreeRepository } from '../workspace.js'
 import { gitFacts, preservationFacts } from '../recovery.js'
 import { assertSpaceManagerSession, findCallerRepos } from '../intake.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
@@ -344,7 +344,7 @@ async function verifyTargetSession({ sessionController, sessionId, worktreePath,
   const row = Array.isArray(listed?.items) ? listed.items.find(item => item.sessionId === sessionId) ?? null : null
   if (!row) return { ok: false, reason: '目标会话不在原生会话列表中' }
   if (row.cwd !== undefined && row.cwd !== null) {
-    const actual = canonical(listedDirectory(row, agents, workingDirectory))
+    const actual = canonical(await listedDirectory(row, agents, workingDirectory, sessionController, abort))
     const expected = canonical(worktreePath)
     if (actual === null || expected === null || actual !== expected) return { ok: false, reason: `目标会话工作目录 ${row.cwd} 与登记工作树不一致` }
   }
@@ -460,7 +460,7 @@ export async function handoverIssueExecution(options = {}) {
     ].join('\n') : ''
     options.assertCurrent?.()
     if (repo && membership?.workspaceId === repo.workspaceId && worktreeRepository(record.worktreePath)) {
-      const session = agents?.get?.(targetSessionId)?.session
+      const session = agents?.get?.(targetSessionId)?.session ?? (await sessionController.resolveAgent?.(targetSessionId))?.agent?.session
       assertGroupedSession({ workspaceRegistry, workspace: workspaceRegistry.get(repo.workspaceId), session, workingDirectory, repo, worktreePath: record.worktreePath })
     }
     let promptResult = null

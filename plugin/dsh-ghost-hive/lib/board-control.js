@@ -1,4 +1,3 @@
-import { listedDirectory } from './workspace.js'
 // Ghost Hive board stop/continue controls (T43c · Q27/Q34/Q70/Q113).
 //
 // The task board is a read-only projection; these two operations are its ONLY
@@ -42,7 +41,7 @@ import { listedDirectory } from './workspace.js'
 //  - a running round's seat is still only released by the existing settle
 //    path with the native barrier (agent idle + subagent tree join), so
 //    unsettled subagent work keeps the seat (占位).
-import { syncExecution, readSessionEvents, withdrawQueuedDeliveriesOnHold } from './execution.js'
+import { listedDirectory, syncExecution, readSessionEvents, withdrawQueuedDeliveriesOnHold } from './execution.js'
 import { checkSharedWriterHeld } from './worktree.js'
 
 export const BOARD_CONTINUE_PREFIX = 'hive-board-continue:'
@@ -121,7 +120,7 @@ async function assertSessionVerified({ sessionController, agents, workingDirecto
   const listed = await sessionController.list({}, signal)
   const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId)
   if (!row) throw new Error('原生工作区列表找不到登记会话 ' + record.sessionId + '，看板不投递。')
-  if (row.cwd !== undefined && listedDirectory(row, agents, workingDirectory) !== record.worktreePath) {
+  if (row.cwd !== undefined && await listedDirectory(row, agents, workingDirectory, sessionController, signal) !== record.worktreePath) {
     throw new Error('登记会话的工作目录与登记工作树不一致（原生核验失败），看板不投递。')
   }
 }

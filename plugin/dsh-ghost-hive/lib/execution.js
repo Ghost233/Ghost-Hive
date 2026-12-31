@@ -83,6 +83,15 @@ export async function readSessionEvents(sessionController, sessionId, signal, { 
   return events
 }
 
+// SessionController.list returns the initial directory. A cold session may have moved.
+export async function listedDirectory(row, agents, workingDirectory, controller, signal) {
+  const session = agents?.get?.(row.sessionId)?.session
+  if (session && workingDirectory?.get) return workingDirectory.get(session)
+  if (!workingDirectory?.get || !controller?.events) return row.cwd
+  const events = await readSessionEvents(controller, row.sessionId, signal, { strict: true })
+  return events.findLast(event => event.type === 'workspace-root/change')?.data?.cwd ?? row.cwd
+}
+
 async function sessionExists(sessionController, sessionId, signal) {
   try {
     await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 1 }, signal)
@@ -1227,8 +1236,7 @@ export async function dispatchIssueExecution({
     if (exists && reusedSession === null && !escalateNewSession) {
       const listed = await sessionController.list({}, abort)
       const row = (listed?.items ?? []).find(item => item.sessionId === record.sessionId) ?? null
-      const live = liveSessions?.get?.(record.sessionId) ?? agents?.get?.(record.sessionId)?.session
-      const cwd = live && workingDirectory?.get ? workingDirectory.get(live) : row?.cwd
+      const cwd = row && await listedDirectory(row, agents, workingDirectory, sessionController, abort)
       const cwdMismatch = row !== null && cwd !== undefined && !sameDirectory(cwd, effectiveWorkspacePath)
       const needsSwitchBack = !effectiveNoWorktree && openNewSession !== 'user-requested' && workingDirectory && agents && row !== null && (cwdMismatch || record.switchCheckpoint?.active === true)
       if (needsSwitchBack) {
@@ -1400,6 +1408,9 @@ export async function dispatchIssueExecution({
     // mutable environment synchronously immediately before registering a delivery.
     const workspaceId = record.sessions.at(-1).workspaceId
     const grouped = !effectiveNoWorktree && repo?.workspaceId && workspaceId === repo.workspaceId && !sameDirectory(repo.workspacePath, effectiveWorkspacePath)
+    if (grouped && !liveSessions?.get?.(record.sessionId) && !agents?.get?.(record.sessionId)?.session) {
+      await sessionController.resolveAgent?.(record.sessionId)
+    }
     const checkEnvironment = grouped || workspaceRegistry.environments || workspaceRegistry.get(workspaceId)?.defaultEnvironmentId !== undefined
     const verifyShared = shared ? await reusedSessionGuard({ workingDirectory, agents, sessionController, workspaceRegistry, sessionId: record.sessionId, workspaceId, expected: effectiveWorkspacePath, signal: abort }) : null
     if (checkEnvironment && !shared && !grouped) {

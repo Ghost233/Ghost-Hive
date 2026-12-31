@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnapshot } from './lib/workspace.js'
+import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnapshot, assertGroupedSession } from './lib/workspace.js'
 import path from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -4401,8 +4401,15 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
             ? resolveNoWorktreeWorkspace({ space: scope, intake, workspaceRegistry: registry }).workspacePath
             : fs.realpathSync(current.worktreePath)
           const workspace = registry.list().find(item => item.sessionIds?.includes(sessionId))
-          if (workspace && workspaceDirectory(registry, workspace) === canonical
-            && (!current.sessions?.at(-1)?.workspaceId || current.sessions.at(-1).workspaceId === workspace.id)) return
+          const recordedId = current.sessions?.at(-1)?.workspaceId
+          if (workspace && (!recordedId || recordedId === workspace.id)) {
+            if (workspaceDirectory(registry, workspace) === canonical) return
+            if (!isNoWorktreeExecution(current) && workspace.id === scope.repo?.workspaceId) {
+              assertGroupedSession({ workspaceRegistry: registry, workspace, session: agent.session,
+                workingDirectory: svc('workingDirectory'), repo: scope.repo, worktreePath: canonical })
+              return
+            }
+          }
         }
         throw new Error('当前会话无权恢复 ' + ref.key + '：请在本空间已登记的总管主会话或该工单当前执行会话下达指令。')
       }

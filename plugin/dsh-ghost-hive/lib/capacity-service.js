@@ -9,7 +9,7 @@
 // waiting order is backfilled.
 import { execFileSync } from 'node:child_process'
 import { reconcileIssueExecution, recoverIssueExecution } from './recovery.js'
-import { dispatchIssueExecution, executionGate, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
+import { listedDirectory, dispatchIssueExecution, executionGate, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
 import { preparationFailure } from './events.js'
 import { openCapacityBackfill, pendingFirstPrompt, recordHasUnknownDelivery, releasesSeat } from './scheduler.js'
@@ -40,7 +40,6 @@ import { createMessageChannel } from './messages/channel.js'
 import { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './standalone/scene.js'
 import { assertTargetMatches, isNoWorktreeExecution, normalizeVerificationTarget, resolveNoWorktreeWorkspace } from './no-worktree.js'
 import { verifyCandidateStateForRecovery } from './candidate-artifact.js'
-import { listedDirectory } from './workspace.js'
 import { nativeWorkQueue } from './reuse/executor-reuse.js'
 import { createManagerDispatchFollowup } from './manager-dispatch-followup.js'
 
@@ -798,7 +797,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         throw skipResume('workspace-mismatch', '无工作树会话绑定工作区不可核实：' + String(error?.message ?? error).slice(0, 200))
       }
       if (row.cwd !== undefined && row.cwd !== expectedDir) throw skipResume('workspace-mismatch', '无工作树会话工作目录与绑定工作区不一致')
-    } else if (row.cwd !== undefined && listedDirectory(row, n.agents, getSvc('workingDirectory')) !== record.worktreePath) {
+    } else if (row.cwd !== undefined && await listedDirectory(row, n.agents, getSvc('workingDirectory'), n.sessionController, AbortSignal.timeout(5000)) !== record.worktreePath) {
       throw skipResume('workspace-mismatch', '会话工作目录与登记工作树不一致')
     }
   }

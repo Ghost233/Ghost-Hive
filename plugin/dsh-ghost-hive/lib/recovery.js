@@ -26,9 +26,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { syncExecution, readSessionEvents, summarizeDelivery, summarizeTurns, activeJobsFor } from './execution.js'
+import { listedDirectory, syncExecution, readSessionEvents, summarizeDelivery, summarizeTurns, activeJobsFor } from './execution.js'
 import { dispatchIssueExecution, sameDirectory } from './execution.js'
-import { listedDirectory } from './workspace.js'
 import { nativeWorkQueue } from './reuse/executor-reuse.js'
 import { createMessageChannel } from './messages/channel.js'
 import { errorFingerprint } from './diagnostics.js'
@@ -849,6 +848,20 @@ async function recoverIssueLocked({
   // 5b) reopen：无工作树验证/调查只核对绑定仓库工作区且保持只读预设，
   // 无需 Git 分支或 worktreeStore 登记；普通工作树仍完整执行 #75/Q97 保全门槛。
   const isNoWt = isNoWorktreeExecution(record)
+  async function occupantsOf(rows, target) {
+    const occupants = []
+    for (const row of rows) {
+      if (row.sessionId === record.sessionId) continue
+      if (!sameDirectory(row.cwd, target) && !sameDirectory(row.cwd, space.repo?.workspacePath)
+        && !agents?.get?.(row.sessionId)?.session) continue
+      try {
+        if (sameDirectory(await listedDirectory(row, agents, workingDirectory, sessionController, abort), target)) occupants.push(row)
+      } catch (error) {
+        if (!isNotFoundError(error)) throw new Error('无法核实原会话工作树占用，拒绝另开。')
+      }
+    }
+    return occupants
+  }
   let preservation = null
   let evidence
   if (isNoWt) {
@@ -871,7 +884,7 @@ async function recoverIssueLocked({
     if (session.status !== 'not-found' || (managed && session.row)) throw new Error('原会话仍可核对，不属于不可找回；拒绝另开。')
     if (session.listReadable !== true) throw new Error('原生会话列表不可读，无法核对占用；保持待核实，拒绝另开。')
     const canonicalWt = path.normalize(fs.realpathSync(preservation.registered ? preservation.registered.path : record.worktreePath))
-    const occupants = session.allRows.filter(item => item.sessionId !== record.sessionId && sameDirectory(listedDirectory(item, agents, workingDirectory), canonicalWt))
+    const occupants = await occupantsOf(session.allRows, canonicalWt)
     const alive = []
     const unknown = []
     for (const row of occupants) {
@@ -931,7 +944,7 @@ async function recoverIssueLocked({
       verifyRecoveryCandidate({ currentRecord: current, currentIntake: freshIntake, currentSpace: liveSpace })
     }
     const check = preservationFacts(record, worktreeStore)
-    if (live.allRows.some(row => sameDirectory(listedDirectory(row, agents, workingDirectory), canonicalWt))
+    if ((await occupantsOf(live.allRows, canonicalWt)).length
       || check.reasons.length || check.git.head !== preservation.git.head
       || current.worktreeId !== check.registered.id || current.branch !== check.registered.branch
       || current.baseCommit !== check.registered.baseCommit || current.worktreePath !== record.worktreePath) {
