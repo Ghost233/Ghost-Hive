@@ -757,6 +757,9 @@ export class HiveRemoteService extends TypertRemoteService {
         for (const row of snapshot.rows) { row.manager = null; row.managerUnavailable = true }
         for (const todo of snapshot.userTodos ?? []) { todo.manager = null; todo.managerUnavailable = true }
       }
+      const waits = this.reminders?.nativeWaits?.() ?? []
+      if (waits.length) snapshot.nativeWaits = waits.filter(wait => executions.some(row =>
+        row.spaceId === wait.spaceId && row.sessionId === wait.sessionId && row.issueKey === wait.issueKey && row.seats?.at(-1)?.status === 'held'))
       // Scheduling is independent of queue occupancy and supervision.
       try { snapshot.schedulingPhase = this.lifecycle?.snapshot()?.phase ?? null } catch { snapshot.schedulingPhase = null }
       return snapshot

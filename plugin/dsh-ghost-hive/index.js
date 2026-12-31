@@ -1942,6 +1942,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         canActInSpace: id => current() && canActInSpace(id),
         readEvents: id => readSessionEvents(svc('sessionController'), id, AbortSignal.timeout(5000), { strict: true }),
       }, recoveredResults))
+      if (current()) void reminders.checkWaits()
       return recoveredResults
     } catch (error) {
       // A broken ledger cannot be used to build an in-flight snapshot.
@@ -1957,7 +1958,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // records, and only checks on a real trigger or the five-minute fallback with
   // new evidence. Its alerts reach the inbox through the same stable event ids.
   let supervision = null
-  const reminders = createReminderService({ ctx, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], lifecycleGate: lifecycle, canActInSpace, canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
+  const reminders = createReminderService({ ctx, managerOf: currentManagerSessionId, stateDir, intakeStore, executionStore, store, inboxReads, logger: svc('logger'), supervisionEntries: () => supervision?.entries() ?? [], lifecycleGate: lifecycle, canActInSpace, canWake: () => lifecycle.canAct(), onWakeBlocked: () => lifecycle.recordBlocked('reminder-wake'), managerHandoverStore, ownerHandoverStore })
+  ctx.on('session/event', reminders.onWaitEvent)
   const eventNotifications = createEventNotificationService({ ctx, stateDir, pollStore, store, intakeStore, executionStore, managerHandoverStore, ownerHandoverStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
 
   // M3 关键事件汇报（#173）：只把关键阻塞、契约分歧、联验就绪、最终交付结论送当前主管。
@@ -2148,6 +2150,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!lifecycle.canAct()) return
     eventNotifications.retry().catch(() => {})
     reminders.scan().catch(() => {})
+    void reminders.checkWaits()
     periodicReports.tick().catch(() => {})
     // Recovery of deferred first-candidate reviews is a controlled retry of
     // queued work only; it never touches manual pool entries or wakes managers.
@@ -2437,6 +2440,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (!lifecycle.canAct()) return
     eventNotifications.retry().catch(() => {})
     reminders.scan()
+    void reminders.checkWaits()
     resumePendingAdjudications()
     resumePendingReviews()
   }, 1500)

@@ -18,6 +18,7 @@ import { HISTORY_RETENTION_MS, filterHistoryEvents, isHistoryExpired } from './r
 import { spaceLifecycleOf } from './store.js'
 import { allSpaceRepos, repositoryKey, resolveRepository } from './multi-repo.js'
 import { resolveCurrentRoleSession, ticketRef, recordMatchesTicket } from './routing/address.js'
+import { nativeAlerts } from './inbox/native-alerts.js'
 import { isBusinessRepo } from './standalone/model.js'
 
 const MAX_ATTEMPTS = 8
@@ -334,7 +335,7 @@ function validateLedger(document) {
  * Reminder service over the already-open stores. `ctx` supplies the native
  * agents/sessionController used for the non-waking notice injection.
  */
-export function createReminderService({ ctx, stateDir, intakeStore, executionStore, store = null, inboxReads = null, logger = null, supervisionEntries = null, now = () => Date.now(), lifecycleGate = null, canActInSpace = null, canWake = null, onWakeBlocked = null, managerHandoverStore = null, ownerHandoverStore = null }) {
+export function createReminderService({ ctx, managerOf = space => space?.managerSessionId, desktop, stateDir, intakeStore, executionStore, store = null, inboxReads = null, logger = null, supervisionEntries = null, now = () => Date.now(), lifecycleGate = null, canActInSpace = null, canWake = null, onWakeBlocked = null, managerHandoverStore = null, ownerHandoverStore = null }) {
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new Error('dsh-ghost-hive: reminders need the intake store')
   if (!executionStore || typeof executionStore.list !== 'function') throw new Error('dsh-ghost-hive: reminders need the execution store')
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
@@ -394,6 +395,26 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
     try { return canWake() === true } catch { return false }
   }
   const noteWakeBlocked = () => { try { onWakeBlocked?.('reminder-wake') } catch { /* evidence callback is optional */ } }
+  const alerts = nativeAlerts({ executionStore, intakeStore, store, svc, clock, allowed: canDeliverInSpace,
+    ledger: () => (document.nativeWaits ??= {}), persist, managerOf, notice: attemptNoticeDelivery, desktop })
+  let alertTimer = null
+  function checkWaits() {
+    const generation = epoch
+    return alerts.scan(() => generation === epoch && wakeGateOpen()).catch(error => {
+      logger?.warn?.('dsh-ghost-hive: native wait check failed ' + String(error?.code ?? 'unavailable'))
+    })
+  }
+  function onWaitEvent(session, event) {
+    if (!alerts.event(session?.id, event) || alertTimer !== null) return
+    alertTimer = setTimeout(() => { alertTimer = null; void checkWaits() }, 300)
+    alertTimer.unref?.()
+  }
+  function clearWaits() {
+    if (alertTimer !== null) clearTimeout(alertTimer)
+    alertTimer = null
+    alerts.clear()
+  }
+
   const ruleOccurrenceId = (ruleId, scheduledMs) => 'rule:' + ruleId + '@' + isoOf(scheduledMs)
   const noticeCapOf = row => (row?.noticeStatus === 'pending' ? MAX_DEFERRED_ATTEMPTS : MAX_ATTEMPTS)
 
@@ -1268,10 +1289,11 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
   /** 注销插件时取消合并后的回调/定时器（index.js 在 ctx.effect 清理里调用）。 */
   function dispose() {
     epoch += 1
+    clearWaits()
     if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null }
   }
   return {
-    scan,
+    scan, checkWaits, onWaitEvent, nativeWaits: alerts.list,
     dispose,
     /**
      * Explicit human-confirmed clear: invalidates in-flight/queued pre-clear
@@ -1279,6 +1301,7 @@ export function createReminderService({ ctx, stateDir, intakeStore, executionSto
      */
     clearAll() {
       epoch += 1
+      clearWaits()
       if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null }
       document = { version: 1, reminders: {}, timelines: {}, rules: {}, ruleDeliveries: {} }
       persist()
