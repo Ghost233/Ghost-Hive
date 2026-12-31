@@ -29,7 +29,8 @@ function fixture() {
       return () => map.delete(key)
     }
     const scope = Symbol(id)
-    const carrier = { plugin: () => ({ ctx: { extend: props => props } }) }
+    const createFiber = () => ({ ctx: { extend: props => props } })
+    const carrier = { plugin: createFiber, use: createFiber }
     const scoped = createScope(carrier, scope).ctx
     const agent = {
       session: { id },
