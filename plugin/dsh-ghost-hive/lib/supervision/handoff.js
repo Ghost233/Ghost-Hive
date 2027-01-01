@@ -199,11 +199,6 @@ function provenReviewFixGap({ record, review, lastRound, source, currentSessionI
   }
 }
 
-/**
- * Classify the latest settled round. Only 'omission' is eligible for the first
- * recall; every wait, receipt, progress, transfer, in-progress round and
- * unreadable evidence state stays a named, non-nudging skip.
- */
 function handoffBaseline(record, review, lastRound) {
   const roundSessionId = nonEmpty(lastRound?.sessionId) ? lastRound.sessionId : null
   const currentSessionId = nonEmpty(record?.sessionId) ? record.sessionId : null
@@ -233,9 +228,15 @@ function handoffProgress(evidence, record, from, to, reviewingRecall) {
     return result && result.from === from && result.to === to ? result.progress : 'unknown'
   }
   if (!reviewingRecall && typeof evidence.commitProgress === 'string') return evidence.commitProgress
-  return commitProgressOf({ worktreePath: record?.worktreePath, from, to })
+  if (!record?.worktreePath) return from && from === to ? 'same' : 'unknown'
+  return commitProgressOf({ worktreePath: record.worktreePath, from, to })
 }
 
+/**
+ * Classify the latest settled round. Only 'omission' is eligible for the first
+ * recall; every wait, receipt, progress, transfer, in-progress round and
+ * unreadable evidence state stays a named, non-nudging skip.
+ */
 export function classifyHandoffOmission({ record, intake = null, review = null, evidence = {}, now = Date.now() } = {}) {
   const body = typeof evidence.body === 'string' ? evidence.body : (!intake?.bodyTruncated ? (intake?.bodyExcerpt ?? '') : '')
   const items = intake?.bodyTruncated === true && typeof evidence.body !== 'string' ? [] : parseAcceptanceItems(body)

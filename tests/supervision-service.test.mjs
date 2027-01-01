@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import childProcess, { execFileSync } from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { readHead } from '../plugin/dsh-ghost-hive/lib/async-git.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
 import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store.js'
@@ -132,7 +134,7 @@ function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pen
       const session = sessions.get(targetRecord.sessionId)
       if (!session) throw new Error('session unavailable for evidence')
       return {
-        headCommit: headOf(targetRecord.worktreePath), issueState: 'OPEN', body: targetIntake.bodyExcerpt,
+        headCommit: await readHead(targetRecord.worktreePath), issueState: 'OPEN', body: targetIntake.bodyExcerpt,
         events: structuredClone(eventsOf(targetRecord.sessionId)), eventsReadable: true,
         nativeRunning: session.running === true, queueLength: 0, pendingInput: [...session.pendingInput],
       }
@@ -666,4 +668,26 @@ test('supervision recall detects a fresh native manual stop or read-only questio
   assert.equal(questioning.recordOf(7).manualGate, undefined)
   const qDoc = JSON.parse(fs.readFileSync(qFile, 'utf8'))
   assert.equal(qDoc.executions.find(item => item.id === questioning.recordOf(7).id).handoffRecall, undefined)
+})
+
+test('supervision checks changed commits without blocking the Host', async t => {
+  const h = makeHarness(t)
+  await h.capacityService.tick()
+  h.commit(7, 'advance before handoff')
+  h.settleLatest(7)
+  const sync = childProcess.execFileSync
+  const calls = []
+  try {
+    childProcess.execFileSync = (cmd, args, options) => {
+      if (cmd === 'git') calls.push(args.slice(2))
+      return sync(cmd, args, options)
+    }
+    syncBuiltinESMExports()
+    await h.supervision.scan('manual')
+  } finally {
+    childProcess.execFileSync = sync
+    syncBuiltinESMExports()
+  }
+  assert.deepEqual(calls, [])
+  assert.equal(h.recallRequests.length, 0)
 })

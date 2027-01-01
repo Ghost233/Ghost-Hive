@@ -2039,7 +2039,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     logger: svc('logger'),
   })
   const supervisionPaused = () => {
-    try { return !lifecycle.canAct() || capacity.capacityService?.settings?.()?.paused === true } catch { return true }
+    try { return !lifecycle.canAct() || capacity.capacityService?.isPaused?.() === true } catch { return true }
   }
   const diagnosis = createDiagnosisService({
     stateDir,
@@ -2420,7 +2420,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         }
         if (store === intakeStore) capacity.capacityService?.notifyIntakeMutation?.()
         reminders.scan()
-        supervision?.noteChange()
+        const changed = result?.record ?? result
+        supervision?.noteChange(store === executionStore ? changed?.issueKey : undefined)
         if (method === 'releaseSeat' && result?.released === true && result?.record?.id && autoReviewCoordinator) {
           const executionId = result.record.id
           autoReviewCoordinator.noteSettled(executionId)
@@ -3591,7 +3592,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       worktreeMode: args.worktreeMode ?? null,
       workKind: args.workKind ?? null,
       verificationTarget: args.verificationTarget ?? null,
-      canExpand: id => canActInSpace(id) && lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
+      canExpand: id => canActInSpace(id) && lifecycle.canAct() && !capacity.capacityService?.isPaused?.(),
     }, taken => handoffTakenIssue(taken, exec.signal))
   }
 
@@ -4588,7 +4589,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         for (const repair of synced) {
           const dispatched = await dispatchPostDeliveryRepair({
             repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), agents: svc('agents'), workingDirectory: svc('workingDirectory'), repairId: repair.id, signal: exec.signal,
-            intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.settings?.()?.paused === true,
+            intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.isPaused?.() === true,
             at: new Date().toISOString(), canAct: () => canActInSpace(space.id) ? { allowed: true } : { allowed: false, reason: 'space-not-active' },
           })
           repairResults.push({ repairId: repair.id, status: dispatched.repair.status, dispatched: dispatched.dispatched === true, queued: dispatched.queued === true, blocked: dispatched.blocked === true, deliveryId: dispatched.deliveryId ?? null, reason: dispatched.reason ?? null })
@@ -4789,7 +4790,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       return executeOwnerSplit({
-        canAct: id => canActInSpace(id) && !capacity.capacityService?.settings?.()?.paused,
+        canAct: id => canActInSpace(id) && !capacity.capacityService?.isPaused?.(),
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore,
@@ -4824,7 +4825,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return executeExecutorSplitIssue({
         workingDirectory: svc('workingDirectory'),
         ...input,
-        canAct: id => canActInSpace(id) && !capacity.capacityService?.settings?.()?.paused,
+        canAct: id => canActInSpace(id) && !capacity.capacityService?.isPaused?.(),
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, arrangementStore, workStore: workRecordStore,
@@ -4859,7 +4860,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         replacement: args.replacement,
         preservedOutcomes: args.preservedOutcomes,
         downstream: args.downstream,
-        canAct: id => canActInSpace(id) && !capacity.capacityService?.settings?.()?.paused,
+        canAct: id => canActInSpace(id) && !capacity.capacityService?.isPaused?.(),
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore,
@@ -4977,7 +4978,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         mode: args.mode ?? null,
         handover: args.handover ?? null,
         sessionController,
-        canAct: () => lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
+        canAct: () => lifecycle.canAct() && !capacity.capacityService?.isPaused?.(),
       })
     },
   }))
@@ -5107,7 +5108,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
             })
             const dispatched = await dispatchPostDeliveryRepair({
               repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), agents: svc('agents'), workingDirectory: svc('workingDirectory'), repairId: opened.repair.id, signal: exec.signal,
-              intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.settings?.()?.paused === true,
+              intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.isPaused?.() === true,
               at: new Date().toISOString(), canAct: () => canActInSpace(target.space.id) ? { allowed: true } : { allowed: false, reason: 'space-not-active' },
             })
             const repair = dispatched.repair
@@ -6513,7 +6514,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (current.status === 'failed' || current.status === 'cancelled' || current.manualGate?.active === true || current.autoResendBlocked === true || current.authorizationStop?.active === true) {
       return { allowed: false, paused: false, reason: 'executor-inactive' }
     }
-    if (capacity.capacityService?.settings?.()?.paused === true) return { allowed: false, paused: true, reason: 'capacity-paused' }
+    if (capacity.capacityService?.isPaused?.() === true) return { allowed: false, paused: true, reason: 'capacity-paused' }
     const intake = intakeStore.getTakeover({ repoKey: current.repoKey, number: current.number })
     if (!intake || intake.spaceId !== watch.spaceId) return { allowed: false, paused: false, reason: 'intake-missing' }
     if (intake.cancelled === true || intake.state === 'cancelled' || intake.scope?.state === 'cancelled') return { allowed: false, paused: false, reason: 'intake-cancelled' }
@@ -7195,7 +7196,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     sessions: svc('sessions'),
     sessionController: svc('sessionController'),
     canActInSpace,
-    isPaused: () => Boolean(capacity.capacityService?.settings?.()?.paused),
+    isPaused: () => Boolean(capacity.capacityService?.isPaused?.()),
     checkCapacity: typeof config?.checkParticipantCapacity === 'function' ? config.checkParticipantCapacity : null,
     intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, workStore: workRecordStore, participationStore, exclusiveResourceStore,
     capacityCheck: input => capacity.capacityService?.checkSessionSlot?.(input) ?? { allowed: true },
