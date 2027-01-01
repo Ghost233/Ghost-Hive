@@ -155,6 +155,22 @@ import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
 import { createKeyReportingService } from './lib/reporting/key-reporting.js'
+import {
+  IDLE_FALLBACK_MS,
+  createAdaptiveScheduler,
+  createTimerRegistry,
+  resolveKeyReportNext,
+  hasPendingDiagnosisWork,
+  resolveDiagnosisRecoveryNext,
+  resolveEventNotificationNext,
+  resolveReminderNext,
+  resolveReminderWaitNext,
+  resolvePeriodicReportNext,
+  resolveAutoReviewNext,
+  resolveCiFollowUpNext,
+  hasEnabledActiveRepoChecks,
+  resolveRepoCheckNext,
+} from './lib/event-timers.js'
 import { createSchedulingControl, openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller, resolveStandaloneBinding, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 import { installRoleSkills, installMaintenanceSkills } from './lib/skills/role-skills.js'
@@ -2015,27 +2031,57 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     ctx, stateDir, store, canReportDelivery, intakeStore, exchange, jointSource, managerHandoverStore, mainSettleStore, finalMergeStore, candidateStore, lifecycle, logger: svc('logger'),
   })
   const KEY_REPORT_TICK_MS = 15_000
-  let keyReportDebounce = null
+  const configuredIdleFallbackMs = Number(config?.idleFallbackMs ?? process.env.DSH_HIVE_IDLE_FALLBACK_MS)
+  const EVENT_IDLE_FALLBACK_MS = Number.isFinite(configuredIdleFallbackMs) && configuredIdleFallbackMs > 0 ? configuredIdleFallbackMs : IDLE_FALLBACK_MS
+  const eventTimers = createTimerRegistry()
+  const wrapNotifySync = (target, method, onDone) => {
+    if (!target || typeof target[method] !== 'function') return
+    const original = target[method].bind(target)
+    target[method] = (...args) => {
+      const result = original(...args)
+      try { onDone(result) } catch { /* notification observer must not break callers */ }
+      return result
+    }
+  }
+  const wrapNotifyAsync = (target, method, onDone) => {
+    if (!target || typeof target[method] !== 'function') return
+    const original = target[method].bind(target)
+    target[method] = async (...args) => {
+      const result = await original(...args)
+      try { onDone(result) } catch { /* notification observer must not break callers */ }
+      return result
+    }
+  }
+  const keyReportScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'keyReporting',
+    canAct: () => lifecycle.canAct(),
+    run: () => keyReporting.scan(),
+    resolveNext: () => resolveKeyReportNext({ keyReporting, activeMs: KEY_REPORT_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    debounceMs: 1_000,
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
   const scheduleKeyReportScan = () => {
-    if (keyReportDebounce !== null || !lifecycle.canAct()) return
-    keyReportDebounce = setTimeout(() => {
-      keyReportDebounce = null
-      keyReporting.scan().catch(() => {})
-    }, 1_000)
-    keyReportDebounce.unref?.()
+    if (!lifecycle.canAct()) return
+    keyReportScheduler.notify('assistant-message')
   }
   const onKeyReportSessionEvent = (_session, event) => {
     if (event?.type === 'assistant/message') scheduleKeyReportScan()
+    if (event?.type === 'turn/end' && lifecycle.canAct()) {
+      keyReportScheduler.notify('turn-end')
+      if (eventTimers.get('diagnosisRecovery')?.status().started) eventTimers.notify('diagnosisRecovery', 'turn-end')
+      eventTimers.notify('eventNotifications', 'turn-end')
+      eventTimers.notify('reminders', 'turn-end')
+      eventTimers.notify('periodicReports', 'turn-end')
+      eventTimers.notify('autoReview', 'turn-end')
+    }
   }
   ctx.on('session/event', onKeyReportSessionEvent)
-  const keyReportTimer = setInterval(() => { if (lifecycle.canAct()) keyReporting.scan().catch(() => {}) }, KEY_REPORT_TICK_MS)
-  keyReportTimer.unref?.()
-  const keyReportStartup = setTimeout(() => { if (lifecycle.canAct()) keyReporting.scan().catch(() => {}) }, 3_000)
+  keyReportScheduler.start()
+  const keyReportStartup = setTimeout(() => { if (lifecycle.canAct()) keyReportScheduler.runNow('startup').catch(() => {}) }, 3_000)
   keyReportStartup.unref?.()
   ctx.effect?.(() => () => {
-    clearInterval(keyReportTimer)
     clearTimeout(keyReportStartup)
-    if (keyReportDebounce !== null) clearTimeout(keyReportDebounce)
+    keyReportScheduler.dispose()
     if (typeof ctx.off === 'function') ctx.off('session/event', onKeyReportSessionEvent)
     keyReporting.dispose()
   }, 'ghost-hive: key reporting timers')
@@ -2093,14 +2139,41 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // #226 Independent diagnosis (Sol) recovery poll: unref'd and cancellable; each
   // sweep only verifies still-pending requests and re-offers unconsumed waits.
   const configuredDiagnosisRecoveryMs = Number(config?.diagnosisRecoveryMs ?? process.env.DSH_HIVE_DIAGNOSIS_RECOVERY_MS)
-  const DIAGNOSIS_RECOVERY_MS = Number.isFinite(configuredDiagnosisRecoveryMs) && configuredDiagnosisRecoveryMs > 0 ? configuredDiagnosisRecoveryMs : 10_000
-  const diagnosisRecoveryTimer = setInterval(() => {
-    if (!lifecycle.canAct()) return
-    diagnosis.recoverPending().catch(error => {
+  const hasExplicitDiagnosisRecoveryMs = Number.isFinite(configuredDiagnosisRecoveryMs) && configuredDiagnosisRecoveryMs > 0
+  const DIAGNOSIS_RECOVERY_MS = hasExplicitDiagnosisRecoveryMs ? configuredDiagnosisRecoveryMs : 10_000
+  const runDiagnosisRecoveryIfNeeded = () => {
+    if (!lifecycle.canAct() || !hasPendingDiagnosisWork({ diagnosis, executionStore })) return
+    return diagnosis.recoverPending().catch(error => {
       try { svc('logger')?.warn?.('dsh-ghost-hive diagnosis recovery timer: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
     })
-  }, DIAGNOSIS_RECOVERY_MS)
-  diagnosisRecoveryTimer.unref?.()
+  }
+  const diagnosisRecoveryScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'diagnosisRecovery',
+    canAct: () => lifecycle.canAct(),
+    run: () => runDiagnosisRecoveryIfNeeded(),
+    resolveNext: () => resolveDiagnosisRecoveryNext({ diagnosis, executionStore, activeMs: DIAGNOSIS_RECOVERY_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+    onError: error => { try { svc('logger')?.warn?.('dsh-ghost-hive diagnosis recovery timer: ' + (error?.stack ?? error)) } catch { /* logger optional */ } },
+  }))
+  let diagnosisRecoveryTimer = null
+  if (hasExplicitDiagnosisRecoveryMs) {
+    // Preserve explicit #226 configured interval contract when caller overrides cadence.
+    diagnosisRecoveryTimer = setInterval(() => {
+      if (!lifecycle.canAct()) return
+      diagnosis.recoverPending().catch(error => {
+        try { svc('logger')?.warn?.('dsh-ghost-hive diagnosis recovery timer: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
+      })
+    }, DIAGNOSIS_RECOVERY_MS)
+    diagnosisRecoveryTimer.unref?.()
+  } else {
+    wrapNotifyAsync(diagnosis, 'observeAnomaly', result => {
+      if (typeof result?.status === 'string' && result.status.includes('pending')) diagnosisRecoveryScheduler.notify('observe-anomaly')
+    })
+    wrapNotifyAsync(diagnosis, 'observeDeviation', result => {
+      if (typeof result?.status === 'string' && result.status.includes('pending')) diagnosisRecoveryScheduler.notify('observe-deviation')
+    })
+    diagnosisRecoveryScheduler.start()
+  }
   const readIssuePlanForManaged = async (space, intake) => {
     const repo = intake?.standalone
       ? resolveStandaloneBinding(space, intake, ctx.workspaceRegistry).repo
@@ -2174,34 +2247,102 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ agents: ctx.get('agents'), sessionController: ctx.get('sessionController') }),
   })
   const PERIODIC_TICK_MS = 30_000
-  const periodicTimer = setInterval(() => {
-    if (!lifecycle.canAct()) return
-    eventNotifications.retry().catch(() => {})
-    reminders.scan().catch(() => {})
-    void reminders.checkWaits()
-    periodicReports.tick().catch(() => {})
-    // Recovery of deferred first-candidate reviews is a controlled retry of
-    // queued work only; it never touches manual pool entries or wakes managers.
-    autoReviewCoordinator?.retryPending?.().catch(error => { try { svc('logger')?.warn?.('dsh-ghost-hive auto review retry: ' + String(error?.message ?? error)) } catch { /* logger optional */ } })
-    // #155: piggyback the existing periodic cadence; lifecycle/active-space
-    // gates are enforced inside backgroundTick, and CI observations need no model.
-    ciFollowUp.backgroundTick().catch(() => {})
-  }, PERIODIC_TICK_MS)
-  periodicTimer.unref?.()
+  const eventNotificationScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'eventNotifications',
+    canAct: () => lifecycle.canAct(),
+    run: () => eventNotifications.retry(),
+    resolveNext: () => resolveEventNotificationNext({ eventNotifications, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  const reminderScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'reminders',
+    canAct: () => lifecycle.canAct(),
+    run: () => reminders.scan(),
+    resolveNext: () => resolveReminderNext({ reminders, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  const reminderWaitScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'reminderWaits',
+    canAct: () => lifecycle.canAct(),
+    run: () => reminders.checkWaits(),
+    resolveNext: () => resolveReminderWaitNext({ reminders, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  const periodicReportScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'periodicReports',
+    canAct: () => lifecycle.canAct(),
+    run: () => periodicReports.tick(),
+    resolveNext: () => resolvePeriodicReportNext({ periodicReports, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  // Recovery of deferred first-candidate reviews is a controlled retry of
+  // queued work only; it never touches manual pool entries or wakes managers.
+  const autoReviewScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'autoReview',
+    canAct: () => lifecycle.canAct(),
+    run: () => autoReviewCoordinator?.retryPending?.(),
+    resolveNext: () => resolveAutoReviewNext({ reviewPool, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+    onError: error => { try { svc('logger')?.warn?.('dsh-ghost-hive auto review retry: ' + String(error?.message ?? error)) } catch { /* logger optional */ } },
+  }))
+  // #155: lifecycle/active-space gates are enforced inside backgroundTick, and
+  // CI observations need no model; only active watches keep the 30s cadence.
+  const ciFollowUpScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'ciFollowUp',
+    canAct: () => lifecycle.canAct(),
+    run: () => ciFollowUp.backgroundTick(),
+    resolveNext: () => resolveCiFollowUpNext({ ciFollowUp, store, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  wrapNotifySync(eventNotifications, 'saveRule', () => eventNotificationScheduler.notify('rule-saved'))
+  wrapNotifySync(eventNotifications, 'setRuleEnabled', () => eventNotificationScheduler.notify('rule-toggled'))
+  wrapNotifySync(eventNotifications, 'deleteRule', () => eventNotificationScheduler.reschedule())
+  wrapNotifySync(reminders, 'saveRule', () => reminderScheduler.reschedule())
+  wrapNotifySync(reminders, 'setRuleEnabled', () => reminderScheduler.reschedule())
+  wrapNotifySync(reminders, 'deleteRule', () => reminderScheduler.reschedule())
+  wrapNotifySync(periodicReports, 'configure', () => periodicReportScheduler.reschedule())
+  wrapNotifyAsync(ciFollowUp, 'trackPullRequest', result => { if (result?.registered) ciFollowUpScheduler.notify('ci-tracked') })
+  wrapNotifySync(ciFollowUp, 'registerCandidate', () => ciFollowUpScheduler.notify('ci-registered'))
+  eventNotificationScheduler.start()
+  reminderScheduler.start()
+  reminderWaitScheduler.start()
+  periodicReportScheduler.start()
+  autoReviewScheduler.start()
+  ciFollowUpScheduler.start()
   // #174 scheduled repository-description version checks. This is the plugin's
   // own unref'd poller, not an OS/cron task. Each tick only reads local config
   // and deterministic Git HEAD for already-initialized business repositories;
   // no model is called unless a version actually changed. Disabling the plugin
   // or stopping the Host clears the timer; persisted config and baselines remain.
   const configuredPollMs = Number(config?.repoCheckPollMs)
+  const hasExplicitRepoCheckPoll = (Number.isFinite(configuredPollMs) && configuredPollMs > 0) || typeof config?.repoCheckNow === 'function'
   const REPO_CHECK_POLL_MS = Number.isFinite(configuredPollMs) && configuredPollMs > 0 ? configuredPollMs : 60_000
-  const repoCheckTimer = setInterval(() => {
-    if (!lifecycle.canAct()) return
-    repoDescriptions.tickRepoChecks().catch(error => {
-      try { svc('logger')?.warn?.('dsh-ghost-hive repo description check tick: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
-    })
-  }, REPO_CHECK_POLL_MS)
-  repoCheckTimer.unref?.()
+  let lastRepoCheckResults = null
+  const runRepoChecksIfNeeded = () => {
+    if (!lifecycle.canAct() || !hasEnabledActiveRepoChecks({ store, repoDescriptions })) return
+    return repoDescriptions.tickRepoChecks()
+      .then(results => { lastRepoCheckResults = Array.isArray(results) ? results : lastRepoCheckResults; return results })
+      .catch(error => {
+        try { svc('logger')?.warn?.('dsh-ghost-hive repo description check tick: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
+      })
+  }
+  const repoCheckScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'repoChecks',
+    canAct: () => lifecycle.canAct(),
+    run: () => runRepoChecksIfNeeded(),
+    resolveNext: () => resolveRepoCheckNext({ store, repoDescriptions, lastResults: lastRepoCheckResults, activeMs: REPO_CHECK_POLL_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+    onError: error => { try { svc('logger')?.warn?.('dsh-ghost-hive repo description check tick: ' + (error?.stack ?? error)) } catch { /* logger optional */ } },
+  }))
+  let repoCheckTimer = null
+  wrapNotifySync(repoDescriptions, 'configureRepoChecks', () => { lastRepoCheckResults = null; if (!hasExplicitRepoCheckPoll) repoCheckScheduler.notify('repo-check-configured') })
+  if (hasExplicitRepoCheckPoll) {
+    // Preserve explicit short poll interval / injected fake clock used by deterministic tests.
+    repoCheckTimer = setInterval(() => { void runRepoChecksIfNeeded() }, REPO_CHECK_POLL_MS)
+    repoCheckTimer.unref?.()
+  } else {
+    repoCheckScheduler.start()
+  }
   // #103 per-repo discover-only notices: default OFF. The unref'd loop only
   // polls repos the user explicitly enabled; it never takes over or starts work.
   const discovery = createDiscoveryService({
@@ -2226,7 +2367,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     prFollowup: () => prFollowup,
     exec: execFileAsync, env: process.env, logger: svc('logger'),
     config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
-    onEvents: result => eventNotifications.consumeEvents(result),
+    onEvents: result => {
+      eventNotificationScheduler.notify('poll-events')
+      ciFollowUpScheduler.notify('poll-events')
+      return eventNotifications.consumeEvents(result)
+    },
   })
   managedPoll.start()
   // #211: the Host lifecycle itself resumes durable unfinished work records on
@@ -2444,6 +2589,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
             intakeStore.refreshManagerOrder(item => managerOrderPassed(item, { intakeStore, executionStore, reviewStore }))
             capacity.capacityService?.notifyIntakeMutation?.()
           }
+          autoReviewScheduler.notify('review-updated')
+          keyReportScheduler.notify('review-updated')
           return result
         }
         const target = result?.record ?? result
@@ -2455,6 +2602,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           capacity.capacityService?.invalidateIssue?.(target.repoKey, target.number, { spaceId: target.spaceId, reason: 'execution-mutation' })
         }
         reminders.scan()
+        reminderScheduler.reschedule()
+        keyReportScheduler.notify('store-mutation')
+        if (!hasExplicitDiagnosisRecoveryMs) diagnosisRecoveryScheduler.notify('store-mutation')
         supervision?.noteChange(target?.issueKey ?? target?.key)
         if (method === 'releaseSeat' && result?.released === true && result?.record?.id && autoReviewCoordinator) {
           const executionId = result.record.id
@@ -2462,6 +2612,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
             .then(outcome => {
               if (outcome && ['queued', 'replaced'].includes(outcome.status)) {
                 try { svc('logger')?.info?.(`dsh-ghost-hive: auto review ${outcome.status} for ${outcome.issueKey} candidate ${outcome.candidateCommit ?? outcome.candidate?.commit ?? ''}`) } catch { /* logger optional */ }
+                autoReviewScheduler.notify('candidate-queued')
               }
             })
             .catch(error => { try { svc('logger')?.warn?.('dsh-ghost-hive auto review arrival: ' + String(error?.message ?? error)) } catch { /* logger optional */ } })
@@ -2509,7 +2660,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(retentionTimer); if (repoCheckTimer !== null) clearInterval(repoCheckTimer); if (diagnosisRecoveryTimer !== null) clearInterval(diagnosisRecoveryTimer); eventTimers.disposeAll(); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -2788,7 +2939,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
     get autoReviewCoordinator() { return autoReviewCoordinator },
-    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, coalesce, suggestions, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep },
+    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, coalesce, suggestions, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep }, eventTimers,
     hiveDiagnostics: diagnosticsService,
     managerHandover, managerHandoverStore, ownerHandover, ownerHandoverStore,
     get managerHandoverStartup() { return managerHandoverStartup },
@@ -7723,5 +7874,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   queueMicrotask(() => reconcileScheduling().catch(error => {
     svc('logger')?.warn?.('Hive 启动核对未完成，管理保持暂停：' + error.message)
   }))
-  return Object.assign(capacity, { periodicReports, keyReporting, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
+  return Object.assign(capacity, { periodicReports, keyReporting, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement, eventTimers })
 }
