@@ -131,8 +131,16 @@ export async function assertStandaloneScene({ space, intake, execution = null, w
     exec, env, repoPath: binding.repo.workspacePath, remoteName: binding.remoteName, repo: binding.repo,
     repoCommonDir: null, worktreePath: worktreePathOf(execution),
   })
-  if (checked.worktree) assertRegisteredBranch(execution, env)
+  if (checked.worktree) await assertRegisteredBranchAsync(exec, execution, env)
   return { ok: true, spaceId: space.id, workspaceId: binding.repo.workspaceId, repoKey: intake.repoKey, ownerId: binding.meta.ownerId, ...checked }
+}
+
+async function assertRegisteredBranchAsync(exec, execution, env) {
+  if (!execution?.branch) return
+  const branch = await gitAsync(exec, execution.worktreePath, ['symbolic-ref', '--quiet', 'HEAD'], env)
+  if (!branch.ok || branch.stdout !== 'refs/heads/' + execution.branch) {
+    fail('STANDALONE_WORKTREE_MISMATCH', '独立单工作树当前分支与登记分支不一致，拒绝恢复或续做。')
+  }
 }
 
 function gitSync(cwd, args, env) {

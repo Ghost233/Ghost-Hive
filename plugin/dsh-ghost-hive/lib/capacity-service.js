@@ -7,7 +7,8 @@
 // capacity entry started THIS run are subscribed, so nothing is woken on
 // init/restart. When the native barrier provably releases a held seat, exactly one
 // waiting order is backfilled.
-import { execFileSync } from 'node:child_process'
+import { readHead, readCommitProgress } from './async-git.js'
+import { createPrecheckCache, precheckKeyOf, DEFAULT_PRECHECK_RECONCILE_MS } from './precheck-cache.js'
 import { reconcileIssueExecution, recoverIssueExecution } from './recovery.js'
 import { listedDirectory, dispatchIssueExecution, executionGate, syncExecution, readSessionEvents, summarizeTurns, summarizeDelivery } from './execution.js'
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
@@ -26,7 +27,7 @@ import { hasUsableCompletedDelivery, recheckCompletedDependents, resumePendingEx
 import { createReviewAutoFix } from './review/auto-fix.js'
 import { createPostDeliveryRepairBackfill } from './integration/post-delivery-repair.js'
 import { createReviewAutoRereview } from './review/auto-rereview.js'
-import { planHandoffRecall, recallDelivered, recallBlocked, recallResolved, shouldResolveRecallState, HANDOFF_RECALL_KIND } from './supervision/handoff.js'
+import { planHandoffRecall, readHandoffProgress, recallDelivered, recallBlocked, recallResolved, shouldResolveRecallState, HANDOFF_RECALL_KIND } from './supervision/handoff.js'
 import { evaluateIssuePlanContinuation, isPlanWaitConditionChanged, mergePlanContinuationReceipt, PLAN_WAIT_KIND } from './supervision/plan-continuation.js'
 import { ExclusiveResourceError, RESOURCE_WAIT_KIND, hasParticipantResourceHold, hasUnknownResourceWakeReceipt, normalizeResourceId, normalizeResourceIds } from './exclusive-resources.js'
 import { reconcileExclusiveResourceHolds } from './exclusive-resource-recovery.js'
@@ -37,7 +38,7 @@ import { confirmationHoldOfRecord } from './coordinate.js'
 import { verifyStartAuthorization, reissueBatchStartAuthorization } from './batch-authorization.js'
 import { createInFlightAuthorizationStop, authorizationStopBlocks } from './start/in-flight-stop.js'
 import { createMessageChannel } from './messages/channel.js'
-import { resolveStandaloneBinding, assertStandaloneScene, assertStandaloneSceneSync } from './standalone/scene.js'
+import { resolveStandaloneBinding, assertStandaloneScene } from './standalone/scene.js'
 import { assertTargetMatches, isNoWorktreeExecution, normalizeVerificationTarget, resolveNoWorktreeWorkspace } from './no-worktree.js'
 import { verifyCandidateStateForRecovery } from './candidate-artifact.js'
 import { nativeWorkQueue } from './reuse/executor-reuse.js'
@@ -399,14 +400,184 @@ export function createCapacityService(ctx, deps, config = {}) {
   // wait (skip) instead of falling back to stale snapshots that could mask a
   // closed/changed issue. The prompt only ever goes back to the ORIGINAL session;
   // an unrecoverable original session is never replaced here (that is #27).
-  function headCommitOf(worktreePath) {
-    if (typeof worktreePath !== 'string' || worktreePath === '') return null
+  const resumeScreenEvidenceOf = typeof config.capacityResumeScreenEvidence === 'function' ? config.capacityResumeScreenEvidence : () => null
+  let capacityBackfillRef = null
+  let disposed = false
+  let precheckTickScheduled = false
+  let activeTickCount = 0
+  const isPausedFlag = () => Boolean(settings?.paused?.() || capacityBackfillRef?.paused)
+  function baselineHeadOf(record) {
+    const storedHead = typeof record?.resume?.headCommit === 'string' && record.resume.headCommit !== '' ? record.resume.headCommit : null
+    if (storedHead) return storedHead
+    return typeof record?.baseCommit === 'string' && record.baseCommit !== '' ? record.baseCommit : null
+  }
+  function standaloneBindingMeta(intakeRecord) {
+    if (!intakeRecord?.standalone) return null
     try {
-      const head = execFileSync('git', ['-C', worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-      return head === '' ? null : head
+      const space = resolveSpaceOption(intakeRecord)
+      const binding = resolveStandaloneBinding(space, intakeRecord, getSvc('workspaceRegistry'))
+      return {
+        ok: true,
+        repoPath: binding.repo.workspacePath ?? null,
+        remoteName: binding.remoteName ?? null,
+        remoteHost: binding.repo.remote?.host ?? null,
+        remoteOwner: binding.repo.remote?.owner ?? null,
+        remoteRepo: binding.repo.remote?.repo ?? null,
+        workspaceId: binding.repo.workspaceId ?? null,
+        ownerId: binding.meta.ownerId ?? null,
+        ownerSessionId: binding.meta.ownerSessionId ?? null,
+      }
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error).slice(0, 300) }
+    }
+  }
+  function precheckItemFor(intakeRecord, executionRecord, entry = null) {
+    if (!intakeRecord || !executionRecord) return null
+    const spaceId = intakeRecord.spaceId ?? executionRecord.spaceId ?? null
+    const repoKey = intakeRecord.repoKey ?? executionRecord.repoKey ?? null
+    const number = intakeRecord.number ?? executionRecord.number
+    if (!repoKey || !Number.isSafeInteger(number)) return null
+    const review = reviewOfIssue(repoKey, number)
+    const delivery = latestDeliveredRound(executionRecord)
+    const baselineHead = baselineHeadOf(executionRecord)
+    const binding = standaloneBindingMeta(intakeRecord)
+    const fingerprint = JSON.stringify({
+      spaceId,
+      repoKey,
+      number,
+      executionId: executionRecord.id ?? null,
+      sessionId: executionRecord.sessionId ?? null,
+      worktreePath: executionRecord.worktreePath ?? null,
+      branch: executionRecord.branch ?? null,
+      deliveryId: delivery?.id ?? null,
+      baseCommit: executionRecord.baseCommit ?? null,
+      resumeHead: executionRecord.resume?.headCommit ?? null,
+      reviewId: review?.id ?? null,
+      reviewStatus: review?.status ?? null,
+      reviewCommit: review?.currentCandidate?.commit ?? null,
+      recallStatus: executionRecord.handoffRecall?.status ?? null,
+      recallDeliveryId: executionRecord.handoffRecall?.deliveryId ?? null,
+      recallHead: executionRecord.handoffRecall?.headCommit ?? null,
+      standalone: Boolean(intakeRecord.standalone),
+      binding,
+    })
+    return {
+      spaceId,
+      repoKey,
+      number,
+      entry: entry ?? { key: repoKey + '#' + number, issueKey: repoKey + '#' + number, spaceId, spaceName: intakeRecord.spaceName ?? null, repoKey, number, title: intakeRecord.title ?? null },
+      intake: intakeRecord,
+      execution: executionRecord,
+      review,
+      worktreePath: executionRecord.worktreePath ?? null,
+      baselineHead,
+      fingerprint,
+    }
+  }
+  function isPrecheckEligible(intakeRecord, executionRecord) {
+    if (!intakeRecord?.repoKey || !Number.isSafeInteger(intakeRecord.number)) return false
+    if (intakeRecord.issueState === 'CLOSED' || intakeRecord.scope?.state === 'cancelled' || isSummaryIntake(intakeRecord)) return false
+    if (intakeRecord.hold?.active === true || intakeRecord.queue?.hold) return false
+    if (!recordSpaceActive(intakeRecord.spaceId)) return false
+    if (!executionRecord || executionRecord.autoResendBlocked === true) return false
+    if (recordHasUnknownDelivery(executionRecord)) return false
+    return releasesSeat(executionRecord) || Boolean(intakeRecord.standalone)
+  }
+  function listPrecheckItems() {
+    let intakes = []
+    try { intakes = intakeStore.listTakeovers() } catch { return [] }
+    const items = []
+    for (const intakeRecord of intakes) {
+      if (!intakeRecord?.repoKey || !Number.isSafeInteger(intakeRecord.number)) continue
+      const executionRecord = executionStore.getByIssue(intakeRecord.repoKey, intakeRecord.number)
+      if (!isPrecheckEligible(intakeRecord, executionRecord)) continue
+      const item = precheckItemFor(intakeRecord, executionRecord)
+      if (item) items.push(item)
+    }
+    return items
+  }
+  function lookupPrecheckItem(repoKey, number, spaceId = null, { requireEligible = true } = {}) {
+    let intakes = []
+    try { intakes = intakeStore.listTakeovers() } catch { return null }
+    const intakeRecord = intakes.find(item => item && item.repoKey === repoKey && item.number === number
+      && (spaceId === null || spaceId === undefined || spaceId === '' || (item.spaceId ?? null) === spaceId)) ?? null
+    if (!intakeRecord) return null
+    const executionRecord = executionStore.getByIssue(repoKey, number)
+    if (!executionRecord) return null
+    if (requireEligible && !isPrecheckEligible(intakeRecord, executionRecord)) return null
+    return precheckItemFor(intakeRecord, executionRecord)
+  }
+  function readInjectedScreenEvidence(entry, intakeRecord, executionRecord) {
+    try {
+      const value = resumeScreenEvidenceOf(entry, intakeRecord, executionRecord)
+      if (!value || typeof value !== 'object' || typeof value.then === 'function') return null
+      return value
     } catch { return null }
   }
-  const resumeScreenEvidenceOf = typeof config.capacityResumeScreenEvidence === 'function' ? config.capacityResumeScreenEvidence : () => null
+  async function loadPrecheckItem(item) {
+    let standalone = null
+    if (item.intake?.standalone) {
+      try {
+        const space = resolveSpaceOption(item.intake)
+        await assertStandaloneScene({ space, intake: item.intake, execution: item.execution, workspaceRegistry: getSvc('workspaceRegistry'), env: process.env })
+        standalone = { ok: true, code: null, error: null }
+      } catch (error) {
+        standalone = { ok: false, code: error?.code ?? 'STANDALONE_SCENE_INVALID', error: String(error?.message ?? error).slice(0, 300) }
+      }
+    }
+    const injected = readInjectedScreenEvidence(item.entry, item.intake, item.execution)
+    const headCommit = injected && 'headCommit' in injected
+      ? (typeof injected.headCommit === 'string' && injected.headCommit !== '' ? injected.headCommit : null)
+      : await readHead(item.worktreePath)
+    const commitProgress = injected && typeof injected.commitProgress === 'string'
+      ? injected.commitProgress
+      : await readCommitProgress({ worktreePath: item.worktreePath, from: item.baselineHead, to: headCommit })
+    const needsSeparateHandoff = Boolean(item.execution?.handoffRecall || item.review?.status === 'in-review' || item.review?.status === 'fix-requested')
+    const handoffProgress = needsSeparateHandoff
+      ? await readHandoffProgress(item.execution, item.review, headCommit)
+      : { from: item.baselineHead, to: headCommit, progress: commitProgress }
+    return {
+      headCommit,
+      commitProgress,
+      progressFrom: item.baselineHead,
+      progressTo: headCommit,
+      handoffProgress,
+      standalone,
+    }
+  }
+  function schedulePrecheckTick() {
+    if (disposed || precheckTickScheduled || activeTickCount > 0 || !gateOpen() || isPausedFlag()) return
+    precheckTickScheduled = true
+    queueMicrotask(() => {
+      precheckTickScheduled = false
+      if (disposed || activeTickCount > 0 || !gateOpen() || isPausedFlag()) return
+      runTick()
+    })
+  }
+  const reconcileIntervalMs = Number.isFinite(config.precheckReconcileMs)
+    ? config.precheckReconcileMs
+    : DEFAULT_PRECHECK_RECONCILE_MS
+  const precheckCache = createPrecheckCache({
+    load: loadPrecheckItem,
+    listItems: listPrecheckItems,
+    lookupItem: lookupPrecheckItem,
+    isPaused: isPausedFlag,
+    canRun: () => !disposed && gateOpen(),
+    onChange: () => { schedulePrecheckTick() },
+    reconcileIntervalMs,
+  })
+  async function precheckCandidates({ onlyDirty = true, force = false } = {}) {
+    if (disposed || !gateOpen() || isPausedFlag()) return []
+    const items = listPrecheckItems()
+    if (items.length === 0) return []
+    return precheckCache.ensureAll(items, { onlyDirty: force ? false : onlyDirty, force })
+  }
+  async function precheckIssue(executionRecord, intakeRecord, { force = true } = {}) {
+    if (disposed || !gateOpen() || isPausedFlag()) return null
+    const item = precheckItemFor(intakeRecord, executionRecord)
+    if (!item) return null
+    return precheckCache.ensure(item, { force })
+  }
   // M4 #155: current-candidate CI evidence is derived from the durable CI
   // ledger, never from caller-supplied flags on the queue entry.
   const ciEvidenceOf = typeof config.capacityCiEvidence === 'function' ? config.capacityCiEvidence : null
@@ -447,7 +618,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     .find(delivery => delivery?.status === 'observed' || delivery?.status === 'accepted') ?? null
 
 
-  function trackPlanWait(record, intakeRecord, issuePlan, { readOnly = false } = {}) {
+  function trackPlanWait(record, intakeRecord, issuePlan, { readOnly = false, headCommit = undefined } = {}) {
     if (!record?.id || typeof executionStore.update !== 'function') return record
     if (record.safeWait && record.safeWait.kind !== PLAN_WAIT_KIND && !record.safeWait.consumedAt) return record
     const commit = mutate => readOnly
@@ -467,8 +638,11 @@ export function createCapacityService(ctx, deps, config = {}) {
     const settledRound = round?.endKind === 'completed' && record.seats?.at(-1)?.status === 'released'
     if (!settledRound) return record
     const participation = activeParticipationOf(record.issueKey)
+    const resolvedHead = headCommit !== undefined
+      ? headCommit
+      : (precheckCache.get(precheckItemFor(intakeRecord, record))?.headCommit ?? null)
     const evaluation = evaluateIssuePlanContinuation({
-      issuePlan, record, intake: effective, evidence: { headCommit: headCommitOf(record.worktreePath), ...(participation ? { participation } : {}) },
+      issuePlan, record, intake: effective, evidence: { headCommit: resolvedHead, ...(participation ? { participation } : {}) },
     })
     if (!evaluation.handled) return record
     const nowIso = new Date().toISOString()
@@ -605,20 +779,47 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (isSummaryIntake(intakeRecord)) {
       return { action: 'skip', state: 'summary-only', reason: '工单已转为纯汇总，不再唤醒原执行者' }
     }
+    const precheckItem = precheckItemFor(intakeRecord, executionRecord, entry)
+    const cached = precheckItem ? precheckCache.get(precheckItem) : null
     if (intakeRecord?.standalone) {
-      // Synchronous pre-screen: reserve nothing unless the business workspace,
-      // bound remote and registered worktree still verify for this standalone issue.
+      // Pure synchronous static binding check (zero Git); actual Git scene verification
+      // runs asynchronously in precheckCache and again fresh inside dispatchDefault.
       try {
         const space = resolveSpaceOption(intakeRecord)
-        assertStandaloneSceneSync({ space, intake: intakeRecord, execution: executionRecord, workspaceRegistry: getSvc('workspaceRegistry'), env: process.env })
+        resolveStandaloneBinding(space, intakeRecord, getSvc('workspaceRegistry'))
       } catch (error) {
         return { action: 'skip', state: 'standalone-scene-invalid', reason: String(error?.message ?? error).slice(0, 300) }
       }
+      if (!cached || !cached.standalone) {
+        return { action: 'skip', state: 'standalone-scene-pending', reason: '独立单现场正在异步核实，待校验完成后参与调度' }
+      }
+      if (cached.standalone.ok !== true) {
+        return { action: 'skip', state: 'standalone-scene-invalid', reason: cached.standalone.error ?? '独立单现场校验未通过' }
+      }
     }
+    const injected = readInjectedScreenEvidence(entry, intakeRecord, executionRecord)
+    if (!injected && !cached) {
+      return { action: 'skip', state: 'precheck-pending', reason: '候选提交与现场证据正在异步预检，待校验完成后参与调度' }
+    }
+    const head = injected && 'headCommit' in injected
+      ? (typeof injected.headCommit === 'string' && injected.headCommit !== '' ? injected.headCommit : null)
+      : (cached?.headCommit ?? null)
+    const matchedCommitProgress = injected && typeof injected.commitProgress === 'string'
+      ? injected.commitProgress
+      : (cached && precheckItem && cached.progressFrom === precheckItem.baselineHead && cached.progressTo === head
+        ? cached.commitProgress
+        : 'unknown')
+    const matchedHandoffProgress = injected && 'handoffProgress' in injected
+      ? injected.handoffProgress
+      : (cached && cached.handoffProgress && cached.progressTo === head
+        ? cached.handoffProgress
+        : null)
     const evidence = {
-      ...(resumeScreenEvidenceOf(entry, intakeRecord, executionRecord) ?? { headCommit: headCommitOf(executionRecord.worktreePath) }),
+      ...(injected ?? { headCommit: head }),
+      headCommit: head,
+      commitProgress: matchedCommitProgress,
+      handoffProgress: matchedHandoffProgress,
     }
-    const head = headCommitOf(executionRecord.worktreePath)
     const ci = ciEvidenceFor(intakeRecord, executionRecord, head)
     if (ci) evidence.ci = ci
     const followup = followUpEvidenceFor(intakeRecord, executionRecord, head, ci)
@@ -627,7 +828,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (issuePlan) evidence.issuePlan = issuePlan
     let record = trackDependencyWait(executionRecord, effectiveIntake, { readOnly: readOnly === true })
     if (issuePlan && issuePlan.status !== 'none') {
-      record = trackPlanWait(record, effectiveIntake, issuePlan, { readOnly: readOnly === true })
+      record = trackPlanWait(record, effectiveIntake, issuePlan, { readOnly: readOnly === true, headCommit: head })
     }
     const review = reviewOfIssue(intakeRecord.repoKey, intakeRecord.number)
     const base = planProgress(record, effectiveIntake, evidence, review)
@@ -668,7 +869,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   async function defaultResumeEvidence(space, intake, record) {
-    const evidence = { headCommit: headCommitOf(record.worktreePath) }
+    const evidence = { headCommit: await readHead(record.worktreePath) }
     const n = nativeServices()
     if (!record.sessionId || !n.sessionController || typeof n.sessionController.state !== 'function') {
       throw new Error('原生会话状态不可读，续做等待')
@@ -869,6 +1070,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       ? intakeStore.getActiveConfirmationSkip({ spaceId: intake.spaceId, issueKey: `${intake.repoKey}#${intake.number}` })
       : null
     let checkedHead, checkedEvent, checkedReview
+    let dispatchSceneToken = null
     const recall = resume?.kind === HANDOFF_RECALL_KIND || entry?.resumePlan?.kind === HANDOFF_RECALL_KIND
     if (resume) {
       let record = executionStore.getByIssue(intake.repoKey, intake.number)
@@ -879,7 +1081,16 @@ export function createCapacityService(ctx, deps, config = {}) {
         if (recall) resolveRecallMarker(record.id, 'revoked-or-held')
         throw skipResume('revoked-or-held', '工单已暂缓或范围已撤销：' + String(intake.queue.hold))
       }
-      if (intake?.standalone) space = await assertStandaloneResumeScene(intake, record)
+      if (intake?.standalone) {
+        space = await assertStandaloneResumeScene(intake, record)
+        const sceneKey = precheckKeyOf({ spaceId: intake.spaceId ?? record.spaceId, repoKey: intake.repoKey, number: intake.number })
+        dispatchSceneToken = {
+          key: sceneKey,
+          version: precheckCache.versionOf(sceneKey),
+          worktreePath: record.worktreePath ?? null,
+          branch: record.branch ?? null,
+        }
+      }
       await assertOriginalSessionRecoverable(record, intake)
       // T22 最终复核：投递前用最新原生日志重算人工门。门闩（人工停止/连续
       // 只读提问）在准备期间落下时取消本轮续做；读取受阻同样等待，绝不凭
@@ -914,8 +1125,9 @@ export function createCapacityService(ctx, deps, config = {}) {
         if (isGithubUnavailable(error)) await recordOfflineEpisode({ intake, error })
         throw skipResume('evidence-unreadable', '复核证据读取受阻，不知道则等待：' + String(error?.message ?? error).slice(0, 200))
       }
+      const freshWorktreeHead = await readHead(record.worktreePath)
       if ((ciEvidenceOf || followUpEvidenceOf) && evidence && typeof evidence === 'object') {
-        const freshHead = headCommitOf(record.worktreePath) ?? evidence.headCommit ?? null
+        const freshHead = freshWorktreeHead ?? evidence.headCommit ?? null
         const ci = ciEvidenceFor(intake, record, freshHead)
         if (ci) evidence = { ...evidence, ci }
         const followup = followUpEvidenceFor(intake, record, freshHead, ci)
@@ -969,8 +1181,14 @@ export function createCapacityService(ctx, deps, config = {}) {
       }
       if (evidence?.issuePlan && evidence.issuePlan.status !== 'none') {
         if (!gateOpen() || disposed || settings?.paused()) throw skipResume('hive-disabled', '复核期间管理已暂停，取消本轮续做')
-        record = trackPlanWait(record, resumeIntake, evidence.issuePlan, { readOnly: false })
+        record = trackPlanWait(record, resumeIntake, evidence.issuePlan, { readOnly: false, headCommit: checkedHead ?? freshWorktreeHead ?? null })
       }
+      // Force fresh async commit ancestry & handoff progress before any dispatch decision.
+      const freshCommitProgress = typeof evidence?.commitProgress === 'string'
+        ? evidence.commitProgress
+        : await readCommitProgress({ worktreePath: record.worktreePath, from: baselineHeadOf(record), to: checkedHead ?? null })
+      const freshHandoffProgress = await readHandoffProgress(record, freshReview, checkedHead ?? null)
+      evidence = { ...evidence, commitProgress: freshCommitProgress, handoffProgress: freshHandoffProgress }
       const baseDecision = planProgress(record, resumeIntake, evidence, freshReview)
       if (recall) {
         const recallDecision = planHandoffRecall({ record, intake: resumeIntake, review: freshReview, evidence })
@@ -993,7 +1211,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         deliveryId = decision.deliveryId
         instruction = decision.instruction
       } else {
-        if (!freshReview && waitingForFirstReview(record, headCommitOf(record.worktreePath), baseDecision)) {
+        if (!freshReview && waitingForFirstReview(record, checkedHead ?? freshWorktreeHead ?? await readHead(record.worktreePath), baseDecision)) {
           throw skipResume('review-pending', '当前候选正在核验或等候首审，取消普通续做')
         }
         if (freshReview && (freshReview.status === 'in-review' || freshReview.status === 'fix-requested')) {
@@ -1039,13 +1257,25 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (gate?.active === true) return { proceed: false, reason: '人工门闩在复核期间落下：' + (gate.reason ?? 'stopped'), evidence: { manualGate: gate } }
       const openUserTurn = turns.find(turn => turn.endKind === null && turn.kind === 'user' && turn.userSeq !== null && !turn.hive)
       if (openUserTurn) return { proceed: false, reason: '实时人工回合进行中，不抢占', evidence: { openTurnSeq: openUserTurn.seq } }
+      const preCheckIntake = freshIntakeOf(intake)
+      if (preCheckIntake?.standalone) {
+        try {
+          await assertStandaloneScene({ space: resolveSpaceOption(preCheckIntake), intake: preCheckIntake, execution: freshRecord, workspaceRegistry: getSvc('workspaceRegistry'), env: process.env })
+        } catch (error) {
+          return { proceed: false, reason: '独立单现场在投递前复核失败：' + String(error?.message ?? error).slice(0, 200) }
+        }
+      }
+      const freshHeadBeforePrompt = await readHead(freshRecord.worktreePath)
+      // Re-read intake, execution record, review and gates AFTER the async Git awaits above.
       const current = freshIntakeOf(intake)
+      const latestRecord = executionStore.getById?.(freshRecord.id) ?? freshRecord
       const review = reviewOfIssue(intake.repoKey, intake.number)
       if (!current || current.id !== intake.id || startStopReason(current) || current.startIntent?.revoked || current.queue?.ready === false
-        || authorizationStopBlocks(freshRecord) || freshRecord.registeredWait?.active || freshRecord.safeWait?.active === true
-        || !gateOpen() || pausedSpaceReason(intake.spaceId)
+        || authorizationStopBlocks(latestRecord) || latestRecord.registeredWait?.active || latestRecord.safeWait?.active === true
+        || latestRecord.manualGate?.active === true || latestRecord.sessionId !== freshRecord.sessionId
+        || !gateOpen() || disposed || settings?.paused() || pausedSpaceReason(intake.spaceId)
         || events.at(-1)?.seq !== checkedEvent || summarizeTurns(events).open
-        || (checkedHead && headCommitOf(freshRecord.worktreePath) !== checkedHead)
+        || (checkedHead && freshHeadBeforePrompt !== checkedHead)
         || review?.id !== checkedReview?.id || review?.status !== checkedReview?.status
         || review?.currentCandidate?.commit !== checkedReview?.currentCandidate?.commit) {
         return { proceed: false, reason: '复核期间工单、会话或候选已变化，取消本轮续做' }
@@ -1058,7 +1288,7 @@ export function createCapacityService(ctx, deps, config = {}) {
           return { proceed: false, reason: '资源分配或工单授权已变化，取消本轮续做' }
         }
       }
-      if (!recall && deps.pendingFirstReview && waitingForFirstReview(freshRecord, headCommitOf(freshRecord.worktreePath), decision)) {
+      if (!recall && deps.pendingFirstReview && waitingForFirstReview(freshRecord, freshHeadBeforePrompt, decision)) {
         return { proceed: false, reason: '当前候选已进入独立首审，取消普通续做' }
       }
       // CI waits are checked after the native log read (another await crossed):
@@ -1066,7 +1296,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       // this round without consuming its wake identity. Waiting items remain
       // queued and are never dispatched merely because capacity became free.
       if (resume && decision?.ci?.state === 'investigate') {
-        const head = headCommitOf(freshRecord.worktreePath)
+        const head = freshHeadBeforePrompt
         const freshCi = head && ciEvidenceFor(intake, freshRecord, head)
         if (!freshCi || freshCi.state !== 'investigate' || freshCi.wakeKey !== decision.ci.wakeKey) {
           return {
@@ -1078,7 +1308,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
       }
       if (resume && decision?.followup?.state === 'ready') {
-        const freshHead = headCommitOf(freshRecord.worktreePath)
+        const freshHead = freshHeadBeforePrompt
         const freshCi = ciEvidenceFor(intake, freshRecord, freshHead)
         const freshFollowUp = followUpEvidenceFor(intake, freshRecord, freshHead, freshCi)
         if (!freshHead || !freshFollowUp || freshFollowUp.state !== 'ready'
@@ -1207,8 +1437,12 @@ export function createCapacityService(ctx, deps, config = {}) {
         const execution = executionStore.getByIssue(intake.repoKey, intake.number)
         const noWt = isNoWorktreeExecution(execution)
         if (!current?.standalone || (!noWt && (!execution?.branch || !execution.worktreePath)) || !gateOpen() || disposed || settings?.paused()) return false
+        if (dispatchSceneToken) {
+          if ((execution?.worktreePath ?? null) !== dispatchSceneToken.worktreePath || (execution?.branch ?? null) !== dispatchSceneToken.branch) return false
+          if (precheckCache.versionOf(dispatchSceneToken.key) !== dispatchSceneToken.version) return false
+        }
         try {
-          assertStandaloneSceneSync({ space: resolveSpaceOption(current), intake: current, execution, workspaceRegistry: getSvc('workspaceRegistry') })
+          resolveStandaloneBinding(resolveSpaceOption(current), current, getSvc('workspaceRegistry'))
           return true
         } catch { return false }
       } : stillAllowed,
@@ -1401,6 +1635,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     isSessionWaiting,
     isExcludedSession,
     isParticipantHeld,
+    precheck: () => precheckCandidates({ onlyDirty: true }),
     authorizationOf: startAuthorization ? (record => startAuthorization.peek(record)) : null,
     // #161: summary tickets never execute; owner-sequenced/fresh work may wait
     // behind real results or a repo rework backlog without touching resume seats.
@@ -1422,7 +1657,11 @@ export function createCapacityService(ctx, deps, config = {}) {
           }
         },
   }) : null
-  if (!capacityBackfill) return { capacityBackfill: null, capacityService: null }
+  if (!capacityBackfill) {
+    precheckCache.dispose()
+    return { capacityBackfill: null, capacityService: null }
+  }
+  capacityBackfillRef = capacityBackfill
 
   if (settings) capacityBackfill.setCapacity(settings.configuredCapacity())
   const reviewPool = config.reviewPool ?? deps?.reviewPool ?? null
@@ -1484,7 +1723,6 @@ export function createCapacityService(ctx, deps, config = {}) {
   })
   let listenerInstalled = false
   let syncing = false
-  let disposed = false
   let startupPromise = null
   let startRefreshInFlight = null
   let authorizationNudgeTimer = null
@@ -1550,6 +1788,18 @@ export function createCapacityService(ctx, deps, config = {}) {
     noteStarted(pending)
     if (!settings?.paused() && !capacityBackfill.paused && gateOpen() && !disposed) {
       dispatchFollowup.processSkipped(summary.skipped)
+      const needsPrecheck = (summary.skipped ?? [])
+        .filter(item => item && (item.reason === 'precheck-pending' || item.reason === 'standalone-scene-pending'))
+        .map(item => {
+          const key = typeof item.key === 'string' ? item.key : ''
+          const hash = key.lastIndexOf('#')
+          if (hash <= 0) return null
+          const repoKey = key.slice(0, hash)
+          const number = Number(key.slice(hash + 1))
+          return Number.isSafeInteger(number) ? lookupPrecheckItem(repoKey, number, item.spaceId ?? null) : null
+        })
+        .filter(Boolean)
+      if (needsPrecheck.length > 0) precheckCache.schedule(needsPrecheck, { onlyDirty: true })
     }
     if (startAuthorization && summary.skipped?.some(item => item.reason === 'authorization-pending' && item.detail === 'not-evaluated')) {
       // Warm decisions for a new candidate/source/policy revision outside the
@@ -1725,6 +1975,17 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (released && intakeStore?.getTakeover?.({ repoKey, number: issueNumber })?.scope?.state !== 'cancelled' && hasUsableCompletedDelivery(executionStore.getByIssue(repoKey, issueNumber))) {
       await recheckDependents([`${repoKey}#${issueNumber}`])
     }
+    {
+      const latestExec = executionStore.getByIssue(repoKey, issueNumber)
+      const latestIntake = intakeStore.listTakeovers().find(item => item.spaceId === latestExec?.spaceId && item.repoKey === latestExec?.repoKey && item.number === latestExec?.number)
+      if (latestExec && latestIntake) {
+        precheckCache.invalidateIssue(repoKey, issueNumber, { spaceId: latestExec.spaceId, reason: 'settle-transition', refresh: false })
+        await precheckIssue(latestExec, latestIntake, { force: true })
+      }
+    }
+    if (activeTickCount > 0) {
+      return { released, lifted, deferred: true, granted: [], occupied: null, results: [] }
+    }
     if (startAuthorization && gateOpen() && !disposed && !settings?.paused()) await preflightStartAuthorization()
     // #135: a queued review fix has priority for the newly freed seat and is
     // sent at most once; only afterward does new-issue backfill see free seats.
@@ -1753,7 +2014,8 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (!snapshot || !gateOpen() || disposed || settings?.paused() || !recordSpaceActive(record.spaceId)) return snapshot
     const latest = executionStore.getById(record.id)
     if (latest && snapshot.status !== 'none') {
-      trackPlanWait(latest, intake, snapshot, { readOnly: false })
+      const freshHead = await readHead(latest.worktreePath)
+      trackPlanWait(latest, intake, snapshot, { readOnly: false, headCommit: freshHead })
     }
     return snapshot
   }
@@ -2021,7 +2283,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     const isNoWt = isNoWorktreeExecution(record)
     const initialNoWt = isNoWt ? verifyNoWorktreeContext(record, intake) : null
     if (isNoWt && !initialNoWt) return
-    const head = isNoWt ? null : headCommitOf(record.worktreePath)
+    const head = isNoWt ? null : await readHead(record.worktreePath)
     const allowed = () => {
       const current = executionStore.getById(record.id)
       const fresh = freshIntakeOf(record)
@@ -2048,11 +2310,12 @@ export function createCapacityService(ctx, deps, config = {}) {
           && liveNoWt.authKind === initialNoWt.authKind
           && liveNoWt.planId === initialNoWt.planId)
       }
-      return Boolean(head && headCommitOf(current.worktreePath) === head)
+      return Boolean(head && current.worktreePath === record.worktreePath)
     }
     if (!allowed()) return
     const issue = await readResumeIssue(resolveSpaceOption(intake), intake, record)
     if (issue.state !== 'OPEN' || issue.bodyExcerpt !== intake.bodyExcerpt || !allowed()) return
+    if (!isNoWt && await readHead(executionStore.getById(record.id)?.worktreePath) !== head) return
     const remaining = parseAcceptanceItems(issue.bodyExcerpt).filter(item => !item.done)
     if (!remaining.length) return
     await recoverIssueExecution({
@@ -2489,6 +2752,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   }
 
   async function runResourceBackfill() {
+    await precheckCandidates({ onlyDirty: true })
     const result = grantEligibleResourceWaiters()
     let participantWakes = []
     let wake = null
@@ -2554,6 +2818,21 @@ export function createCapacityService(ctx, deps, config = {}) {
 
   const capacityService = {
     backfill: capacityBackfill,
+    isPaused() {
+      return isPausedFlag()
+    },
+    invalidateIssue(repoKey, issueNumber, opts) {
+      return precheckCache.invalidateIssue(repoKey, issueNumber, opts)
+    },
+    invalidateSpace(spaceId, opts) {
+      return precheckCache.invalidateSpace(spaceId, opts)
+    },
+    invalidateAll(opts) {
+      return precheckCache.invalidateAll(opts)
+    },
+    precheckCandidates(opts) {
+      return precheckCandidates(opts)
+    },
     onRepositoryReady(spaceId, repoKey) {
       if (disposed || !gateOpen() || settings?.paused() || capacityBackfill.paused) return
       for (const record of intakeStore.listTakeovers()) {
@@ -2616,6 +2895,7 @@ export function createCapacityService(ctx, deps, config = {}) {
           if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
           if (!settings?.paused?.()) await continueExpansions()
           if (disposed) return { skipped: [{ reason: 'disposed' }], results: [] }
+          await precheckCandidates({ onlyDirty: true })
           const resBackfill = grantEligibleResourceWaiters()
           const { pending, ...summary } = runTick()
           await wakePendingResourceParticipants(resBackfill.granted)
@@ -2691,28 +2971,34 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (active()) return capacityService.tick()
     },
     async tick() {
-      // Only yield for an already-recorded stop; ordinary authorization ticks keep
-      // their original synchronous reservation order.
-      if (stopController && stopController.status().some(stop => stop.stopped !== true)) {
-        try { await stopController.requestStops() } catch { /* never claim a stop without receipts */ }
+      activeTickCount += 1
+      try {
+        // Only yield for an already-recorded stop; ordinary authorization ticks keep
+        // their original synchronous reservation order.
+        if (stopController && stopController.status().some(stop => stop.stopped !== true)) {
+          try { await stopController.requestStops() } catch { /* never claim a stop without receipts */ }
+        }
+        if (gateOpen() && !disposed && !settings?.paused()) await recoverHeldExecutions()
+        if (gateOpen() && !disposed && !settings?.paused() && exclusiveResourceStore) await reconcileHeldResources({ backfill: false })
+        if (gateOpen() && !disposed && !settings?.paused?.()) await continueExpansions()
+        // Explicit tick is also the post-restart recovery entry: persisted usable
+        // completions re-check only their planned dependents before backfill.
+        if (gateOpen() && !disposed && !settings?.paused()) await recheckDependents()
+        if (gateOpen() && !disposed && !settings?.paused() && readIssuePlanOf) await refreshPlanSnapshots()
+        if (startAuthorization) await preflightStartAuthorization()
+        await drainReviewQueue()
+        await precheckCandidates({ onlyDirty: true })
+        const resBackfill = grantEligibleResourceWaiters()
+        const { pending, ...summary } = runTick()
+        await wakePendingResourceParticipants(resBackfill.granted)
+        const results = await Promise.all(pending)
+        // A fast-released round can schedule a revision refresh from noteStarted;
+        // let it quiesce so a caller's following tick sees settled decisions.
+        await settleAuthorizationRefresh()
+        return { ...summary, results }
+      } finally {
+        activeTickCount -= 1
       }
-      if (gateOpen() && !disposed && !settings?.paused()) await recoverHeldExecutions()
-      if (gateOpen() && !disposed && !settings?.paused() && exclusiveResourceStore) await reconcileHeldResources({ backfill: false })
-      if (gateOpen() && !disposed && !settings?.paused?.()) await continueExpansions()
-      // Explicit tick is also the post-restart recovery entry: persisted usable
-      // completions re-check only their planned dependents before backfill.
-      if (gateOpen() && !disposed && !settings?.paused()) await recheckDependents()
-      if (gateOpen() && !disposed && !settings?.paused() && readIssuePlanOf) await refreshPlanSnapshots()
-      if (startAuthorization) await preflightStartAuthorization()
-      await drainReviewQueue()
-      const resBackfill = grantEligibleResourceWaiters()
-      const { pending, ...summary } = runTick()
-      await wakePendingResourceParticipants(resBackfill.granted)
-      const results = await Promise.all(pending)
-      // A fast-released round can schedule a revision refresh from noteStarted;
-      // let it quiesce so a caller's following tick sees settled decisions.
-      await settleAuthorizationRefresh()
-      return { ...summary, results }
     },
     /** #209: targeted answer continuation; never grants an unrelated waiting ticket. */
     async continueAnswer(decisionId) {
@@ -2727,9 +3013,14 @@ export function createCapacityService(ctx, deps, config = {}) {
       return { ...summary, results, handled: true }
     },
     /** Called by the real store mutation hooks after a committed intake write. */
-    notifyIntakeMutation() {
+    notifyIntakeMutation(target = null) {
       if (disposed || !gateOpen() || expansionRunning) return
       if (intakeStore.listTakeovers().some(record => record?.plan?.expansionCheckpoint?.phase === 'running')) return
+      if (target?.repoKey && Number.isSafeInteger(target.number)) {
+        precheckCache.invalidateIssue(target.repoKey, target.number, { spaceId: target.spaceId ?? null, reason: 'intake-mutation', refresh: false })
+      } else {
+        precheckCache.invalidateAll({ refresh: false })
+      }
       queueMicrotask(() => {
         if (disposed || !gateOpen()) return
         if (settings?.paused?.()) return
@@ -2779,6 +3070,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!settings.paused() && after > before) {
         await drainReviewQueue()
         if (startAuthorization) await preflightStartAuthorization()
+        await precheckCandidates({ onlyDirty: true })
         const resBackfill = grantEligibleResourceWaiters()
         const { pending, ...summary } = runTick()
         await wakePendingResourceParticipants(resBackfill.granted)
@@ -2796,6 +3088,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       if (!settings.paused() && after > before) {
         await drainReviewQueue()
         if (startAuthorization) await preflightStartAuthorization()
+        await precheckCandidates({ onlyDirty: true })
         const resBackfill = grantEligibleResourceWaiters()
         const { pending, ...summary } = runTick()
         await wakePendingResourceParticipants(resBackfill.granted)
@@ -2844,6 +3137,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       // Resume backfills immediately, but only up to the configured limit:
       // planCapacity grants nothing while occupancy is at or above the cap.
       if (startAuthorization) await preflightStartAuthorization()
+      await precheckCandidates({ force: true })
       const resBackfill = grantEligibleResourceWaiters()
       const { pending, ...summary } = runTick()
       await wakePendingResourceParticipants(resBackfill.granted)
@@ -2993,6 +3287,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       authorizationNudgeTimer = null
       if (authorizationStopTimer !== null) clearTimeout(authorizationStopTimer)
       authorizationStopTimer = null
+      precheckCache.dispose()
       dispatchFollowup.dispose()
       dispatchFailureMeta.clear()
       if (ownsMessageChannel) messageChannel.dispose?.()
