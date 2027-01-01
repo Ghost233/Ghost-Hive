@@ -4,6 +4,8 @@ import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnap
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { readHead } from './lib/async-git.js'
+import { createGitEvents } from './lib/git-events.js'
+import { createBoardEventHub } from './lib/board-events.js'
 import { promisify } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createHiveCatalog } from './lib/tool-catalog.js'
@@ -1043,6 +1045,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     timeoutMs: config?.startAuthorizationTimeoutMs,
   })
   const capacity = { capacityBackfill: null, capacityService: null }
+  const boardEvents = createBoardEventHub()
+  ctx.effect?.(() => () => boardEvents.dispose(), 'ghost-hive: board notifications')
   // Single host callback for confirmed participant reports (live and offline backfill):
   // wakes capacity backfill once when a formal participant seat is freed, then forwards
   // to any configured observer without double-notifying.
@@ -1255,6 +1259,25 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     return Boolean(space && spaceLifecycleOf(space) === 'active')
   }
   const canActInSpace = spaceId => lifecycle.canAct() && activeSpace(spaceId)
+  const gitEvents = createGitEvents(({ repoKey, number, spaceId }) => {
+    if (!canActInSpace(spaceId)) return
+    capacity.capacityService?.invalidateIssue?.(repoKey, number, { spaceId, reason: 'git-change' })
+  })
+  ctx.effect?.(() => () => gitEvents.dispose(), 'ghost-hive: Git changes')
+  function trackExecution(record) {
+    if (!record?.issueKey) return
+    const intake = intakeStore.getTakeover({ repoKey: record.repoKey, number: record.number, key: record.issueKey })
+    if (!canActInSpace(record.spaceId) || !intake || intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled') {
+      gitEvents.forget(record.issueKey)
+      return
+    }
+    void gitEvents.track(record)
+  }
+  function refreshTracking(spaceId) {
+    for (const record of executionStore.list()) {
+      if (!spaceId || record.spaceId === spaceId) trackExecution(record)
+    }
+  }
   const currentManagerSessionId = space => {
     if (!space) return null
     if (typeof space.managerSessionId === 'string' && space.managerSessionId.trim() !== '') return space.managerSessionId.trim()
@@ -1841,11 +1864,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     return prs.map(({ number, state, headSha }) => ({ number, state, headSha }))
   }
   const currentSettings = () => settingsDigest({ store, intakeStore, executionStore })
-  const suspendScheduling = cancelResume => lifecycle.captureBaseline({
-    cancelResume, headCommit: readHead, remoteBaseline: remoteTrackingOf,
-    inFlight: describeInFlight({ executionStore, intakeStore }),
-    settings: currentSettings(),
-  })
+  const suspendScheduling = cancelResume => {
+    const captured = lifecycle.captureBaseline({
+      cancelResume, headCommit: readHead, remoteBaseline: remoteTrackingOf,
+      inFlight: describeInFlight({ executionStore, intakeStore }),
+      settings: currentSettings(),
+    })
+    gitEvents.clear()
+    boardEvents.notify('pause')
+    return captured
+  }
   const schedulingQueue = () => {
     return partitionReadyQueue(collectReadyQueue(intakeStore.listTakeovers(), {
       ...readyQueueSources(store, intakeStore),
@@ -1909,6 +1937,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     return results
   }
   const afterSchedulingResume = async recoveredResults => {
+    refreshTracking()
+    boardEvents.notify('resume')
     const generation = lifecycle.snapshot().generation
     const current = () => lifecycle.canAct() && lifecycle.snapshot().generation === generation
     try {
@@ -2405,19 +2435,27 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const original = store[method].bind(store)
       store[method] = (...args) => {
         const result = original(...args)
+        boardEvents.notify(method)
         if (!lifecycle.canAct()) return result
         if (store === reviewStore) {
           const review = result?.record ?? result
+          if (review?.repoKey) capacity.capacityService?.invalidateIssue?.(review.repoKey, review.number, { spaceId: review.spaceId, reason: 'review-mutation' })
           if (review?.status === 'passed' && intakeStore.listTakeovers().some(item => item.queue?.after === `${review.repoKey}#${review.number}`)) {
             intakeStore.refreshManagerOrder(item => managerOrderPassed(item, { intakeStore, executionStore, reviewStore }))
             capacity.capacityService?.notifyIntakeMutation?.()
           }
           return result
         }
-        if (store === intakeStore) capacity.capacityService?.notifyIntakeMutation?.()
+        const target = result?.record ?? result
+        if (store === intakeStore) {
+          capacity.capacityService?.notifyIntakeMutation?.(target)
+          if (target?.repoKey && target.number) trackExecution(executionStore.getByIssue(target.repoKey, target.number))
+        } else if (store === executionStore && target?.repoKey) {
+          trackExecution(target)
+          capacity.capacityService?.invalidateIssue?.(target.repoKey, target.number, { spaceId: target.spaceId, reason: 'execution-mutation' })
+        }
         reminders.scan()
-        const changed = result?.record ?? result
-        supervision?.noteChange(store === executionStore ? changed?.issueKey : undefined)
+        supervision?.noteChange(target?.issueKey ?? target?.key)
         if (method === 'releaseSeat' && result?.released === true && result?.record?.id && autoReviewCoordinator) {
           const executionId = result.record.id
           autoReviewCoordinator.noteSettled(executionId)
@@ -2435,6 +2473,32 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope', 'backfillManagerStandalone', 'bindStandaloneOwner', 'recordStandaloneOwnerHandoff'])
   hookStoreMutations(reviewStore, ['submitRound', 'clearReverification'])
   hookStoreMutations(executionStore, ['acquireSeat', 'releaseSeat', 'update'])
+  // Publish only successful writes. Reading the board must never refresh itself.
+  function notifyWrites(source, methods, after) {
+    for (const method of methods) {
+      if (typeof source?.[method] !== 'function') continue
+      const original = source[method].bind(source)
+      source[method] = (...args) => {
+        const result = original(...args)
+        boardEvents.notify(method)
+        after?.(args[0], result)
+        return result
+      }
+    }
+  }
+  notifyWrites(store, ['setSpaceLifecycle', 'removeSpace', 'updateRepository', 'bindWorkspace', 'enableMultiRepo'], ({ spaceId }) => {
+    if (!spaceId || !lifecycle.canAct()) return
+    refreshTracking(spaceId)
+    capacity.capacityService?.invalidateSpace?.(spaceId, { reason: 'space-mutation' })
+  })
+  notifyWrites(store, ['createSpace', 'setManagerSession', 'updateSpace', 'setOwnerSession', 'updateOwnerSettings'])
+  notifyWrites(workRecordStore, ['save', 'remove'])
+  notifyWrites(participationStore, ['saveIssue'])
+  notifyWrites(exclusiveResourceStore, ['request', 'release', 'hold', 'unhold', 'recordRecovery', 'reclaim'])
+  notifyWrites(executionPrStore, ['register', 'update', 'remove'])
+  notifyWrites(reviewStore, ['start', 'recordFixAttempt', 'markReverification'])
+  notifyWrites(adjudicationStore, ['start', 'submitConclusion'])
+  notifyWrites(intakeStore, ['cancelIssue'], ({ repoKey, number }) => gitEvents.forget(repoKey + '#' + number))
   const startupScan = setTimeout(() => {
     if (!lifecycle.canAct()) return
     eventNotifications.retry().catch(() => {})
@@ -2508,6 +2572,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     answerContinuation.setCapacityService?.(capacity.capacityService)
     if (remoteService) remoteService.capacityService = capacity.capacityService
     const service = capacity.capacityService
+    if (lifecycle.canAct()) refreshTracking()
     if (service && typeof service.recoverOnStartup === 'function') {
       // Actual plugin registration is the only automatic restart trigger. It is
       // one-shot and obeys the lifecycle gate, space pause, manual-stop and scope
@@ -2686,7 +2751,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
 
   remoteService = registerHiveRemote(ctx, {
-    scheduling: { status: scheduling.status, change: scheduling.change },
+    boardEvents,
+    scheduling: { status: scheduling.status, change: async (...args) => {
+      const result = await scheduling.change(...args)
+      boardEvents.notify('scheduling')
+      return result
+    } },
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore, worktreeStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions, answerContinuation, lifecycleGate: lifecycle,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },
