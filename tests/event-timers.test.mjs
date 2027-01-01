@@ -396,6 +396,7 @@ test('plugin apply() replaces 10s/15s/30s/60s periodic intervals with event-driv
   assert.equal(intervalCalls.includes(10_000), false, 'default diagnosis recovery no longer polls on 10s setInterval')
   assert.equal(intervalCalls.includes(15_000), false, 'key reporting no longer polls on 15s setInterval')
   assert.equal(intervalCalls.includes(30_000), false, 'periodic tasks no longer poll on 30s setInterval')
+  assert.equal(intervalCalls.includes(60_000), false, 'idle local tasks do not poll every minute')
   const entry = getHostEntry('dsh-ghost-hive')
   assert.ok(entry?.eventTimers, 'exposes eventTimers registry status for diagnostics/verification')
   const snapshot = entry.eventTimers.status()

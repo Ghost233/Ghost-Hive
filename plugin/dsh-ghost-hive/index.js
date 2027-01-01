@@ -106,7 +106,7 @@ import { createSupervisionSessionService } from './lib/supervision-session.js'
 import { createDiagnosisService, resolveDiagnosisConfig } from './lib/diagnosis.js'
 import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
 import { createPeriodicReportService, normalizeIntervalMinutes, matchPeriodicInstruction, filterStatusForCaller } from './lib/periodic-report.js'
-import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, matchDiscoveryModeInstruction, startDiscoveryLoop } from './lib/discover/index.js'
+import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, matchDiscoveryModeInstruction } from './lib/discover/index.js'
 import { parseIssueReference, parseWorkReference, readCurrentTurnUserText, readGitHubIssue, readIssueCloseEvents, createGitHubIssue, closeGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
 import { classifyClose, deriveLedgerCloseReceipt } from './lib/external-change.js'
 import { openInboxReadStore } from './lib/inbox-reads.js'
@@ -121,7 +121,7 @@ import { executeResearchDelivery, verifiedReportReceipt } from './lib/research-d
 import { isNoWorktreeExecution, resolveNoWorktreeWorkspace, verificationKindLabel } from './lib/no-worktree.js'
 import { reuseSummaryLine } from './lib/verification-reuse.js'
 import { originalDeliveryOriginal, parseDeliveryRequirements, combinedDeliveryLevel } from './lib/delivery-requirements.js'
-import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore, executeReadIssuePlan, executeSyncIssuePlan, renderIssuePlanResult, readIssuePlan, executeExecutorSplitIssue, renderExecutorSplitResult, executeReplaceSplitIssue, renderReplaceSplitResult } from './lib/work-record/index.js'
+import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, isRecoverableRecord, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore, executeReadIssuePlan, executeSyncIssuePlan, renderIssuePlanResult, readIssuePlan, executeExecutorSplitIssue, renderExecutorSplitResult, executeReplaceSplitIssue, renderReplaceSplitResult } from './lib/work-record/index.js'
 import { openParticipationStore, assignPlanParticipants, reportParticipantResult, managePlanParticipant, inspectPlanParticipation, reconcileConfirmedParticipantReports, renderParticipationResult } from './lib/participation.js'
 import { openExclusiveResourceStore, hasParticipantResourceHold, normalizeResourceId, normalizeResourceIds, redactExclusiveResourceResult } from './lib/exclusive-resources.js'
 import { evaluatePreMergeReadiness, evaluatePlanSyncReadiness, evaluateReceiptReadiness, evaluateStageReadiness, outstandingReceiptTargets, buildDeliveryReadiness, renderDeliveryReadiness } from './lib/work-record/delivery-readiness.js'
@@ -1956,6 +1956,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     refreshTracking()
     boardEvents.notify('resume')
     eventTimers.rescheduleAll()
+    if (automationStartup) automationLoop.notify('resume', { delayMs: config?.automationStartupDelayMs ?? 3_000 })
     const generation = lifecycle.snapshot().generation
     const current = () => lifecycle.canAct() && lifecycle.snapshot().generation === generation
     try {
@@ -2357,7 +2358,17 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)),
   })
   const configuredDiscoveryMs = Number(process.env.DSH_HIVE_DISCOVERY_INTERVAL_MS)
-  const discoveryLoop = startDiscoveryLoop(discovery, { intervalMs: Number.isFinite(configuredDiscoveryMs) && configuredDiscoveryMs > 0 ? configuredDiscoveryMs : 60_000 })
+  const discoveryLoop = eventTimers.register(createAdaptiveScheduler({
+    name: 'discovery', canAct: () => lifecycle.canAct(), run: () => discovery.tick(),
+    resolveNext: () => {
+      const { spaces, notices } = discovery.status()
+      const enabled = Object.entries(spaces).some(([id, space]) => activeSpace(id) && Object.values(space.repos ?? {}).some(repo => repo.enabled))
+      if (!enabled && !notices.some(row => ['pending', 'sending'].includes(row.status))) return null
+      return { mode: 'active', delayMs: configuredDiscoveryMs > 0 ? configuredDiscoveryMs : 60_000 }
+    }, fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  wrapNotifyAsync(discovery, 'configure', () => discoveryLoop.reschedule())
+  discoveryLoop.start()
   // #137: read-only background poll of already-taken-over issues. It runs while the
   // Web page is closed, persists cursors/changes, never needs a model and never
   // grants start/approval/requirement-change authority from external text.
@@ -2370,6 +2381,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
     onEvents: result => {
       boardEvents.notify('poll-events')
+      if (!automationStartup) eventTimers.notify('automation', 'poll-events')
       eventNotificationScheduler.notify('poll-events')
       ciFollowUpScheduler.notify('poll-events')
       return eventNotifications.consumeEvents(result)
@@ -2380,7 +2392,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // startup and on a slow unref'd timer. No Web page or model turn is involved;
   // each run is single-flight and capped by the same trusted policy/threshold.
   const workRecordRecovery = createWorkRecordRecoveryService({
-    intervalMs: config?.workRecordRecoveryIntervalMs ?? 60_000,
+    intervalMs: config?.workRecordRecoveryIntervalMs ?? 0,
     startupDelayMs: config?.workRecordRecoveryStartupDelayMs ?? 0,
     logger: svc('logger'),
     run: ({ signal } = {}) => recoverWorkRecordsAutomatically({
@@ -2398,14 +2410,41 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       exec: execFileAsync, env: process.env,
     }).then(afterWorkRecords),
   })
-  if (config?.workRecordAutoRecovery !== false) workRecordRecovery.start()
+  if (config?.workRecordAutoRecovery !== false) {
+    workRecordRecovery.start()
+    if (config?.workRecordRecoveryIntervalMs == null) {
+      const recovery = eventTimers.register(createAdaptiveScheduler({
+        name: 'workRecords', canAct: () => lifecycle.canAct(), run: () => workRecordRecovery.trigger(),
+        resolveNext: () => workRecordStore.list().some(isRecoverableRecord)
+          ? { mode: 'active', delayMs: 60_000 } : null,
+        fallbackMs: EVENT_IDLE_FALLBACK_MS,
+      }))
+      wrapNotifySync(workRecordStore, 'save', record => {
+        if (isRecoverableRecord(record) && !workRecordRecovery.running) recovery.notify('pending-write', { delayMs: 60_000 })
+      })
+      recovery.start()
+    }
+  }
   // #156 event automation catches up missed source changes and verifies persisted
   // delivery receipts on restart without lifting user/space/Hive stop boundaries.
   const automation = createAutomationService({
     ctx, store, pollStore, executionStore, intakeStore, lifecycle, stateDir,
     refreshSource: () => managedPoll.tick(), config, logger: svc('logger'),
   })
-  automation.start()
+  let automationStartup = true
+  const automationLoop = eventTimers.register(createAdaptiveScheduler({
+    name: 'automation', canAct: () => lifecycle.canAct(),
+    startupDelayMs: config?.automationStartupDelayMs ?? 3_000,
+    run: () => {
+      const refreshSource = automationStartup && automation.listRules().length > 0
+      automationStartup = false
+      return automation.catchUp({ refreshSource })
+    },
+    resolveNext: () => automation.listDeliveries({ status: ['pending', 'registered', 'sending', 'needs-verification'] }).length
+      ? { mode: 'active', delayMs: config?.automationIntervalMs || 60_000 } : null,
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  automationLoop.start()
   // Reads enforce the 30-day horizon. Startup must not prune persisted history.
   const sweep = () => {
     try {
@@ -2663,7 +2702,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(retentionTimer); if (repoCheckTimer !== null) clearInterval(repoCheckTimer); if (diagnosisRecoveryTimer !== null) clearInterval(diagnosisRecoveryTimer); eventTimers.disposeAll(); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(retentionTimer); if (repoCheckTimer !== null) clearInterval(repoCheckTimer); if (diagnosisRecoveryTimer !== null) clearInterval(diagnosisRecoveryTimer); eventTimers.disposeAll(); repoDescriptions.dispose(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
