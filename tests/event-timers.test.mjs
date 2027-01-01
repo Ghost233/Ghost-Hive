@@ -399,6 +399,13 @@ test('plugin apply() replaces 10s/15s/30s/60s periodic intervals with event-driv
   assert.equal(intervalCalls.includes(60_000), false, 'idle local tasks do not poll every minute')
   const entry = getHostEntry('dsh-ghost-hive')
   assert.ok(entry?.eventTimers, 'exposes eventTimers registry status for diagnostics/verification')
+  const subscription = entry.hiveRemote.boardEventsStream(AbortSignal.timeout(3000))[Symbol.asyncIterator]()
+  assert.equal((await subscription.next()).value.type, 'ready')
+  entry.store.createSpace({ name: 'notification fixture' })
+  const notification = await subscription.next()
+  assert.equal(notification.value?.type, 'changed')
+  assert.doesNotMatch(JSON.stringify(notification.value), /notification fixture/)
+  await subscription.return()
   const snapshot = entry.eventTimers.status()
   for (const key of ['keyReporting', 'diagnosisRecovery', 'eventNotifications', 'reminders', 'reminderWaits', 'periodicReports', 'autoReview', 'ciFollowUp', 'repoChecks']) {
     assert.ok(snapshot[key], `missing scheduler ${key}`)
