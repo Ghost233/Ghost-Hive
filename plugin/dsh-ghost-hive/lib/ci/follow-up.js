@@ -7,6 +7,7 @@
 // successes and duplicate observations can never wake an executor.
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
+import { readHead } from '../async-git.js'
 import { repoIdentityOf, requiredChecksFromProtection } from './github.js'
 
 export class CiFollowUpError extends Error {
@@ -161,6 +162,7 @@ export function createCiFollowUpService(options = {}) {
           return head === '' ? null : head
         } catch { return null }
       }
+  const readHeadAsync = options.headCommitOf ?? readHead
   const readProtection = typeof options.readProtection === 'function' ? options.readProtection : null
   const canAct = typeof options.canAct === 'function' ? options.canAct : () => true
   const spaceLifecycle = typeof options.spaceLifecycle === 'function' ? options.spaceLifecycle : () => 'active'
@@ -180,6 +182,7 @@ export function createCiFollowUpService(options = {}) {
     } catch { return null }
   }
   function resolveCurrentHead(record, explicitHead) {
+    if (explicitHead === null) return null
     if (typeof explicitHead === 'string' && explicitHead.trim() !== '') return explicitHead.trim().toLowerCase()
     return record?.worktreePath ? readHeadCommit(record.worktreePath) : null
   }
@@ -291,7 +294,7 @@ export function createCiFollowUpService(options = {}) {
 
   // Purist observation: an observation for a superseded candidate or unrelated
   // check never touches current waits and never wakes an executor.
-  function observe(input) {
+  function observe(input, checkedHead) {
     const issueKey = issueKeyOf(input?.repoKey, input?.number)
     const observed = normalizeObservedChecks(input?.checks ?? [])
     const watch = store.get(issueKey)
@@ -306,7 +309,7 @@ export function createCiFollowUpService(options = {}) {
       return { ignored: true, reason: 'stale-candidate', updated: [], needsModel: false, watch: structuredClone(watch) }
     }
     const executionRecord = executionStore?.getByIssue(input.repoKey, input.number) ?? null
-    const stale = staleInfoOf(watch, executionRecord, null)
+    const stale = staleInfoOf(watch, executionRecord, checkedHead)
     if (stale.stale) {
       const next = store.update(issueKey, draft => {
         draft.history.push({ kind: 'ignored-stale', at, reason: stale.reason, candidateSha: draft.candidateSha, currentHead: stale.currentHead, latestPrCandidateSha: stale.latestPrCandidateSha, checks: observed.map(item => ({ name: item.name, status: item.status })) })
@@ -362,7 +365,7 @@ export function createCiFollowUpService(options = {}) {
     // same unified scheduler tick; its own stable delivery key deduplicates.
     let followUpTick = false
     if (onObserved) {
-      try { followUpTick = onObserved({ repoKey: input.repoKey, number: input.number, needsModel, activeWaits: activeWaitsOf(next).map(wait => wait.checkName) }) === true } catch { followUpTick = false }
+      try { followUpTick = onObserved({ repoKey: input.repoKey, number: input.number, currentHead: stale.currentHead, needsModel, activeWaits: activeWaitsOf(next).map(wait => wait.checkName) }) === true } catch { followUpTick = false }
     }
     // Queue/tick scheduling is model-free. The scheduler decides capacity; this
     // service never prompts a session itself.
@@ -389,7 +392,11 @@ export function createCiFollowUpService(options = {}) {
       store.update(issueKey, draft => { draft.history.push({ kind: 'read-failed', at: now(), error: String(error?.message ?? error).slice(0, 300) }); trimHistory(draft) })
       return { ignored: false, error: String(error?.message ?? error), updated: [], needsModel: false }
     }
-    return observe({ repoKey: input.repoKey, number: input.number, prNumber: watch.prNumber, candidateSha: watch.candidateSha, checks })
+    const record = executionStore?.getByIssue(input.repoKey, input.number)
+    const head = record?.worktreePath ? await readHeadAsync(record.worktreePath) : null
+    const current = executionStore?.getByIssue(input.repoKey, input.number)
+    if (current?.worktreePath !== record?.worktreePath || current?.id !== record?.id) return { ignored: true, reason: 'execution-changed', updated: [] }
+    return observe({ repoKey: input.repoKey, number: input.number, prNumber: watch.prNumber, candidateSha: watch.candidateSha, checks }, head)
   }
 
   // Deterministic evidence handed to the existing resume planner/dispatcher.
@@ -561,7 +568,7 @@ export function createCiFollowUpService(options = {}) {
   }
 
   // Progress queries read persisted observations only, never trigger CI or expose the account route.
-  function progressFor(intake) {
+  async function progressFor(intake) {
     if (!intake?.spaceId) return null
     const { repoKey, number, spaceId } = intake
     const watch = store.get(issueKeyOf(repoKey, number))
@@ -569,7 +576,7 @@ export function createCiFollowUpService(options = {}) {
     const { candidateSha, prNumber } = watch
     const record = executionStore?.getByIssue(repoKey, number)
     if (record && record.spaceId !== spaceId) return null
-    const head = readHeadCommit(record?.worktreePath ?? watch.repoPath)
+    const head = await readHeadAsync(record?.worktreePath ?? watch.repoPath)
     if (!head) return { candidateSha, prNumber, state: 'unverified' }
     if (staleInfoOf(watch, record, head).stale) return { candidateSha, prNumber, state: 'stale' }
     const checks = watch.requiredChecks.map(name => {

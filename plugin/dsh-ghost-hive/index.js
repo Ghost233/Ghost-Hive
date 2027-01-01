@@ -1082,7 +1082,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const space = store.getSpace(spaceId)
       return space ? spaceLifecycleOf(space) : 'missing'
     },
-    ciEvidence: (repoKey, number, record) => ciFollowUp.evidenceFor(repoKey, number, record),
+    ciEvidence: (repoKey, number, record, currentHead) => ciFollowUp.evidenceFor(repoKey, number, record, { currentHead }),
     refreshCi: async ({ repoKey, number }) => {
       const observation = await ciFollowUp.refresh({ repoKey, number })
       await ciFollowUp.flush()
@@ -1250,7 +1250,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     // #171: current-candidate waits completing early may advance an active
     // executor follow-up once through the same unified scheduler tick.
-    onObserved: ({ repoKey, number }) => executorFollowUps.onCiObserved(repoKey, number) === true,
+    onObserved: ({ repoKey, number, currentHead }) => executorFollowUps.onCiObserved(repoKey, number, currentHead) === true,
   })
   const cleanupStore = config?.autoCleanup === true ? openCleanupStore(path.join(stateDir, 'cleanup.json')) : null
   const cleanupStores = { worktreeStore, iterationStore, executionStore, reviewStore, adjudicationStore, participationStore, exclusiveResourceStore, mainSettleStore, finalMergeStore }
@@ -3934,7 +3934,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
   // Child executors may read only the checks for their current registered worktree.
-  const executorCiProgress = (target, agent) => {
+  const executorCiProgress = async (target, agent) => {
     const intake = intakeStore.getTakeover(target)
     const session = agent?.session
     if (intake?.role !== 'child' || intake.standalone || !session?.id || intake.takeover?.state !== 'taken-over'
@@ -3945,7 +3945,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (current?.issueKey !== target.key || current.spaceId !== intake.spaceId || current.authorizationStop?.active
       || !['active', 'dispatched', 'waiting-input', 'waiting-verification', 'settled'].includes(current.status)) return null
     assertMainSessionHeader(agent)
-    return { found: true, ref: target, ciOnly: true, ci: ciFollowUp.progressFor(intake) }
+    return { found: true, ref: target, ciOnly: true, ci: await ciFollowUp.progressFor(intake) }
   }
   catalogTools.register(defineTool({
     name: 'hive_query_issue_progress',
@@ -3965,7 +3965,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       const target = parseWorkReference(args.reference)
-      const progress = executorCiProgress(target, exec.agent)
+      const progress = await executorCiProgress(target, exec.agent)
       if (progress) return progress
       const result = await executeProgressQuery({
         workingDirectory: svc('workingDirectory'),
@@ -3995,7 +3995,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           else if (skip) value.dispatchBlock = [skip.reason, skip.detail ?? skip.code].filter(Boolean).join(' · ')
         }
       }
-      if (result.found === true && result.record?.spaceId) value.ci = ciFollowUp.progressFor(result.record)
+      if (result.found === true && result.record?.spaceId) value.ci = await ciFollowUp.progressFor(result.record)
       if (result.waitingRemote || result.offlineReconcile) return value
       return withDownstreamRework(value, { intakeStore, executionStore, reviewStore, executionPrStore, integrationMergeStore: mergeStore, integrationSettleStore: settleStore, reworkStore })
     },
@@ -4040,7 +4040,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (receipt.wait.active && cwd) {
         try {
           const target = parseIssueReference(receipt.issueKey.replace(/^github\.com\//, ''))
-          const ci = executorCiProgress(target, exec.agent)?.ci
+          const ci = (await executorCiProgress(target, exec.agent))?.ci
           if (ci) receipt.ci = ci
         } catch { /* the original wait receipt remains authoritative */ }
       }
@@ -5397,7 +5397,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (tracked.changed && canActInSpace(target.space.id)) {
         await ciFollowUp.refresh(target.intake).catch(error => svc('logger')?.warn?.('Hive CI initial read: ' + String(error?.code ?? 'unavailable')))
       }
-      const ci = ciFollowUp.progressFor(target.intake)
+      const ci = await ciFollowUp.progressFor(target.intake)
       return ci?.candidateSha === result.record.candidateCommit && ci.prNumber === result.record.pr.number ? { ...result, ci, ...withStage } : { ...result, ...withStage }
     },
   }))

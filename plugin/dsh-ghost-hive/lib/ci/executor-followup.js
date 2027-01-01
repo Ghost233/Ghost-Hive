@@ -179,9 +179,9 @@ export function createExecutorFollowUpService(options = {}) {
     if (record.status === 'failed' || record.status === 'cancelled') return { ok: false, state: 'cancelled', reason: '执行已终止' }
     return { ok: true, intake }
   }
-  function readCi(followup, record) {
+  function readCi(followup, record, currentHead) {
     if (!ciEvidence) return null
-    try { return ciEvidence(followup.repoKey, followup.number, record) ?? null } catch { return null }
+    try { return ciEvidence(followup.repoKey, followup.number, record, currentHead) ?? null } catch { return null }
   }
   function deliveryStateOf(record, base) {
     const deliveries = Array.isArray(record?.deliveries) ? record.deliveries : []
@@ -222,7 +222,7 @@ export function createExecutorFollowUpService(options = {}) {
     if (!current && typeof executionStore.getByIssue === 'function') current = executionStore.getByIssue(repoKey, num) ?? null
     const context = checkContext(followup, current)
     if (!context.ok) return { state: context.state === 'blocked' ? 'blocked' : 'cancelled', followupId: followup.id, reason: context.reason, deliveryIdBase: followup.deliveryIdBase }
-    const ci = Object.prototype.hasOwnProperty.call(evidenceOptions ?? {}, 'ci') ? evidenceOptions.ci : readCi(followup, current)
+    const ci = Object.prototype.hasOwnProperty.call(evidenceOptions ?? {}, 'ci') ? evidenceOptions.ci : readCi(followup, current, evidenceOptions.currentHead)
     if (ci && ci.stale === true) return { state: 'cancelled', followupId: followup.id, reason: '当前候选已过期，不推进旧候选的一次性跟进', deliveryIdBase: followup.deliveryIdBase }
     if (followup.candidateSha && ci && typeof ci.candidateSha === 'string' && ci.candidateSha !== '' && ci.candidateSha !== followup.candidateSha) {
       return { state: 'cancelled', followupId: followup.id, reason: '当前候选已更换，不推进旧候选的一次性跟进', deliveryIdBase: followup.deliveryIdBase }
@@ -276,9 +276,9 @@ export function createExecutorFollowUpService(options = {}) {
       return draft
     })
   }
-  function evaluate(followup, { triggerable = true } = {}) {
+  function evaluate(followup, { triggerable = true, currentHead } = {}) {
     const current = executionStore.getByIssue(followup.repoKey, followup.number) ?? null
-    const evidence = evidenceFor(followup.repoKey, followup.number, current)
+    const evidence = evidenceFor(followup.repoKey, followup.number, current, { currentHead })
     const at = iso(now())
     if (evidence.state === 'ready') {
       if (followup.status !== 'ready') mark(followup, 'ready', { readyAt: at }, { kind: 'ready', at, reason: evidence.reason, deliveryId: evidence.deliveryId })
@@ -438,11 +438,11 @@ export function createExecutorFollowUpService(options = {}) {
     return { followUp: structuredClone(followup) }
   }
 
-  function onCiObserved(repoKey, number) {
+  function onCiObserved(repoKey, number, currentHead) {
     const issueKey = repoKey + '#' + number
     const followup = store.active(issueKey)
     if (!followup) return false
-    const outcome = evaluate(followup)
+    const outcome = evaluate(followup, { currentHead })
     return outcome.ready === true
   }
 
