@@ -239,7 +239,19 @@ function validateDocument(document) {
   return document
 }
 
-function intakeRecordKey(record) {
+export function changedIntakeKeys(result) {
+  const keys = new Set(result?.heldKeys ?? [])
+  const changed = [result?.record ?? result?.root ?? result, ...(result?.records ?? [])]
+  for (const adjustment of result?.adjustments ?? []) {
+    if (adjustment.changed) changed.push(...(adjustment.targets ?? []))
+  }
+  for (const row of changed) {
+    if (row?.repoKey && Number.isSafeInteger(row.number)) keys.add(intakeRecordKey(row))
+  }
+  return [...keys]
+}
+
+export function intakeRecordKey(record) {
   return record.repoKey + '#' + record.number
 }
 

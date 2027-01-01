@@ -3025,10 +3025,10 @@ export function createCapacityService(ctx, deps, config = {}) {
     notifyIntakeMutation(target = null) {
       if (disposed || !gateOpen() || expansionRunning) return
       if (intakeStore.listTakeovers().some(record => record?.plan?.expansionCheckpoint?.phase === 'running')) return
-      if (target?.repoKey && Number.isSafeInteger(target.number)) {
-        precheckCache.invalidateIssue(target.repoKey, target.number, { spaceId: target.spaceId ?? null, reason: 'intake-mutation', refresh: false })
-      } else {
-        precheckCache.invalidateAll({ refresh: false })
+      // A confirmation changes eligibility, not Git facts for unrelated work.
+      for (const item of Array.isArray(target) ? target : [target]) {
+        if (!item?.repoKey || !Number.isSafeInteger(item.number)) continue
+        precheckCache.invalidateIssue(item.repoKey, item.number, { spaceId: item.spaceId ?? null, reason: 'intake-mutation', refresh: false })
       }
       queueMicrotask(() => {
         if (disposed || !gateOpen()) return

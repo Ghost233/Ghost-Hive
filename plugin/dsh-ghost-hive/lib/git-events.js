@@ -35,7 +35,7 @@ export function createGitEvents(onChange) {
       const watcher = watch(directory, { persistent: false }, (_, name) => {
         if (!name || names.includes(name)) changed()
       })
-      watcher.on('error', () => { if (current()) forget(issueKey) })
+      watcher.on('error', () => watcher.close())
       entry.watchers.push(watcher)
     }
     try {
@@ -52,7 +52,10 @@ export function createGitEvents(onChange) {
       listen(common, ['config', 'packed-refs'])
       if (branch && !branch.split('/').some(part => !part || part === '..' || part === '.')) {
         const ref = path.join(common, 'refs', 'heads', branch)
-        listen(path.dirname(ref), [path.basename(ref)])
+        // Packed branches can lack a loose ref directory. Keep the other watchers
+        // alive and observe this worktree's HEAD log across the first loose commit.
+        try { listen(path.join(admin, 'logs'), ['HEAD']) } catch { /* reflogs may be disabled */ }
+        try { listen(path.dirname(ref), [path.basename(ref)]) } catch { /* packed ref */ }
       }
     } catch {
       // Missing worktrees or unsupported filesystems rely on reconciliation.

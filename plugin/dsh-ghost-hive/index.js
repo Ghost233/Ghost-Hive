@@ -15,7 +15,7 @@ import { openHiveStore } from './lib/store.js'
 import { assertWorkspaceRoot, inspectRepository, validateDevBranch, resolveGitHubCommandEnv } from './lib/inspect.js'
 import { displayRepository, resolveIssueOwner, resolveRepository, allSpaceRepos, repositoryKey } from './lib/multi-repo.js'
 import { recoverManagerOwnership } from './lib/manager/recover-ownership.js'
-import { openIntakeStore } from './lib/intake-store.js'
+import { openIntakeStore, intakeRecordKey, changedIntakeKeys } from './lib/intake-store.js'
 import { executeTakeoverBatch, managerOrderPassed, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck, executeOwnerSplit, executeOwnerConvert, incompleteExpansionNotice } from './lib/intake.js'
 import { renderOwnerSplitTrace } from './lib/owner/split.js'
 import { openOwnerArrangementStore } from './lib/owner/arrangement-store.js'
@@ -2615,6 +2615,19 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     store, intakeStore, executionStore, reviewStore, offlineStore,
     decisions, ledger: suggestionLedger, lifecycle, workspaceRegistry: svc('workspaceRegistry') ?? {},
   })
+  function notifyIntakes(result) {
+    const keys = changedIntakeKeys(result)
+    const targets = []
+    for (const key of keys) {
+      const split = key.lastIndexOf('#')
+      const repoKey = key.slice(0, split), number = Number(key.slice(split + 1))
+      if (split <= 0 || !Number.isSafeInteger(number)) continue
+      targets.push({ repoKey, number })
+      trackExecution(executionStore.getByIssue(repoKey, number))
+      supervision?.noteChange(key)
+    }
+    capacity.capacityService?.notifyIntakeMutation?.(targets)
+  }
   function hookStoreMutations(store, methods) {
     for (const method of methods) {
       if (typeof store[method] !== 'function') continue
@@ -2626,9 +2639,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         if (store === reviewStore) {
           const review = result?.record ?? result
           if (review?.repoKey) capacity.capacityService?.invalidateIssue?.(review.repoKey, review.number, { spaceId: review.spaceId, reason: 'review-mutation' })
-          if (review?.status === 'passed' && intakeStore.listTakeovers().some(item => item.queue?.after === `${review.repoKey}#${review.number}`)) {
+          const dependents = review?.status === 'passed' ? intakeStore.listTakeovers().filter(item => item.queue?.after === intakeRecordKey(review)) : []
+          if (dependents.length) {
             intakeStore.refreshManagerOrder(item => managerOrderPassed(item, { intakeStore, executionStore, reviewStore }))
-            capacity.capacityService?.notifyIntakeMutation?.()
+            notifyIntakes({ records: dependents })
           }
           autoReviewScheduler.notify('review-updated')
           keyReportScheduler.notify('review-updated')
@@ -2636,8 +2650,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         }
         const target = result?.record ?? result
         if (store === intakeStore) {
-          capacity.capacityService?.notifyIntakeMutation?.(target)
-          if (target?.repoKey && target.number) trackExecution(executionStore.getByIssue(target.repoKey, target.number))
+          notifyIntakes(result)
         } else if (store === executionStore && target?.repoKey) {
           trackExecution(target)
           if (target.seats?.at(-1)?.status === 'released') {
@@ -2648,7 +2661,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         reminderScheduler.reschedule()
         keyReportScheduler.notify('store-mutation')
         if (!hasExplicitDiagnosisRecoveryMs) diagnosisRecoveryScheduler.notify('store-mutation')
-        supervision?.noteChange(target?.issueKey ?? target?.key)
+        if (store === executionStore && target?.repoKey) supervision?.noteChange(intakeRecordKey(target))
         if (method === 'releaseSeat' && result?.released === true && result?.record?.id && autoReviewCoordinator) {
           const executionId = result.record.id
           autoReviewCoordinator.noteSettled(executionId)
@@ -2941,11 +2954,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
 
   remoteService = registerHiveRemote(ctx, {
     boardEvents,
-    scheduling: { status: scheduling.status, change: async (...args) => {
-      const result = await scheduling.change(...args)
-      boardEvents.notify('scheduling')
-      return result
-    } },
+    scheduling: { status: scheduling.status, change: scheduling.change },
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore, worktreeStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions, answerContinuation, lifecycleGate: lifecycle,
     supervisionConfig: { enabled: supervisionConfigResolved.enabled, provider: supervisionConfigResolved.provider, model: supervisionConfigResolved.model, timeoutMs: supervisionConfigResolved.timeoutMs },

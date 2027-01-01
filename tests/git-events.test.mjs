@@ -21,6 +21,7 @@ test('external commits wake only their released issue, including atomic ref repl
     git(dir, 'worktree', 'add', '-b', 'issue/' + number, worktreePath)
     return { repoKey: 'org/repo', number, issueKey: 'org/repo#' + number, worktreePath, branch: 'issue/' + number, status: 'settled', seats: [{ status: 'released' }] }
   })
+  git(dir, 'pack-refs', '--all', '--prune')
   await Promise.all(records.map(events.track))
   for (const index of [1, 2]) {
     git(records[0].worktreePath, 'commit', '--allow-empty', '-m', 'advance-' + index)
