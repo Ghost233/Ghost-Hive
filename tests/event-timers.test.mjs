@@ -410,3 +410,18 @@ test('plugin apply() replaces 10s/15s/30s/60s periodic intervals with event-driv
     assert.equal(afterDispose[key].scheduled, false, `scheduler ${key} must clear timers on dispose`)
   }
 })
+
+test('overdue or gated timers cannot spin when a deadline stays in the past', async () => {
+  for (const allowed of [false, true]) {
+    const clock = createFakeTimers()
+    const scheduler = createAdaptiveScheduler({
+      timers: clock.timers, now: clock.now, canAct: () => allowed,
+      resolveNext: () => ({ mode: 'active', delayMs: 0 }),
+      run: async () => {},
+    })
+    scheduler.start()
+    await scheduler.runNow()
+    assert.ok(scheduler.status().nextDelayMs >= 1000)
+    scheduler.dispose()
+  }
+})

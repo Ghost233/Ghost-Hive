@@ -110,7 +110,9 @@ export function createAdaptiveScheduler({
   function reschedule() {
     if (disposed) return
     const plan = normalizePlan(safeCall(resolveNext, null))
-    arm(plan.delayMs, plan.mode, plan.reason, { force: true })
+    // A failed or space-gated run can leave the same deadline overdue.
+    const delay = plan.delayMs === 0 && lastRunAt !== null ? Math.min(30_000, safeFallbackMs) : plan.delayMs
+    arm(delay, plan.mode, plan.reason, { force: true })
   }
 
   async function execute(reason) {
@@ -123,7 +125,7 @@ export function createAdaptiveScheduler({
     if (safeCall(canAct, false) !== true) {
       skipCount += 1
       lastReason = 'gated:' + (reason ?? timerMode)
-      if (!disposed) reschedule()
+      if (!disposed) arm(safeFallbackMs, 'idle', 'paused', { force: true })
       return undefined
     }
     running = true
@@ -244,7 +246,7 @@ export function createTimerRegistry() {
       schedulers.get(name)?.reschedule()
     },
     rescheduleAll() {
-      for (const scheduler of schedulers.values()) scheduler.reschedule()
+      for (const scheduler of schedulers.values()) if (scheduler.status().started) scheduler.reschedule()
     },
     disposeAll() {
       for (const scheduler of schedulers.values()) scheduler.dispose()

@@ -1955,6 +1955,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const afterSchedulingResume = async recoveredResults => {
     refreshTracking()
     boardEvents.notify('resume')
+    eventTimers.rescheduleAll()
     const generation = lifecycle.snapshot().generation
     const current = () => lifecycle.canAct() && lifecycle.snapshot().generation === generation
     try {
@@ -2066,12 +2067,12 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }
   const onKeyReportSessionEvent = (_session, event) => {
     if (event?.type === 'assistant/message') scheduleKeyReportScan()
-    if (event?.type === 'turn/end' && lifecycle.canAct()) {
+    if (event?.type === 'turn/end' && lifecycle.canAct() && _session?.id && executionStore.hasSession?.(_session.id)) {
       keyReportScheduler.notify('turn-end')
       if (eventTimers.get('diagnosisRecovery')?.status().started) eventTimers.notify('diagnosisRecovery', 'turn-end')
       eventTimers.notify('eventNotifications', 'turn-end')
       eventTimers.notify('reminders', 'turn-end')
-      eventTimers.notify('periodicReports', 'turn-end')
+      boardEvents.notify('turn-end')
       eventTimers.notify('autoReview', 'turn-end')
     }
   }
@@ -2368,6 +2369,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     exec: execFileAsync, env: process.env, logger: svc('logger'),
     config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
     onEvents: result => {
+      boardEvents.notify('poll-events')
       eventNotificationScheduler.notify('poll-events')
       ciFollowUpScheduler.notify('poll-events')
       return eventNotifications.consumeEvents(result)
@@ -2640,6 +2642,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   notifyWrites(store, ['setSpaceLifecycle', 'removeSpace', 'updateRepository', 'bindWorkspace', 'enableMultiRepo'], ({ spaceId }) => {
     if (!spaceId || !lifecycle.canAct()) return
     refreshTracking(spaceId)
+    eventTimers.rescheduleAll()
     capacity.capacityService?.invalidateSpace?.(spaceId, { reason: 'space-mutation' })
   })
   notifyWrites(store, ['createSpace', 'setManagerSession', 'updateSpace', 'setOwnerSession', 'updateOwnerSettings'])
