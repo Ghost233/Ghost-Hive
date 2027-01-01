@@ -134,8 +134,8 @@ test('reconciliation records artifacts that appeared during the window and never
     executionStore: store,
     intakeStore: { listTakeovers: () => [intakeRecord(1, { issueState: 'CLOSED' })] },
     nativeState: async () => ({ running: false, pendingInput: [], listed: true }),
-    headCommit: () => 'head-after',
-    countCommits: () => 2,
+    headCommit: async () => 'head-after',
+    countCommits: async () => 2,
     settings: { before: { spaceIds: ['a'] }, after: { spaceIds: ['a', 'b'] }, diff: diffSettings({ spaceIds: ['a'] }, { spaceIds: ['a', 'b'] }) },
   })
   assert.equal(report.entries.length, 1)

@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import { registerRuleSettings } from './lib/approval-stats/settings.js'
 import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnapshot, assertGroupedSession } from './lib/workspace.js'
 import path from 'node:path'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { readHead } from './lib/async-git.js'
 import { promisify } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createHiveCatalog } from './lib/tool-catalog.js'
@@ -1077,7 +1078,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const space = store.getSpace(spaceId)
       return space ? spaceLifecycleOf(space) : 'missing'
     },
-    ciEvidence: (repoKey, number, record) => ciFollowUp.evidenceFor(repoKey, number, record, { currentHead: headCommitOf(record?.worktreePath) }),
+    ciEvidence: (repoKey, number, record) => ciFollowUp.evidenceFor(repoKey, number, record),
     refreshCi: async ({ repoKey, number }) => {
       const observation = await ciFollowUp.refresh({ repoKey, number })
       await ciFollowUp.flush()
@@ -1776,23 +1777,18 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return { ...settlement, cleanup: { status: 'needs-review', detail: String(error?.message ?? error) } }
     }
   }
-  const headCommitOf = worktreePath => {
-    if (typeof worktreePath !== 'string' || worktreePath === '') return null
+  const countCommitsBetween = async (from, to, worktreePath) => {
     try {
-      const head = execFileSync('git', ['-C', worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-      return head === '' ? null : head
-    } catch { return null }
-  }
-  const countCommitsBetween = (from, to, worktreePath) => {
-    try {
-      const out = execFileSync('git', ['-C', worktreePath, 'rev-list', '--count', from + '..' + to], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      const { stdout } = await execFileAsync('git', ['-C', worktreePath, 'rev-list', '--count', from + '..' + to], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+      const out = stdout.trim()
       return Number.parseInt(out, 10) || 0
     } catch { return null }
   }
-  const remoteTrackingOf = (record, worktreePath) => {
-    const repo = repoOf(record)
+  const remoteTrackingOf = async (record, worktreePath) => {
+    const repo = repoOf(record.repoKey ? record : { spaceId: record.spaceId, repoKey: record.issueKey?.split('#')[0] })
     try {
-      const out = execFileSync('git', ['-C', worktreePath, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/remotes'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      const { stdout } = await execFileAsync('git', ['-C', worktreePath, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/remotes'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+      const out = stdout.trim()
       const refs = {}
       for (const line of out.split('\n').filter(Boolean)) { const [ref, sha] = line.split(' '); if (ref && sha) refs[ref] = sha }
       // The bound branch is the only ref that will ever be compared; all other
@@ -1845,9 +1841,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     return prs.map(({ number, state, headSha }) => ({ number, state, headSha }))
   }
   const currentSettings = () => settingsDigest({ store, intakeStore, executionStore })
-  const suspendScheduling = cancelResume => lifecycle.beginDisable({
-    reason: 'settings', cancelResume,
-    inFlight: describeInFlight({ executionStore, intakeStore, headCommit: headCommitOf, remoteBaseline: remoteTrackingOf }),
+  const suspendScheduling = cancelResume => lifecycle.captureBaseline({
+    cancelResume, headCommit: readHead, remoteBaseline: remoteTrackingOf,
+    inFlight: describeInFlight({ executionStore, intakeStore }),
     settings: currentSettings(),
   })
   const schedulingQueue = () => {
@@ -1886,7 +1882,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const report = await reconcileDisableWindow({
       window: current.window,
       executionStore, intakeStore, nativeState, remoteBaseline: remoteTrackingOf,
-      headCommit: headCommitOf, countCommits: countCommitsBetween,
+      headCommit: readHead, countCommits: countCommitsBetween,
       remoteState: remoteStateOf, issueState: issueStateOf, pullRequests,
       settings: { before: current.window?.settings ?? null, after, diff: diffSettings(current.window?.settings, after) },
     })
