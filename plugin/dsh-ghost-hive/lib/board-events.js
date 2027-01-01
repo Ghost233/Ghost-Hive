@@ -102,6 +102,7 @@ export function createBoardEventHub({
     return () => { listeners.delete(listener) }
   }
 
+  const trackedClosers = new Set()
   const stream = signal => {
     return {
       [Symbol.asyncIterator]() {
@@ -129,6 +130,7 @@ export function createBoardEventHub({
         const close = () => {
           if (closed) return
           closed = true
+          trackedClosers.delete(close)
           clearHeartbeat()
           unsubscribe()
           signal?.removeEventListener?.('abort', close)
@@ -136,6 +138,8 @@ export function createBoardEventHub({
         }
 
         // Keep only the latest changed event so slow consumers never accumulate unbounded queues.
+        if (closed) return { async next() { return { done: true } }, async return() { return { done: true } } }
+        trackedClosers.add(close)
         const unsubscribe = subscribe(event => {
           if (closed) return
           pendingChange = event
@@ -182,30 +186,6 @@ export function createBoardEventHub({
     }
   }
 
-  // Track active streams so dispose() closes them even if a consumer is idle awaiting next().
-  const trackedClosers = new Set()
-  const wrappedStream = signal => {
-    const iterable = stream(signal)
-    return {
-      [Symbol.asyncIterator]() {
-        const iterator = iterable[Symbol.asyncIterator]()
-        const close = () => { void iterator.return() }
-        trackedClosers.add(close)
-        return {
-          async next() {
-            const result = await iterator.next()
-            if (result.done) trackedClosers.delete(close)
-            return result
-          },
-          async return() {
-            trackedClosers.delete(close)
-            return iterator.return()
-          },
-        }
-      },
-    }
-  }
-
   const dispose = () => {
     if (disposed) return
     disposed = true
@@ -225,5 +205,5 @@ export function createBoardEventHub({
     listeners: listeners.size,
   })
 
-  return { notify, notifyImmediate, flush, subscribe, stream: wrappedStream, snapshot, dispose }
+  return { notify, notifyImmediate, flush, subscribe, stream, snapshot, dispose }
 }

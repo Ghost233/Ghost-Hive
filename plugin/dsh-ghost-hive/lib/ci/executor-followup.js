@@ -6,6 +6,7 @@
 // background polling can only advance the issue once. Restart reconciliation
 // verifies existing delivery receipts before anything could be sent again.
 import fs from 'node:fs'
+import { readHead } from '../async-git.js'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { parseIssueReference } from '../github-issue.js'
@@ -297,6 +298,15 @@ export function createExecutorFollowUpService(options = {}) {
     return { ready: false, evidence }
   }
 
+  async function evaluateDue(followup, triggerable = true) {
+    const { repoKey, number } = followup
+    const record = executionStore.getByIssue(repoKey, number)
+    const currentHead = followup.candidateSha ? await readHead(record?.worktreePath) : null
+    const latest = store.active(followup.issueKey)
+    if (disposed || !hiveGateOpen() || latest?.id !== followup.id) return { ready: false }
+    return evaluate(latest, { triggerable, currentHead })
+  }
+
   async function refreshOne(followup) {
     if (!refreshCi) return
     try { await refreshCi({ repoKey: followup.repoKey, number: followup.number, followupId: followup.id }) } catch { /* refresh failure leaves waits unknown and unmet stays waiting */ }
@@ -343,7 +353,7 @@ export function createExecutorFollowUpService(options = {}) {
         followup = store.get(initial.issueKey, initial.id)
         if (!followup || !ACTIVE_STATUSES.has(followup.status)) continue
       }
-      const outcome = evaluate(followup)
+      const outcome = await evaluateDue(followup)
       if (outcome.ready) shouldTick = true
     }
     let tick = null
@@ -372,7 +382,14 @@ export function createExecutorFollowUpService(options = {}) {
     timer.unref?.()
   }
 
-  function schedule(input = {}) {
+  async function scheduleCurrent(input) {
+    const { repoKey, number } = parseFollowUpReference(input.reference)
+    const record = executionStore.getByIssue(repoKey, number)
+    const currentHead = record?.sessionId && record.sessionId === input.agent?.session?.id ? await readHead(record.worktreePath) : null
+    return schedule(input, { currentHead, worktreePath: record?.worktreePath })
+  }
+
+  function schedule(input = {}, observed) {
     for (const key of PERIODIC_KEYS) {
       if (Object.prototype.hasOwnProperty.call(input ?? {}, key) && input[key] !== undefined && input[key] !== false && input[key] !== null) {
         throw new ExecutorFollowUpError('FOLLOWUP_PERIODIC_NOT_ALLOWED', '一次性跟进只允许单次定时，不接受周期/重复请求。')
@@ -415,7 +432,8 @@ export function createExecutorFollowUpService(options = {}) {
       || !waitEnded(pending, record, now()) || deliveryStateOf(record, pending.deliveryIdBase).state !== 'pending')) {
       throw new ExecutorFollowUpError('FOLLOWUP_ALREADY_SCHEDULED', '本工单已有待触发的一次性跟进，不能重复安排。')
     }
-    const ci = readCi({ repoKey: ref.repoKey, number: ref.number, issueKey, executionId: record.id, sessionId }, record)
+    if (observed && observed.worktreePath !== record.worktreePath) throw new ExecutorFollowUpError('FOLLOWUP_CI_STALE', '工作树已改变，请重新核实候选。')
+    const ci = readCi({ repoKey: ref.repoKey, number: ref.number, issueKey, executionId: record.id, sessionId }, record, observed?.currentHead)
     if (ci?.stale === true) throw new ExecutorFollowUpError('FOLLOWUP_CI_STALE', '当前候选已过期，不能安排一次性跟进。')
     if (pending) cancel(issueKey, '先前等待已解除，不重复唤醒')
     const wait = record.registeredWait
@@ -500,7 +518,7 @@ export function createExecutorFollowUpService(options = {}) {
       await refreshOne(followup)
       followup = store.get(initial.issueKey, initial.id)
       if (!followup || !ACTIVE_STATUSES.has(followup.status)) continue
-      const outcome = evaluate(followup, { triggerable: trigger })
+      const outcome = await evaluateDue(followup, trigger)
       if (outcome.ready) shouldTick = true
     }
     let pending = null
@@ -524,7 +542,7 @@ export function createExecutorFollowUpService(options = {}) {
     return mark(followup, 'cancelled', { finishedAt: iso(now()), finishReason: String(reason) }, { kind: 'cancelled', at: iso(now()), reason: String(reason) })
   }
   if (autoStart) start()
-  return { schedule, evidenceFor, onCiObserved, noteResumeDelivered, start, tickDue, reconcileRestart, reconcileDeliveries, armTimer, flush, dispose, clearAll, cancel, store, maxDelaySeconds: MAX_FOLLOWUP_DELAY_SECONDS }
+  return { schedule, scheduleCurrent, evidenceFor, onCiObserved, noteResumeDelivered, start, tickDue, reconcileRestart, reconcileDeliveries, armTimer, flush, dispose, clearAll, cancel, store, maxDelaySeconds: MAX_FOLLOWUP_DELAY_SECONDS }
 }
 
 export default createExecutorFollowUpService

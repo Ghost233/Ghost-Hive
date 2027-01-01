@@ -2041,7 +2041,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const original = target[method].bind(target)
     target[method] = (...args) => {
       const result = original(...args)
-      try { onDone(result) } catch { /* notification observer must not break callers */ }
+      try { onDone(result, ...args) } catch { /* notification observer must not break callers */ }
       return result
     }
   }
@@ -2667,16 +2667,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   hookStoreMutations(executionStore, ['acquireSeat', 'releaseSeat', 'update'])
   // Publish only successful writes. Reading the board must never refresh itself.
   function notifyWrites(source, methods, after) {
-    for (const method of methods) {
-      if (typeof source?.[method] !== 'function') continue
-      const original = source[method].bind(source)
-      source[method] = (...args) => {
-        const result = original(...args)
-        boardEvents.notify(method)
-        after?.(args[0], result)
-        return result
-      }
-    }
+    for (const method of methods) wrapNotifySync(source, method, (result, input) => {
+      boardEvents.notify(method)
+      after?.(input, result)
+    })
   }
   notifyWrites(store, ['setSpaceLifecycle', 'removeSpace', 'updateRepository', 'bindWorkspace', 'enableMultiRepo'], ({ spaceId }) => {
     if (!spaceId || !lifecycle.canAct()) return
@@ -7283,7 +7277,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       },
     },
     async execute(args, exec) {
-      return executorFollowUps.schedule({
+      return executorFollowUps.scheduleCurrent({
         agent: exec?.agent,
         reference: args.reference,
         delaySeconds: args.delaySeconds,
