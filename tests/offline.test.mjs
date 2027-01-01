@@ -411,6 +411,7 @@ test('auto-resume is gated by the offline episode even when the issue read would
   const readIssue = async () => issue
   const dispatched = []
   const dispatchAttempts = []
+  const currentHead = (await execFileAsync('git', ['-C', root, 'rev-parse', 'HEAD'])).stdout.trim()
   const { capacityService } = createCapacityService(
     { get: name => (name === 'sessionController' ? null : null), on: () => {} },
     { multiRepo: { allSpaceRepos, repositoryKey }, store: hiveStore, intakeStore: { listTakeovers: () => [initialIntake] }, executionStore, worktreeStore: null, offlineStore, nativeServices: () => ({}) },
@@ -418,7 +419,8 @@ test('auto-resume is gated by the offline episode even when the issue read would
       capacityDispatchOverride: async ({ entry, resume }) => { dispatchAttempts.push({ entry, resume }); return {} },
       capacityReadIssue: readIssue,
       capacityResumeEvidence: async () => ({ headCommit: await execFileAsync('git', ['-C', root, 'rev-parse', 'HEAD']).then(r => r.stdout.trim()), issueState: 'OPEN', body: issue.body }),
-      capacityResumeScreenEvidence: async () => ({ headCommit: await execFileAsync('git', ['-C', root, 'rev-parse', 'HEAD']).then(r => r.stdout.trim()), issueState: 'OPEN', body: issue.body }),
+      // Screening is synchronous. Model unknown ancestry until the checklist advances.
+      capacityResumeScreenEvidence: () => ({ headCommit: currentHead, commitProgress: 'unknown', issueState: 'OPEN', body: issue.body }),
     },
   )
   const r1 = await capacityService.tick()

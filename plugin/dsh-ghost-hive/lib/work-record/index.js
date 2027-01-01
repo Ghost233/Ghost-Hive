@@ -911,7 +911,7 @@ const RECOVERABLE_STATUSES = new Set(['deferred', 'unverified', 'writing'])
 function hasPendingParticipantReports(record) {
   return record?.kind === 'plan' && Array.isArray(record.pendingParticipantReports) && record.pendingParticipantReports.length > 0
 }
-function isRecoverableRecord(record) {
+export function isRecoverableRecord(record) {
   return RECOVERABLE_STATUSES.has(record?.status) || (record?.status === 'verified' && hasPendingParticipantReports(record))
 }
 const PENDING_STATUSES = new Set(['prohibited', 'needs-decision'])

@@ -2,7 +2,10 @@ import fs from 'node:fs'
 import { registerRuleSettings } from './lib/approval-stats/settings.js'
 import { bindingWorkspace, workspaceDirectory, matchesBinding, verifyBindingSnapshot, assertGroupedSession } from './lib/workspace.js'
 import path from 'node:path'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { readHead } from './lib/async-git.js'
+import { createGitEvents } from './lib/git-events.js'
+import { createBoardEventHub } from './lib/board-events.js'
 import { promisify } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createHiveCatalog } from './lib/tool-catalog.js'
@@ -12,7 +15,7 @@ import { openHiveStore } from './lib/store.js'
 import { assertWorkspaceRoot, inspectRepository, validateDevBranch, resolveGitHubCommandEnv } from './lib/inspect.js'
 import { displayRepository, resolveIssueOwner, resolveRepository, allSpaceRepos, repositoryKey } from './lib/multi-repo.js'
 import { recoverManagerOwnership } from './lib/manager/recover-ownership.js'
-import { openIntakeStore } from './lib/intake-store.js'
+import { openIntakeStore, intakeRecordKey, changedIntakeKeys } from './lib/intake-store.js'
 import { executeTakeoverBatch, managerOrderPassed, executeProgressQuery, analyzeModelConfigurationIntent, assertModelConfigurationAuthority, assertSpaceManagerSession, assertSpaceMainSession, findCallerRepos, assertMainSessionHeader, executeScopeAdjustment, executeExternalChangeCheck, executeOwnerSplit, executeOwnerConvert, incompleteExpansionNotice } from './lib/intake.js'
 import { renderOwnerSplitTrace } from './lib/owner/split.js'
 import { openOwnerArrangementStore } from './lib/owner/arrangement-store.js'
@@ -103,7 +106,7 @@ import { createSupervisionSessionService } from './lib/supervision-session.js'
 import { createDiagnosisService, resolveDiagnosisConfig } from './lib/diagnosis.js'
 import { generateSpaceReport, authorizeReportCaller } from './lib/report.js'
 import { createPeriodicReportService, normalizeIntervalMinutes, matchPeriodicInstruction, filterStatusForCaller } from './lib/periodic-report.js'
-import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, matchDiscoveryModeInstruction, startDiscoveryLoop } from './lib/discover/index.js'
+import { createDiscoveryService, createGhDiscoveryAdapter, matchDiscoveryInstruction, matchDiscoveryModeInstruction } from './lib/discover/index.js'
 import { parseIssueReference, parseWorkReference, readCurrentTurnUserText, readGitHubIssue, readIssueCloseEvents, createGitHubIssue, closeGitHubIssue, analyzeRecoveryInstruction } from './lib/github-issue.js'
 import { classifyClose, deriveLedgerCloseReceipt } from './lib/external-change.js'
 import { openInboxReadStore } from './lib/inbox-reads.js'
@@ -118,7 +121,7 @@ import { executeResearchDelivery, verifiedReportReceipt } from './lib/research-d
 import { isNoWorktreeExecution, resolveNoWorktreeWorkspace, verificationKindLabel } from './lib/no-worktree.js'
 import { reuseSummaryLine } from './lib/verification-reuse.js'
 import { originalDeliveryOriginal, parseDeliveryRequirements, combinedDeliveryLevel } from './lib/delivery-requirements.js'
-import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore, executeReadIssuePlan, executeSyncIssuePlan, renderIssuePlanResult, readIssuePlan, executeExecutorSplitIssue, renderExecutorSplitResult, executeReplaceSplitIssue, renderReplaceSplitResult } from './lib/work-record/index.js'
+import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, isRecoverableRecord, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore, executeReadIssuePlan, executeSyncIssuePlan, renderIssuePlanResult, readIssuePlan, executeExecutorSplitIssue, renderExecutorSplitResult, executeReplaceSplitIssue, renderReplaceSplitResult } from './lib/work-record/index.js'
 import { openParticipationStore, assignPlanParticipants, reportParticipantResult, managePlanParticipant, inspectPlanParticipation, reconcileConfirmedParticipantReports, renderParticipationResult } from './lib/participation.js'
 import { openExclusiveResourceStore, hasParticipantResourceHold, normalizeResourceId, normalizeResourceIds, redactExclusiveResourceResult } from './lib/exclusive-resources.js'
 import { evaluatePreMergeReadiness, evaluatePlanSyncReadiness, evaluateReceiptReadiness, evaluateStageReadiness, outstandingReceiptTargets, buildDeliveryReadiness, renderDeliveryReadiness } from './lib/work-record/delivery-readiness.js'
@@ -152,6 +155,22 @@ import { bindHiveAuthorizationModelSlot, createHiveAuthorizationSelection } from
 import { registerStartAuthorizationCommand } from './lib/start/command.js'
 import { createAnswerContinuation } from './lib/inbox/answer-continuation.js'
 import { createKeyReportingService } from './lib/reporting/key-reporting.js'
+import {
+  IDLE_FALLBACK_MS,
+  createAdaptiveScheduler,
+  createTimerRegistry,
+  resolveKeyReportNext,
+  hasPendingDiagnosisWork,
+  resolveDiagnosisRecoveryNext,
+  resolveEventNotificationNext,
+  resolveReminderNext,
+  resolveReminderWaitNext,
+  resolvePeriodicReportNext,
+  resolveAutoReviewNext,
+  resolveCiFollowUpNext,
+  hasEnabledActiveRepoChecks,
+  resolveRepoCheckNext,
+} from './lib/event-timers.js'
 import { createSchedulingControl, openLifecycleGate, describeInFlight, reconcileDisableWindow, settingsDigest, diffSettings, bindResumeAuthorization, authorizeGlobalOperator } from './lib/lifecycle-gate.js'
 import { routeStandaloneReviewResult, assertStandaloneOwner, assertStandaloneReviewCaller, assertStandaloneRecoveryCaller, resolveStandaloneBinding, buildStandaloneOwnerHandoffInstruction } from './lib/standalone/index.js'
 import { installRoleSkills, installMaintenanceSkills } from './lib/skills/role-skills.js'
@@ -1042,6 +1061,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     timeoutMs: config?.startAuthorizationTimeoutMs,
   })
   const capacity = { capacityBackfill: null, capacityService: null }
+  const boardEvents = createBoardEventHub()
+  ctx.effect?.(() => () => boardEvents.dispose(), 'ghost-hive: board notifications')
   // Single host callback for confirmed participant reports (live and offline backfill):
   // wakes capacity backfill once when a formal participant seat is freed, then forwards
   // to any configured observer without double-notifying.
@@ -1077,7 +1098,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       const space = store.getSpace(spaceId)
       return space ? spaceLifecycleOf(space) : 'missing'
     },
-    ciEvidence: (repoKey, number, record) => ciFollowUp.evidenceFor(repoKey, number, record, { currentHead: headCommitOf(record?.worktreePath) }),
+    ciEvidence: (repoKey, number, record, currentHead) => ciFollowUp.evidenceFor(repoKey, number, record, { currentHead }),
     refreshCi: async ({ repoKey, number }) => {
       const observation = await ciFollowUp.refresh({ repoKey, number })
       await ciFollowUp.flush()
@@ -1245,7 +1266,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     // #171: current-candidate waits completing early may advance an active
     // executor follow-up once through the same unified scheduler tick.
-    onObserved: ({ repoKey, number }) => executorFollowUps.onCiObserved(repoKey, number) === true,
+    onObserved: ({ repoKey, number, currentHead }) => executorFollowUps.onCiObserved(repoKey, number, currentHead) === true,
   })
   const cleanupStore = config?.autoCleanup === true ? openCleanupStore(path.join(stateDir, 'cleanup.json')) : null
   const cleanupStores = { worktreeStore, iterationStore, executionStore, reviewStore, adjudicationStore, participationStore, exclusiveResourceStore, mainSettleStore, finalMergeStore }
@@ -1254,6 +1275,25 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     return Boolean(space && spaceLifecycleOf(space) === 'active')
   }
   const canActInSpace = spaceId => lifecycle.canAct() && activeSpace(spaceId)
+  const gitEvents = createGitEvents(({ repoKey, number, spaceId }) => {
+    if (!canActInSpace(spaceId)) return
+    capacity.capacityService?.invalidateIssue?.(repoKey, number, { spaceId, reason: 'git-change' })
+  })
+  ctx.effect?.(() => () => gitEvents.dispose(), 'ghost-hive: Git changes')
+  function trackExecution(record) {
+    if (!record?.issueKey) return
+    const intake = intakeStore.getTakeover({ repoKey: record.repoKey, number: record.number, key: record.issueKey })
+    if (!canActInSpace(record.spaceId) || !intake || intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled') {
+      gitEvents.forget(record.issueKey)
+      return
+    }
+    void gitEvents.track(record)
+  }
+  function refreshTracking(spaceId) {
+    for (const record of executionStore.list()) {
+      if (!spaceId || record.spaceId === spaceId) trackExecution(record)
+    }
+  }
   const currentManagerSessionId = space => {
     if (!space) return null
     if (typeof space.managerSessionId === 'string' && space.managerSessionId.trim() !== '') return space.managerSessionId.trim()
@@ -1776,23 +1816,18 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return { ...settlement, cleanup: { status: 'needs-review', detail: String(error?.message ?? error) } }
     }
   }
-  const headCommitOf = worktreePath => {
-    if (typeof worktreePath !== 'string' || worktreePath === '') return null
+  const countCommitsBetween = async (from, to, worktreePath) => {
     try {
-      const head = execFileSync('git', ['-C', worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-      return head === '' ? null : head
-    } catch { return null }
-  }
-  const countCommitsBetween = (from, to, worktreePath) => {
-    try {
-      const out = execFileSync('git', ['-C', worktreePath, 'rev-list', '--count', from + '..' + to], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      const { stdout } = await execFileAsync('git', ['-C', worktreePath, 'rev-list', '--count', from + '..' + to], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+      const out = stdout.trim()
       return Number.parseInt(out, 10) || 0
     } catch { return null }
   }
-  const remoteTrackingOf = (record, worktreePath) => {
-    const repo = repoOf(record)
+  const remoteTrackingOf = async (record, worktreePath) => {
+    const repo = repoOf(record.repoKey ? record : { spaceId: record.spaceId, repoKey: record.issueKey?.split('#')[0] })
     try {
-      const out = execFileSync('git', ['-C', worktreePath, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/remotes'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      const { stdout } = await execFileAsync('git', ['-C', worktreePath, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/remotes'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+      const out = stdout.trim()
       const refs = {}
       for (const line of out.split('\n').filter(Boolean)) { const [ref, sha] = line.split(' '); if (ref && sha) refs[ref] = sha }
       // The bound branch is the only ref that will ever be compared; all other
@@ -1845,11 +1880,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     return prs.map(({ number, state, headSha }) => ({ number, state, headSha }))
   }
   const currentSettings = () => settingsDigest({ store, intakeStore, executionStore })
-  const suspendScheduling = cancelResume => lifecycle.beginDisable({
-    reason: 'settings', cancelResume,
-    inFlight: describeInFlight({ executionStore, intakeStore, headCommit: headCommitOf, remoteBaseline: remoteTrackingOf }),
-    settings: currentSettings(),
-  })
+  const suspendScheduling = cancelResume => {
+    const captured = lifecycle.captureBaseline({
+      cancelResume, headCommit: readHead, remoteBaseline: remoteTrackingOf,
+      inFlight: describeInFlight({ executionStore, intakeStore }),
+      settings: currentSettings(),
+    })
+    gitEvents.clear()
+    boardEvents.notify('pause')
+    return captured
+  }
   const schedulingQueue = () => {
     return partitionReadyQueue(collectReadyQueue(intakeStore.listTakeovers(), {
       ...readyQueueSources(store, intakeStore),
@@ -1886,7 +1926,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     const report = await reconcileDisableWindow({
       window: current.window,
       executionStore, intakeStore, nativeState, remoteBaseline: remoteTrackingOf,
-      headCommit: headCommitOf, countCommits: countCommitsBetween,
+      headCommit: readHead, countCommits: countCommitsBetween,
       remoteState: remoteStateOf, issueState: issueStateOf, pullRequests,
       settings: { before: current.window?.settings ?? null, after, diff: diffSettings(current.window?.settings, after) },
     })
@@ -1913,6 +1953,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     return results
   }
   const afterSchedulingResume = async recoveredResults => {
+    refreshTracking()
+    boardEvents.notify('resume')
+    eventTimers.rescheduleAll()
+    if (automationStartup) automationLoop.notify('resume', { delayMs: config?.automationStartupDelayMs ?? 3_000 })
     const generation = lifecycle.snapshot().generation
     const current = () => lifecycle.canAct() && lifecycle.snapshot().generation === generation
     try {
@@ -1989,27 +2033,57 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     ctx, stateDir, store, canReportDelivery, intakeStore, exchange, jointSource, managerHandoverStore, mainSettleStore, finalMergeStore, candidateStore, lifecycle, logger: svc('logger'),
   })
   const KEY_REPORT_TICK_MS = 15_000
-  let keyReportDebounce = null
+  const configuredIdleFallbackMs = Number(config?.idleFallbackMs ?? process.env.DSH_HIVE_IDLE_FALLBACK_MS)
+  const EVENT_IDLE_FALLBACK_MS = Number.isFinite(configuredIdleFallbackMs) && configuredIdleFallbackMs > 0 ? configuredIdleFallbackMs : IDLE_FALLBACK_MS
+  const eventTimers = createTimerRegistry()
+  const wrapNotifySync = (target, method, onDone) => {
+    if (!target || typeof target[method] !== 'function') return
+    const original = target[method].bind(target)
+    target[method] = (...args) => {
+      const result = original(...args)
+      try { onDone(result, ...args) } catch { /* notification observer must not break callers */ }
+      return result
+    }
+  }
+  const wrapNotifyAsync = (target, method, onDone) => {
+    if (!target || typeof target[method] !== 'function') return
+    const original = target[method].bind(target)
+    target[method] = async (...args) => {
+      const result = await original(...args)
+      try { onDone(result) } catch { /* notification observer must not break callers */ }
+      return result
+    }
+  }
+  const keyReportScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'keyReporting',
+    canAct: () => lifecycle.canAct(),
+    run: () => keyReporting.scan(),
+    resolveNext: () => resolveKeyReportNext({ keyReporting, activeMs: KEY_REPORT_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    debounceMs: 1_000,
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
   const scheduleKeyReportScan = () => {
-    if (keyReportDebounce !== null || !lifecycle.canAct()) return
-    keyReportDebounce = setTimeout(() => {
-      keyReportDebounce = null
-      keyReporting.scan().catch(() => {})
-    }, 1_000)
-    keyReportDebounce.unref?.()
+    if (!lifecycle.canAct()) return
+    keyReportScheduler.notify('assistant-message')
   }
   const onKeyReportSessionEvent = (_session, event) => {
     if (event?.type === 'assistant/message') scheduleKeyReportScan()
+    if (event?.type === 'turn/end' && lifecycle.canAct() && _session?.id && executionStore.hasSession?.(_session.id)) {
+      keyReportScheduler.notify('turn-end')
+      if (eventTimers.get('diagnosisRecovery')?.status().started) eventTimers.notify('diagnosisRecovery', 'turn-end')
+      eventTimers.notify('eventNotifications', 'turn-end')
+      eventTimers.notify('reminders', 'turn-end')
+      boardEvents.notify('turn-end')
+      eventTimers.notify('autoReview', 'turn-end')
+    }
   }
   ctx.on('session/event', onKeyReportSessionEvent)
-  const keyReportTimer = setInterval(() => { if (lifecycle.canAct()) keyReporting.scan().catch(() => {}) }, KEY_REPORT_TICK_MS)
-  keyReportTimer.unref?.()
-  const keyReportStartup = setTimeout(() => { if (lifecycle.canAct()) keyReporting.scan().catch(() => {}) }, 3_000)
+  keyReportScheduler.start()
+  const keyReportStartup = setTimeout(() => { if (lifecycle.canAct()) keyReportScheduler.runNow('startup').catch(() => {}) }, 3_000)
   keyReportStartup.unref?.()
   ctx.effect?.(() => () => {
-    clearInterval(keyReportTimer)
     clearTimeout(keyReportStartup)
-    if (keyReportDebounce !== null) clearTimeout(keyReportDebounce)
+    keyReportScheduler.dispose()
     if (typeof ctx.off === 'function') ctx.off('session/event', onKeyReportSessionEvent)
     keyReporting.dispose()
   }, 'ghost-hive: key reporting timers')
@@ -2039,7 +2113,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     logger: svc('logger'),
   })
   const supervisionPaused = () => {
-    try { return !lifecycle.canAct() || capacity.capacityService?.settings?.()?.paused === true } catch { return true }
+    try { return !lifecycle.canAct() || capacity.capacityService?.isPaused?.() === true } catch { return true }
   }
   const diagnosis = createDiagnosisService({
     stateDir,
@@ -2067,14 +2141,41 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // #226 Independent diagnosis (Sol) recovery poll: unref'd and cancellable; each
   // sweep only verifies still-pending requests and re-offers unconsumed waits.
   const configuredDiagnosisRecoveryMs = Number(config?.diagnosisRecoveryMs ?? process.env.DSH_HIVE_DIAGNOSIS_RECOVERY_MS)
-  const DIAGNOSIS_RECOVERY_MS = Number.isFinite(configuredDiagnosisRecoveryMs) && configuredDiagnosisRecoveryMs > 0 ? configuredDiagnosisRecoveryMs : 10_000
-  const diagnosisRecoveryTimer = setInterval(() => {
-    if (!lifecycle.canAct()) return
-    diagnosis.recoverPending().catch(error => {
+  const hasExplicitDiagnosisRecoveryMs = Number.isFinite(configuredDiagnosisRecoveryMs) && configuredDiagnosisRecoveryMs > 0
+  const DIAGNOSIS_RECOVERY_MS = hasExplicitDiagnosisRecoveryMs ? configuredDiagnosisRecoveryMs : 10_000
+  const runDiagnosisRecoveryIfNeeded = () => {
+    if (!lifecycle.canAct() || !hasPendingDiagnosisWork({ diagnosis, executionStore })) return
+    return diagnosis.recoverPending().catch(error => {
       try { svc('logger')?.warn?.('dsh-ghost-hive diagnosis recovery timer: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
     })
-  }, DIAGNOSIS_RECOVERY_MS)
-  diagnosisRecoveryTimer.unref?.()
+  }
+  const diagnosisRecoveryScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'diagnosisRecovery',
+    canAct: () => lifecycle.canAct(),
+    run: () => runDiagnosisRecoveryIfNeeded(),
+    resolveNext: () => resolveDiagnosisRecoveryNext({ diagnosis, executionStore, activeMs: DIAGNOSIS_RECOVERY_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+    onError: error => { try { svc('logger')?.warn?.('dsh-ghost-hive diagnosis recovery timer: ' + (error?.stack ?? error)) } catch { /* logger optional */ } },
+  }))
+  let diagnosisRecoveryTimer = null
+  if (hasExplicitDiagnosisRecoveryMs) {
+    // Preserve explicit #226 configured interval contract when caller overrides cadence.
+    diagnosisRecoveryTimer = setInterval(() => {
+      if (!lifecycle.canAct()) return
+      diagnosis.recoverPending().catch(error => {
+        try { svc('logger')?.warn?.('dsh-ghost-hive diagnosis recovery timer: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
+      })
+    }, DIAGNOSIS_RECOVERY_MS)
+    diagnosisRecoveryTimer.unref?.()
+  } else {
+    wrapNotifyAsync(diagnosis, 'observeAnomaly', result => {
+      if (typeof result?.status === 'string' && result.status.includes('pending')) diagnosisRecoveryScheduler.notify('observe-anomaly')
+    })
+    wrapNotifyAsync(diagnosis, 'observeDeviation', result => {
+      if (typeof result?.status === 'string' && result.status.includes('pending')) diagnosisRecoveryScheduler.notify('observe-deviation')
+    })
+    diagnosisRecoveryScheduler.start()
+  }
   const readIssuePlanForManaged = async (space, intake) => {
     const repo = intake?.standalone
       ? resolveStandaloneBinding(space, intake, ctx.workspaceRegistry).repo
@@ -2148,34 +2249,102 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     nativeServices: () => ({ agents: ctx.get('agents'), sessionController: ctx.get('sessionController') }),
   })
   const PERIODIC_TICK_MS = 30_000
-  const periodicTimer = setInterval(() => {
-    if (!lifecycle.canAct()) return
-    eventNotifications.retry().catch(() => {})
-    reminders.scan().catch(() => {})
-    void reminders.checkWaits()
-    periodicReports.tick().catch(() => {})
-    // Recovery of deferred first-candidate reviews is a controlled retry of
-    // queued work only; it never touches manual pool entries or wakes managers.
-    autoReviewCoordinator?.retryPending?.().catch(error => { try { svc('logger')?.warn?.('dsh-ghost-hive auto review retry: ' + String(error?.message ?? error)) } catch { /* logger optional */ } })
-    // #155: piggyback the existing periodic cadence; lifecycle/active-space
-    // gates are enforced inside backgroundTick, and CI observations need no model.
-    ciFollowUp.backgroundTick().catch(() => {})
-  }, PERIODIC_TICK_MS)
-  periodicTimer.unref?.()
+  const eventNotificationScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'eventNotifications',
+    canAct: () => lifecycle.canAct(),
+    run: () => eventNotifications.retry(),
+    resolveNext: () => resolveEventNotificationNext({ eventNotifications, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  const reminderScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'reminders',
+    canAct: () => lifecycle.canAct(),
+    run: () => reminders.scan(),
+    resolveNext: () => resolveReminderNext({ reminders, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  const reminderWaitScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'reminderWaits',
+    canAct: () => lifecycle.canAct(),
+    run: () => reminders.checkWaits(),
+    resolveNext: () => resolveReminderWaitNext({ reminders, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  const periodicReportScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'periodicReports',
+    canAct: () => lifecycle.canAct(),
+    run: () => periodicReports.tick(),
+    resolveNext: () => resolvePeriodicReportNext({ periodicReports, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  // Recovery of deferred first-candidate reviews is a controlled retry of
+  // queued work only; it never touches manual pool entries or wakes managers.
+  const autoReviewScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'autoReview',
+    canAct: () => lifecycle.canAct(),
+    run: () => autoReviewCoordinator?.retryPending?.(),
+    resolveNext: () => resolveAutoReviewNext({ reviewPool, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+    onError: error => { try { svc('logger')?.warn?.('dsh-ghost-hive auto review retry: ' + String(error?.message ?? error)) } catch { /* logger optional */ } },
+  }))
+  // #155: lifecycle/active-space gates are enforced inside backgroundTick, and
+  // CI observations need no model; only active watches keep the 30s cadence.
+  const ciFollowUpScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'ciFollowUp',
+    canAct: () => lifecycle.canAct(),
+    run: () => ciFollowUp.backgroundTick(),
+    resolveNext: () => resolveCiFollowUpNext({ ciFollowUp, store, activeMs: PERIODIC_TICK_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  wrapNotifySync(eventNotifications, 'saveRule', () => eventNotificationScheduler.notify('rule-saved'))
+  wrapNotifySync(eventNotifications, 'setRuleEnabled', () => eventNotificationScheduler.notify('rule-toggled'))
+  wrapNotifySync(eventNotifications, 'deleteRule', () => eventNotificationScheduler.reschedule())
+  wrapNotifySync(reminders, 'saveRule', () => reminderScheduler.reschedule())
+  wrapNotifySync(reminders, 'setRuleEnabled', () => reminderScheduler.reschedule())
+  wrapNotifySync(reminders, 'deleteRule', () => reminderScheduler.reschedule())
+  wrapNotifySync(periodicReports, 'configure', () => periodicReportScheduler.reschedule())
+  wrapNotifyAsync(ciFollowUp, 'trackPullRequest', result => { if (result?.registered) ciFollowUpScheduler.notify('ci-tracked') })
+  wrapNotifySync(ciFollowUp, 'registerCandidate', () => ciFollowUpScheduler.notify('ci-registered'))
+  eventNotificationScheduler.start()
+  reminderScheduler.start()
+  reminderWaitScheduler.start()
+  periodicReportScheduler.start()
+  autoReviewScheduler.start()
+  ciFollowUpScheduler.start()
   // #174 scheduled repository-description version checks. This is the plugin's
   // own unref'd poller, not an OS/cron task. Each tick only reads local config
   // and deterministic Git HEAD for already-initialized business repositories;
   // no model is called unless a version actually changed. Disabling the plugin
   // or stopping the Host clears the timer; persisted config and baselines remain.
   const configuredPollMs = Number(config?.repoCheckPollMs)
+  const hasExplicitRepoCheckPoll = (Number.isFinite(configuredPollMs) && configuredPollMs > 0) || typeof config?.repoCheckNow === 'function'
   const REPO_CHECK_POLL_MS = Number.isFinite(configuredPollMs) && configuredPollMs > 0 ? configuredPollMs : 60_000
-  const repoCheckTimer = setInterval(() => {
-    if (!lifecycle.canAct()) return
-    repoDescriptions.tickRepoChecks().catch(error => {
-      try { svc('logger')?.warn?.('dsh-ghost-hive repo description check tick: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
-    })
-  }, REPO_CHECK_POLL_MS)
-  repoCheckTimer.unref?.()
+  let lastRepoCheckResults = null
+  const runRepoChecksIfNeeded = () => {
+    if (!lifecycle.canAct() || !hasEnabledActiveRepoChecks({ store, repoDescriptions })) return
+    return repoDescriptions.tickRepoChecks()
+      .then(results => { lastRepoCheckResults = Array.isArray(results) ? results : lastRepoCheckResults; return results })
+      .catch(error => {
+        try { svc('logger')?.warn?.('dsh-ghost-hive repo description check tick: ' + (error?.stack ?? error)) } catch { /* logger optional */ }
+      })
+  }
+  const repoCheckScheduler = eventTimers.register(createAdaptiveScheduler({
+    name: 'repoChecks',
+    canAct: () => lifecycle.canAct(),
+    run: () => runRepoChecksIfNeeded(),
+    resolveNext: () => resolveRepoCheckNext({ store, repoDescriptions, lastResults: lastRepoCheckResults, activeMs: REPO_CHECK_POLL_MS, fallbackMs: EVENT_IDLE_FALLBACK_MS }),
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+    onError: error => { try { svc('logger')?.warn?.('dsh-ghost-hive repo description check tick: ' + (error?.stack ?? error)) } catch { /* logger optional */ } },
+  }))
+  let repoCheckTimer = null
+  wrapNotifySync(repoDescriptions, 'configureRepoChecks', () => { lastRepoCheckResults = null; if (!hasExplicitRepoCheckPoll) repoCheckScheduler.notify('repo-check-configured') })
+  if (hasExplicitRepoCheckPoll) {
+    // Preserve explicit short poll interval / injected fake clock used by deterministic tests.
+    repoCheckTimer = setInterval(() => { void runRepoChecksIfNeeded() }, REPO_CHECK_POLL_MS)
+    repoCheckTimer.unref?.()
+  } else {
+    repoCheckScheduler.start()
+  }
   // #103 per-repo discover-only notices: default OFF. The unref'd loop only
   // polls repos the user explicitly enabled; it never takes over or starts work.
   const discovery = createDiscoveryService({
@@ -2189,7 +2358,17 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     readEvents: sessionId => readSessionEvents(svc('sessionController'), sessionId, AbortSignal.timeout(5000)),
   })
   const configuredDiscoveryMs = Number(process.env.DSH_HIVE_DISCOVERY_INTERVAL_MS)
-  const discoveryLoop = startDiscoveryLoop(discovery, { intervalMs: Number.isFinite(configuredDiscoveryMs) && configuredDiscoveryMs > 0 ? configuredDiscoveryMs : 60_000 })
+  const discoveryLoop = eventTimers.register(createAdaptiveScheduler({
+    name: 'discovery', canAct: () => lifecycle.canAct(), run: () => discovery.tick(),
+    resolveNext: () => {
+      const { spaces, notices } = discovery.status()
+      const enabled = Object.entries(spaces).some(([id, space]) => activeSpace(id) && Object.values(space.repos ?? {}).some(repo => repo.enabled))
+      if (!enabled && !notices.some(row => ['pending', 'sending'].includes(row.status))) return null
+      return { mode: 'active', delayMs: configuredDiscoveryMs > 0 ? configuredDiscoveryMs : 60_000 }
+    }, fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  wrapNotifyAsync(discovery, 'configure', () => discoveryLoop.reschedule())
+  discoveryLoop.start()
   // #137: read-only background poll of already-taken-over issues. It runs while the
   // Web page is closed, persists cursors/changes, never needs a model and never
   // grants start/approval/requirement-change authority from external text.
@@ -2200,14 +2379,20 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     prFollowup: () => prFollowup,
     exec: execFileAsync, env: process.env, logger: svc('logger'),
     config, canPoll: () => lifecycle.canAct(), now: config.pollNow,
-    onEvents: result => eventNotifications.consumeEvents(result),
+    onEvents: result => {
+      boardEvents.notify('poll-events')
+      if (!automationStartup) eventTimers.notify('automation', 'poll-events')
+      eventNotificationScheduler.notify('poll-events')
+      ciFollowUpScheduler.notify('poll-events')
+      return eventNotifications.consumeEvents(result)
+    },
   })
   managedPoll.start()
   // #211: the Host lifecycle itself resumes durable unfinished work records on
   // startup and on a slow unref'd timer. No Web page or model turn is involved;
   // each run is single-flight and capped by the same trusted policy/threshold.
   const workRecordRecovery = createWorkRecordRecoveryService({
-    intervalMs: config?.workRecordRecoveryIntervalMs ?? 60_000,
+    intervalMs: config?.workRecordRecoveryIntervalMs ?? 0,
     startupDelayMs: config?.workRecordRecoveryStartupDelayMs ?? 0,
     logger: svc('logger'),
     run: ({ signal } = {}) => recoverWorkRecordsAutomatically({
@@ -2225,14 +2410,41 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       exec: execFileAsync, env: process.env,
     }).then(afterWorkRecords),
   })
-  if (config?.workRecordAutoRecovery !== false) workRecordRecovery.start()
+  if (config?.workRecordAutoRecovery !== false) {
+    workRecordRecovery.start()
+    if (config?.workRecordRecoveryIntervalMs == null) {
+      const recovery = eventTimers.register(createAdaptiveScheduler({
+        name: 'workRecords', canAct: () => lifecycle.canAct(), run: () => workRecordRecovery.trigger(),
+        resolveNext: () => workRecordStore.list().some(isRecoverableRecord)
+          ? { mode: 'active', delayMs: 60_000 } : null,
+        fallbackMs: EVENT_IDLE_FALLBACK_MS,
+      }))
+      wrapNotifySync(workRecordStore, 'save', record => {
+        if (isRecoverableRecord(record) && !workRecordRecovery.running) recovery.notify('pending-write', { delayMs: 60_000 })
+      })
+      recovery.start()
+    }
+  }
   // #156 event automation catches up missed source changes and verifies persisted
   // delivery receipts on restart without lifting user/space/Hive stop boundaries.
   const automation = createAutomationService({
     ctx, store, pollStore, executionStore, intakeStore, lifecycle, stateDir,
     refreshSource: () => managedPoll.tick(), config, logger: svc('logger'),
   })
-  automation.start()
+  let automationStartup = true
+  const automationLoop = eventTimers.register(createAdaptiveScheduler({
+    name: 'automation', canAct: () => lifecycle.canAct(),
+    startupDelayMs: config?.automationStartupDelayMs ?? 3_000,
+    run: () => {
+      const refreshSource = automationStartup && automation.listRules().length > 0
+      automationStartup = false
+      return automation.catchUp({ refreshSource })
+    },
+    resolveNext: () => automation.listDeliveries({ status: ['pending', 'registered', 'sending', 'needs-verification'] }).length
+      ? { mode: 'active', delayMs: config?.automationIntervalMs || 60_000 } : null,
+    fallbackMs: EVENT_IDLE_FALLBACK_MS,
+  }))
+  automationLoop.start()
   // Reads enforce the 30-day horizon. Startup must not prune persisted history.
   const sweep = () => {
     try {
@@ -2403,30 +2615,60 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     store, intakeStore, executionStore, reviewStore, offlineStore,
     decisions, ledger: suggestionLedger, lifecycle, workspaceRegistry: svc('workspaceRegistry') ?? {},
   })
+  function notifyIntakes(result) {
+    const keys = changedIntakeKeys(result)
+    const targets = []
+    for (const key of keys) {
+      const split = key.lastIndexOf('#')
+      const repoKey = key.slice(0, split), number = Number(key.slice(split + 1))
+      if (split <= 0 || !Number.isSafeInteger(number)) continue
+      targets.push({ repoKey, number })
+      trackExecution(executionStore.getByIssue(repoKey, number))
+      supervision?.noteChange(key)
+    }
+    capacity.capacityService?.notifyIntakeMutation?.(targets)
+  }
   function hookStoreMutations(store, methods) {
     for (const method of methods) {
       if (typeof store[method] !== 'function') continue
       const original = store[method].bind(store)
       store[method] = (...args) => {
         const result = original(...args)
+        boardEvents.notify(method)
         if (!lifecycle.canAct()) return result
         if (store === reviewStore) {
           const review = result?.record ?? result
-          if (review?.status === 'passed' && intakeStore.listTakeovers().some(item => item.queue?.after === `${review.repoKey}#${review.number}`)) {
+          if (review?.repoKey) capacity.capacityService?.invalidateIssue?.(review.repoKey, review.number, { spaceId: review.spaceId, reason: 'review-mutation' })
+          const dependents = review?.status === 'passed' ? intakeStore.listTakeovers().filter(item => item.queue?.after === intakeRecordKey(review)) : []
+          if (dependents.length) {
             intakeStore.refreshManagerOrder(item => managerOrderPassed(item, { intakeStore, executionStore, reviewStore }))
-            capacity.capacityService?.notifyIntakeMutation?.()
+            notifyIntakes({ records: dependents })
           }
+          autoReviewScheduler.notify('review-updated')
+          keyReportScheduler.notify('review-updated')
           return result
         }
-        if (store === intakeStore) capacity.capacityService?.notifyIntakeMutation?.()
+        const target = result?.record ?? result
+        if (store === intakeStore) {
+          notifyIntakes(result)
+        } else if (store === executionStore && target?.repoKey) {
+          trackExecution(target)
+          if (target.seats?.at(-1)?.status === 'released') {
+            capacity.capacityService?.invalidateIssue?.(target.repoKey, target.number, { spaceId: target.spaceId, reason: 'execution-mutation' })
+          }
+        }
         reminders.scan()
-        supervision?.noteChange()
+        reminderScheduler.reschedule()
+        keyReportScheduler.notify('store-mutation')
+        if (!hasExplicitDiagnosisRecoveryMs) diagnosisRecoveryScheduler.notify('store-mutation')
+        if (store === executionStore && target?.repoKey) supervision?.noteChange(intakeRecordKey(target))
         if (method === 'releaseSeat' && result?.released === true && result?.record?.id && autoReviewCoordinator) {
           const executionId = result.record.id
           autoReviewCoordinator.noteSettled(executionId)
             .then(outcome => {
               if (outcome && ['queued', 'replaced'].includes(outcome.status)) {
                 try { svc('logger')?.info?.(`dsh-ghost-hive: auto review ${outcome.status} for ${outcome.issueKey} candidate ${outcome.candidateCommit ?? outcome.candidate?.commit ?? ''}`) } catch { /* logger optional */ }
+                autoReviewScheduler.notify('candidate-queued')
               }
             })
             .catch(error => { try { svc('logger')?.warn?.('dsh-ghost-hive auto review arrival: ' + String(error?.message ?? error)) } catch { /* logger optional */ } })
@@ -2438,6 +2680,27 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   hookStoreMutations(intakeStore, ['takeOver', 'takeOverPlan', 'refreshPlan', 'recordProgressQuery', 'adjustScope', 'backfillManagerStandalone', 'bindStandaloneOwner', 'recordStandaloneOwnerHandoff'])
   hookStoreMutations(reviewStore, ['submitRound', 'clearReverification'])
   hookStoreMutations(executionStore, ['acquireSeat', 'releaseSeat', 'update'])
+  // Publish only successful writes. Reading the board must never refresh itself.
+  function notifyWrites(source, methods, after) {
+    for (const method of methods) wrapNotifySync(source, method, (result, input) => {
+      boardEvents.notify(method)
+      after?.(input, result)
+    })
+  }
+  notifyWrites(store, ['setSpaceLifecycle', 'removeSpace', 'updateRepository', 'bindWorkspace', 'enableMultiRepo'], ({ spaceId }) => {
+    if (!spaceId || !lifecycle.canAct()) return
+    refreshTracking(spaceId)
+    eventTimers.rescheduleAll()
+    capacity.capacityService?.invalidateSpace?.(spaceId, { reason: 'space-mutation' })
+  })
+  notifyWrites(store, ['createSpace', 'setManagerSession', 'updateSpace', 'setOwnerSession', 'updateOwnerSettings'])
+  notifyWrites(workRecordStore, ['save', 'remove'])
+  notifyWrites(participationStore, ['saveIssue'])
+  notifyWrites(exclusiveResourceStore, ['request', 'release', 'hold', 'unhold', 'recordRecovery', 'reclaim'])
+  notifyWrites(executionPrStore, ['register', 'update', 'remove'])
+  notifyWrites(reviewStore, ['start', 'recordFixAttempt', 'markReverification'])
+  notifyWrites(adjudicationStore, ['start', 'submitConclusion'])
+  notifyWrites(intakeStore, ['cancelIssue'], ({ repoKey, number }) => gitEvents.forget(repoKey + '#' + number))
   const startupScan = setTimeout(() => {
     if (!lifecycle.canAct()) return
     eventNotifications.retry().catch(() => {})
@@ -2448,7 +2711,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(periodicTimer); clearInterval(retentionTimer); clearInterval(repoCheckTimer); clearInterval(diagnosisRecoveryTimer); repoDescriptions.dispose(); discoveryLoop.stop(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(retentionTimer); if (repoCheckTimer !== null) clearInterval(repoCheckTimer); if (diagnosisRecoveryTimer !== null) clearInterval(diagnosisRecoveryTimer); eventTimers.disposeAll(); repoDescriptions.dispose(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -2511,6 +2774,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     answerContinuation.setCapacityService?.(capacity.capacityService)
     if (remoteService) remoteService.capacityService = capacity.capacityService
     const service = capacity.capacityService
+    if (lifecycle.canAct()) refreshTracking()
     if (service && typeof service.recoverOnStartup === 'function') {
       // Actual plugin registration is the only automatic restart trigger. It is
       // one-shot and obeys the lifecycle gate, space pause, manual-stop and scope
@@ -2689,6 +2953,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   })
 
   remoteService = registerHiveRemote(ctx, {
+    boardEvents,
     scheduling: { status: scheduling.status, change: scheduling.change },
     store, workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'), intakeStore, executionStore, worktreeStore,
     capacityService: capacity.capacityService, onboardingStore, modelSettings, reminders, eventNotifications, inboxReads, decisions, answerContinuation, lifecycleGate: lifecycle,
@@ -2721,7 +2986,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     get capacityBackfill() { return capacity.capacityBackfill },
     get capacityService() { return capacity.capacityService },
     get autoReviewCoordinator() { return autoReviewCoordinator },
-    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, coalesce, suggestions, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep },
+    supervision, supervisionSessions, diagnosis, periodicReports, discovery, inboxReads, decisions, consult, coalesce, suggestions, taskReturn, repoDescriptions, lifecycle, stateDir, retention: { sweep }, eventTimers,
     hiveDiagnostics: diagnosticsService,
     managerHandover, managerHandoverStore, ownerHandover, ownerHandoverStore,
     get managerHandoverStartup() { return managerHandoverStartup },
@@ -3591,7 +3856,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       worktreeMode: args.worktreeMode ?? null,
       workKind: args.workKind ?? null,
       verificationTarget: args.verificationTarget ?? null,
-      canExpand: id => canActInSpace(id) && lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
+      canExpand: id => canActInSpace(id) && lifecycle.canAct() && !capacity.capacityService?.isPaused?.(),
     }, taken => handoffTakenIssue(taken, exec.signal))
   }
 
@@ -3867,7 +4132,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
   // Child executors may read only the checks for their current registered worktree.
-  const executorCiProgress = (target, agent) => {
+  const executorCiProgress = async (target, agent) => {
     const intake = intakeStore.getTakeover(target)
     const session = agent?.session
     if (intake?.role !== 'child' || intake.standalone || !session?.id || intake.takeover?.state !== 'taken-over'
@@ -3878,7 +4143,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (current?.issueKey !== target.key || current.spaceId !== intake.spaceId || current.authorizationStop?.active
       || !['active', 'dispatched', 'waiting-input', 'waiting-verification', 'settled'].includes(current.status)) return null
     assertMainSessionHeader(agent)
-    return { found: true, ref: target, ciOnly: true, ci: ciFollowUp.progressFor(intake) }
+    return { found: true, ref: target, ciOnly: true, ci: await ciFollowUp.progressFor(intake) }
   }
   catalogTools.register(defineTool({
     name: 'hive_query_issue_progress',
@@ -3898,7 +4163,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       const target = parseWorkReference(args.reference)
-      const progress = executorCiProgress(target, exec.agent)
+      const progress = await executorCiProgress(target, exec.agent)
       if (progress) return progress
       const result = await executeProgressQuery({
         workingDirectory: svc('workingDirectory'),
@@ -3928,7 +4193,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           else if (skip) value.dispatchBlock = [skip.reason, skip.detail ?? skip.code].filter(Boolean).join(' · ')
         }
       }
-      if (result.found === true && result.record?.spaceId) value.ci = ciFollowUp.progressFor(result.record)
+      if (result.found === true && result.record?.spaceId) value.ci = await ciFollowUp.progressFor(result.record)
       if (result.waitingRemote || result.offlineReconcile) return value
       return withDownstreamRework(value, { intakeStore, executionStore, reviewStore, executionPrStore, integrationMergeStore: mergeStore, integrationSettleStore: settleStore, reworkStore })
     },
@@ -3973,7 +4238,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (receipt.wait.active && cwd) {
         try {
           const target = parseIssueReference(receipt.issueKey.replace(/^github\.com\//, ''))
-          const ci = executorCiProgress(target, exec.agent)?.ci
+          const ci = (await executorCiProgress(target, exec.agent))?.ci
           if (ci) receipt.ci = ci
         } catch { /* the original wait receipt remains authoritative */ }
       }
@@ -4588,7 +4853,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         for (const repair of synced) {
           const dispatched = await dispatchPostDeliveryRepair({
             repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), agents: svc('agents'), workingDirectory: svc('workingDirectory'), repairId: repair.id, signal: exec.signal,
-            intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.settings?.()?.paused === true,
+            intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.isPaused?.() === true,
             at: new Date().toISOString(), canAct: () => canActInSpace(space.id) ? { allowed: true } : { allowed: false, reason: 'space-not-active' },
           })
           repairResults.push({ repairId: repair.id, status: dispatched.repair.status, dispatched: dispatched.dispatched === true, queued: dispatched.queued === true, blocked: dispatched.blocked === true, deliveryId: dispatched.deliveryId ?? null, reason: dispatched.reason ?? null })
@@ -4789,7 +5054,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
     async execute(args, exec) {
       return executeOwnerSplit({
-        canAct: id => canActInSpace(id) && !capacity.capacityService?.settings?.()?.paused,
+        canAct: id => canActInSpace(id) && !capacity.capacityService?.isPaused?.(),
         listSpaces: () => store.listSpaces(),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore,
@@ -4824,7 +5089,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return executeExecutorSplitIssue({
         workingDirectory: svc('workingDirectory'),
         ...input,
-        canAct: id => canActInSpace(id) && !capacity.capacityService?.settings?.()?.paused,
+        canAct: id => canActInSpace(id) && !capacity.capacityService?.isPaused?.(),
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, arrangementStore, workStore: workRecordStore,
@@ -4859,7 +5124,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         replacement: args.replacement,
         preservedOutcomes: args.preservedOutcomes,
         downstream: args.downstream,
-        canAct: id => canActInSpace(id) && !capacity.capacityService?.settings?.()?.paused,
+        canAct: id => canActInSpace(id) && !capacity.capacityService?.isPaused?.(),
         listSpaces: () => store.listSpaces({ includeArchived: true }),
         workspaceRegistry: svc('workspaceRegistry'),
         intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore,
@@ -4977,7 +5242,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         mode: args.mode ?? null,
         handover: args.handover ?? null,
         sessionController,
-        canAct: () => lifecycle.canAct() && !capacity.capacityService?.settings?.()?.paused,
+        canAct: () => lifecycle.canAct() && !capacity.capacityService?.isPaused?.(),
       })
     },
   }))
@@ -5107,7 +5372,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
             })
             const dispatched = await dispatchPostDeliveryRepair({
               repairStore: postDeliveryRepairStore, executionStore, sessionController: svc('sessionController'), agents: svc('agents'), workingDirectory: svc('workingDirectory'), repairId: opened.repair.id, signal: exec.signal,
-              intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.settings?.()?.paused === true,
+              intakeStore, worktreeStore, startAuthorizationStore, verifiedRepairClose, capacityBackfill: capacity.capacityBackfill, capacityPaused: () => capacity.capacityService?.isPaused?.() === true,
               at: new Date().toISOString(), canAct: () => canActInSpace(target.space.id) ? { allowed: true } : { allowed: false, reason: 'space-not-active' },
             })
             const repair = dispatched.repair
@@ -5330,7 +5595,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (tracked.changed && canActInSpace(target.space.id)) {
         await ciFollowUp.refresh(target.intake).catch(error => svc('logger')?.warn?.('Hive CI initial read: ' + String(error?.code ?? 'unavailable')))
       }
-      const ci = ciFollowUp.progressFor(target.intake)
+      const ci = await ciFollowUp.progressFor(target.intake)
       return ci?.candidateSha === result.record.candidateCommit && ci.prNumber === result.record.pr.number ? { ...result, ci, ...withStage } : { ...result, ...withStage }
     },
   }))
@@ -6513,7 +6778,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (current.status === 'failed' || current.status === 'cancelled' || current.manualGate?.active === true || current.autoResendBlocked === true || current.authorizationStop?.active === true) {
       return { allowed: false, paused: false, reason: 'executor-inactive' }
     }
-    if (capacity.capacityService?.settings?.()?.paused === true) return { allowed: false, paused: true, reason: 'capacity-paused' }
+    if (capacity.capacityService?.isPaused?.() === true) return { allowed: false, paused: true, reason: 'capacity-paused' }
     const intake = intakeStore.getTakeover({ repoKey: current.repoKey, number: current.number })
     if (!intake || intake.spaceId !== watch.spaceId) return { allowed: false, paused: false, reason: 'intake-missing' }
     if (intake.cancelled === true || intake.state === 'cancelled' || intake.scope?.state === 'cancelled') return { allowed: false, paused: false, reason: 'intake-cancelled' }
@@ -7023,7 +7288,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       },
     },
     async execute(args, exec) {
-      return executorFollowUps.schedule({
+      return executorFollowUps.scheduleCurrent({
         agent: exec?.agent,
         reference: args.reference,
         delaySeconds: args.delaySeconds,
@@ -7195,7 +7460,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     sessions: svc('sessions'),
     sessionController: svc('sessionController'),
     canActInSpace,
-    isPaused: () => Boolean(capacity.capacityService?.settings?.()?.paused),
+    isPaused: () => Boolean(capacity.capacityService?.isPaused?.()),
     checkCapacity: typeof config?.checkParticipantCapacity === 'function' ? config.checkParticipantCapacity : null,
     intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, workStore: workRecordStore, participationStore, exclusiveResourceStore,
     capacityCheck: input => capacity.capacityService?.checkSessionSlot?.(input) ?? { allowed: true },
@@ -7656,5 +7921,5 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   queueMicrotask(() => reconcileScheduling().catch(error => {
     svc('logger')?.warn?.('Hive 启动核对未完成，管理保持暂停：' + error.message)
   }))
-  return Object.assign(capacity, { periodicReports, keyReporting, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement })
+  return Object.assign(capacity, { periodicReports, keyReporting, managedPoll, eventNotifications, reminders, hiveRemote: remoteService, prFollowup, ciFollowUp, executorFollowUps, followUpStore, automation, pollHub: managedPoll.hub, deliveryReuse, cleanupService, cleanupAfterSettlement, eventTimers })
 }

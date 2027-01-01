@@ -188,7 +188,7 @@ function createCapacityHarness(t, { initialPlan, livePlans, pauseOnStart = false
       return { items: [{ sessionId: 'sess-current', cwd: wt, running: nativeState.running, agentAvailable: true, blank: false }] }
     },
   }
-  const workspaces = [{ id: 'ws-1', path: wt, title: 'issue-253', sessionIds: ['sess-current'], attachSession: async id => workspaces[0].sessionIds.push(id) }]
+  const workspaces = [{ id: 'ws-1', path: repo, title: 'repo', sessionIds: ['sess-current'], attachSession: async id => workspaces[0].sessionIds.push(id) }]
   const workspaceRegistry = {
     resolve() { return workspaces[0] },
     list() { return [...workspaces] },
@@ -200,7 +200,8 @@ function createCapacityHarness(t, { initialPlan, livePlans, pauseOnStart = false
       return ws
     },
   }
-  const agents = { get: id => ({ id, status: nativeState.running ? 'running' : 'idle', async whenIdle() {} }) }
+  const workingDirectory = { get: session => session.id === 'sess-current' ? wt : session.header.cwd }
+  const agents = { get: id => ({ id, session: { id, header: { cwd: repo } }, status: nativeState.running ? 'running' : 'idle', async whenIdle() {} }) }
   const subagents = { list: () => [], hasActiveChildren: () => false, async waitForTreeWork() { return false } }
   const jobs = { list: () => [] }
   const store = {
@@ -213,7 +214,7 @@ function createCapacityHarness(t, { initialPlan, livePlans, pauseOnStart = false
   }
   const ctx = {
     workspaceRegistry,
-    get: name => ({ sessionController, workspaceRegistry, agents, subagents, jobs }[name] ?? undefined),
+    get: name => ({ workingDirectory, sessionController, workspaceRegistry, agents, subagents, jobs }[name] ?? undefined),
     on() {},
   }
   let dispose = null

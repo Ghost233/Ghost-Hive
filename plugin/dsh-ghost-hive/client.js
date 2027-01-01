@@ -5534,8 +5534,19 @@ window.__ModuleLoader__.load({
           setBusyAction(current => (current === busyKey ? null : current))
         }
       }, [busyAction, callRemote, load, t])
-      useEffect(() => { let cancelled = false; callRemote('board', {}).then(next => { if (!cancelled) setBoard(next) }, err => { if (!cancelled) setError(err.message) }); return () => { cancelled = true } }, [callRemote])
-      useEffect(() => statusStore?.subscribe(() => { setBoard(statusStore.snapshot()); setError(null) }), [statusStore])
+      useEffect(() => {
+        const liveStore = typeof statusStore?.snapshot === 'function' && typeof statusStore?.subscribe === 'function'
+        if (liveStore) {
+          const initial = statusStore.snapshot()
+          if (initial !== null && initial !== undefined) { setBoard(initial); setError(null) }
+          const unsubscribe = statusStore.subscribe(() => { setBoard(statusStore.snapshot()); setError(null) })
+          if (initial == null && typeof statusStore.kick === 'function') statusStore.kick()
+          return unsubscribe
+        }
+        let cancelled = false
+        callRemote('board', {}).then(next => { if (!cancelled) setBoard(next) }, err => { if (!cancelled) setError(err.message) })
+        return () => { cancelled = true }
+      }, [callRemote, statusStore])
       // Persist the board view (tab-scoped) so returning from a native session
       // restores the exact filters, drawer selection and section expansion.
       useEffect(() => {
@@ -7995,6 +8006,13 @@ window.__ModuleLoader__.load({
     // up immediately when the window regains visibility. Read-only: no state
     // write, no daemon process.
     const ENTRY_POLL_MS = 30_000
+    const BOARD_FALLBACK_POLL_MS = 5 * 60_000
+    const BOARD_EVENT_COALESCE_MS = 50
+    const BOARD_STREAM_BACKOFF_MS = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000]
+    const BOARD_EVENTS_ENDPOINT = 'hive/boardEvents'
+    const BOARD_EVENTS_MUX_PATH = '/api/remote.mux'
+    const BOARD_MUTATION_METHODS = new Set(['newManagerChat', 'managerChat', 'changeScheduling', 'setServiceModel', 'cancelIssues', 'stopIssue', 'continueIssue', 'adjustTaskPriority', 'createSpace', 'updateSpace', 'deleteSpace', 'bindWorkspace', 'updateRepository', 'enableMultiRepo', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'inboxAnswerPending', 'inboxDecide'])
+    const NATIVE_BOARD_EVENTS = ['api-session/added', 'api-session/removed', 'api-session/status', 'approval/request', 'user-questions/request']
 
     // DSH labels a session 'New' until turn/start, even after rename and notice delivery.
     // Reuse the sidebar's snapshot. Never create a turn just to change the native label.
@@ -8071,24 +8089,245 @@ window.__ModuleLoader__.load({
       return () => { unsubscribe(); region?.remove() }
     }
 
-    function createStatusStore({ callBoard }) {
+    let boardStreamIdSeq = 0
+    function nextBoardStreamId() {
+      if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID()
+      return 'hive-board-' + Date.now() + '-' + (++boardStreamIdSeq) + '-' + Math.random().toString(36).slice(2, 10)
+    }
+
+    // Opens the lightweight hive/boardEvents stream through real DSH transports:
+    // worker-local connection.rpc.open when present, otherwise /api/remote.mux via connection.openWebSocket.
+    function createBoardEventClient({
+      connection,
+      onReady,
+      onEvent,
+      onDisconnect,
+      onUnavailable,
+      setTimer = (fn, ms) => window.setTimeout(fn, ms),
+      clearTimer = id => window.clearTimeout(id),
+      randomId = nextBoardStreamId,
+    }) {
+      let stopped = false
+      let unavailable = false
+      let attempt = 0
+      let reconnectTimer = null
+      let activeCleanup = null
+
+      const clearReconnect = () => {
+        if (reconnectTimer !== null) { clearTimer(reconnectTimer); reconnectTimer = null }
+      }
+
+      const teardownActive = () => {
+        if (!activeCleanup) return
+        const cleanup = activeCleanup
+        activeCleanup = null
+        cleanup()
+      }
+
+      const scheduleReconnect = () => {
+        if (stopped || unavailable || reconnectTimer !== null) return
+        const delay = BOARD_STREAM_BACKOFF_MS[Math.min(attempt, BOARD_STREAM_BACKOFF_MS.length - 1)]
+        attempt += 1
+        reconnectTimer = setTimer(() => {
+          reconnectTimer = null
+          if (!stopped && !unavailable) open()
+        }, delay)
+      }
+
+      const dispatchValue = value => {
+        if (stopped || !value || typeof value !== 'object') return
+        if (value.type === 'ready') { attempt = 0; onReady?.(value); return }
+        if (value.type === 'changed') { onEvent?.(value); return }
+      }
+
+      const openLocalStream = () => {
+        const controller = new AbortController()
+        let closed = false
+        activeCleanup = () => {
+          if (closed) return
+          closed = true
+          controller.abort()
+        }
+        Promise.resolve().then(async () => {
+          try {
+            const iterable = connection.rpc.open('/api', BOARD_EVENTS_ENDPOINT, { args: {} }, controller.signal)
+            for await (const value of iterable) {
+              if (stopped || closed) break
+              dispatchValue(value)
+            }
+            if (!stopped && !closed) {
+              closed = true
+              activeCleanup = null
+              onDisconnect?.()
+              scheduleReconnect()
+            }
+          } catch (error) {
+            if (stopped || closed) return
+            closed = true
+            activeCleanup = null
+            if (error?.code === 'gateway/invocation-unavailable') {
+              unavailable = true
+              onUnavailable?.(error)
+              return
+            }
+            onDisconnect?.(error)
+            scheduleReconnect()
+          }
+        })
+      }
+
+      const openSocketStream = () => {
+        const streamId = randomId()
+        let socket
+        try { socket = connection.openWebSocket(BOARD_EVENTS_MUX_PATH) } catch (error) {
+          onDisconnect?.(error)
+          scheduleReconnect()
+          return
+        }
+        let closed = false
+        let opened = false
+        let terminal = false
+
+        const cleanup = (sendCancel) => {
+          if (closed) return
+          closed = true
+          socket.removeEventListener('open', onOpen)
+          socket.removeEventListener('message', onMessage)
+          socket.removeEventListener('error', onError)
+          socket.removeEventListener('close', onClose)
+          if (sendCancel && opened && !terminal && socket.readyState === 1) {
+            try { socket.send(JSON.stringify({ type: 'cancel', streamId })) } catch { /* closing */ }
+          }
+          if (socket.readyState < 2) {
+            try { socket.close(1000, 'dispose') } catch { /* closing */ }
+          }
+        }
+
+        const fail = (error, isUnavailable = false) => {
+          if (closed) return
+          activeCleanup = null
+          cleanup(false)
+          if (isUnavailable) {
+            unavailable = true
+            onUnavailable?.(error)
+            return
+          }
+          onDisconnect?.(error)
+          scheduleReconnect()
+        }
+
+        const onOpen = () => {
+          if (closed) return
+          opened = true
+          try {
+            socket.send(JSON.stringify({ type: 'open', streamId, endpoint: BOARD_EVENTS_ENDPOINT, payload: { args: {} } }))
+          } catch (error) {
+            fail(error)
+          }
+        }
+
+        const onMessage = event => {
+          if (closed) return
+          let frame
+          try { frame = JSON.parse(typeof event?.data === 'string' ? event.data : String(event?.data ?? '')) } catch { return }
+          if (!frame || typeof frame !== 'object' || frame.streamId !== streamId) return
+          if (frame.type === 'item') { dispatchValue(frame.value); return }
+          if (frame.type === 'error') {
+            terminal = true
+            fail(frame.error, frame.error?.code === 'gateway/invocation-unavailable')
+            return
+          }
+          if (frame.type === 'end') {
+            terminal = true
+            fail()
+          }
+        }
+
+        const onError = () => { fail() }
+        const onClose = () => { fail() }
+
+        socket.addEventListener('open', onOpen)
+        socket.addEventListener('message', onMessage)
+        socket.addEventListener('error', onError)
+        socket.addEventListener('close', onClose)
+        activeCleanup = () => cleanup(true)
+      }
+
+      const open = () => {
+        if (stopped || unavailable) return
+        clearReconnect()
+        teardownActive()
+        if (typeof connection?.rpc?.open === 'function') { openLocalStream(); return }
+        if (typeof connection?.openWebSocket === 'function') { openSocketStream(); return }
+        unavailable = true
+        onUnavailable?.()
+      }
+
+      return {
+        start() {
+          stopped = false
+          open()
+        },
+        reconnect() {
+          if (stopped) return
+          unavailable = false
+          attempt = 0
+          open()
+        },
+        stop() {
+          stopped = true
+          clearReconnect()
+          teardownActive()
+        },
+      }
+    }
+
+    function createStatusStore({
+      callBoard,
+      connection = null,
+      remote = null,
+      fallbackPollMs = BOARD_FALLBACK_POLL_MS,
+      degradedPollMs = ENTRY_POLL_MS,
+      coalesceMs = BOARD_EVENT_COALESCE_MS,
+    }) {
       let board = null
       let lastGoodAt = 0
       let inFlight = false
       let refreshAgain = false
       let started = false
+      let streamConnected = false
+      let lastHostStartedAt = null
+      let lastSeenRevision = null
+      let pollTimer = null
+      let coalesceTimer = null
+      let eventClient = null
       let releases = []
       const listeners = new Set()
       const emit = () => { for (const listener of [...listeners]) listener() }
+      const currentPollMs = () => (streamConnected ? fallbackPollMs : degradedPollMs)
+
+      const clearPollTimer = () => {
+        if (pollTimer !== null) { window.clearInterval(pollTimer); pollTimer = null }
+      }
+      const resetPollTimer = () => {
+        clearPollTimer()
+        if (!started) return
+        pollTimer = window.setInterval(tick, currentPollMs())
+      }
+      const clearCoalesce = () => {
+        if (coalesceTimer !== null) { window.clearTimeout(coalesceTimer); coalesceTimer = null }
+      }
       const refresh = async () => {
         if (inFlight) return
         inFlight = true
         try {
           const next = await callBoard()
+          if (!started) return
           board = next
           lastGoodAt = Date.now()
           emit()
         } catch {
+          if (!started) return
           // Preserve board data, but never report a stale running state after an RPC failure.
           if (board?.schedulingPhase) { board = { ...board, schedulingPhase: null }; emit() }
         } finally {
@@ -8096,31 +8335,108 @@ window.__ModuleLoader__.load({
           if (refreshAgain && started) { refreshAgain = false; tick() }
         }
       }
-      const tick = () => { void refresh() }
-      const staleTick = () => { if (!document.hidden && Date.now() - lastGoodAt > ENTRY_POLL_MS * 1.5) tick() }
+      const tick = () => { if (started) void refresh() }
+      const scheduleRefresh = () => {
+        if (!started) return
+        if (inFlight) { refreshAgain = true; return }
+        if (coalesceMs <= 0) { tick(); return }
+        if (coalesceTimer !== null) return
+        coalesceTimer = window.setTimeout(() => {
+          coalesceTimer = null
+          if (!started) return
+          if (inFlight) refreshAgain = true
+          else tick()
+        }, coalesceMs)
+      }
+      const staleTick = () => {
+        if (!document.hidden && Date.now() - lastGoodAt > currentPollMs() * 1.5) tick()
+      }
+      const setConnected = next => {
+        if (streamConnected === next) return
+        streamConnected = next
+        resetPollTimer()
+      }
+      const handleReady = frame => {
+        const hostStartedAt = frame?.hostStartedAt ?? null
+        const revision = typeof frame?.revision === 'number' ? frame.revision : null
+        lastHostStartedAt = hostStartedAt
+        if (revision !== null) lastSeenRevision = revision
+        setConnected(true)
+        // Sync once on every stream attach (initial closes HTTP->WS race, reconnect catches missed events).
+        scheduleRefresh()
+      }
+      const handleEvent = frame => {
+        const hostStartedAt = frame?.hostStartedAt ?? null
+        const revision = typeof frame?.revision === 'number' ? frame.revision : null
+        if (hostStartedAt !== null && lastHostStartedAt !== null && hostStartedAt !== lastHostStartedAt) {
+          lastHostStartedAt = hostStartedAt
+          lastSeenRevision = revision
+          scheduleRefresh()
+          return
+        }
+        if (revision !== null && lastSeenRevision !== null && revision <= lastSeenRevision) return
+        if (revision !== null) lastSeenRevision = revision
+        if (hostStartedAt !== null && lastHostStartedAt === null) lastHostStartedAt = hostStartedAt
+        scheduleRefresh()
+      }
       return {
         start() {
           if (started) return
           started = true
           tick()
-          // The owned interval lives in this component's lifecycle, not in a
-          // host-managed timer seat, so nothing outside can silently clear it;
-          // stop() clears it on unmount.
-          const interval = window.setInterval(tick, ENTRY_POLL_MS)
-          const onVisible = () => { if (!document.hidden) tick() }
+          resetPollTimer()
+          const onVisible = () => {
+            if (document.hidden) return
+            if (!streamConnected) eventClient?.reconnect()
+            staleTick()
+          }
           document.addEventListener('visibilitychange', onVisible)
           window.addEventListener('focus', staleTick)
           window.addEventListener('pointerdown', staleTick, { passive: true })
           window.addEventListener('keydown', staleTick, { passive: true })
-          releases = [
-            () => window.clearInterval(interval),
+          const cleanups = [
+            () => { clearPollTimer(); clearCoalesce() },
             () => document.removeEventListener('visibilitychange', onVisible),
             () => window.removeEventListener('focus', staleTick),
             () => window.removeEventListener('pointerdown', staleTick),
             () => window.removeEventListener('keydown', staleTick),
           ]
+          if (typeof remote?.$on === 'function') {
+            for (const eventName of NATIVE_BOARD_EVENTS) {
+              try {
+                const off = remote.$on(eventName, () => scheduleRefresh())
+                if (typeof off === 'function') cleanups.push(off)
+              } catch { /* interactions=none or event unavailable */ }
+            }
+          }
+          if (typeof connection?.rpc?.open === 'function' || typeof connection?.openWebSocket === 'function') {
+            eventClient = createBoardEventClient({
+              connection,
+              onReady: handleReady,
+              onEvent: handleEvent,
+              onDisconnect: () => setConnected(false),
+              onUnavailable: () => setConnected(false),
+            })
+            eventClient.start()
+            cleanups.push(() => { eventClient?.stop(); eventClient = null; setConnected(false) })
+          }
+          releases = cleanups
         },
-        stop() { for (const release of releases) release(); releases = []; started = false },
+        stop() {
+          started = false
+          streamConnected = false
+          lastHostStartedAt = null
+          lastSeenRevision = null
+          refreshAgain = false
+          for (const release of releases) release()
+          releases = []
+        },
+        handleConnectionReset() {
+          if (!started) return
+          eventClient?.reconnect()
+          if (inFlight) refreshAgain = true
+          else tick()
+        },
         kick() {
           if (!started) return
           if (inFlight) refreshAgain = true
@@ -8836,7 +9152,7 @@ window.__ModuleLoader__.load({
         } }
         const callRemote = async (method, args) => {
           const result = await ctx.connection.rpc.call('/api', 'hive/' + method, { args })
-          if (result?.ok && (method === 'newManagerChat' || method === 'managerChat' || method === 'changeScheduling' || method === 'setServiceModel' || method === 'cancelIssues')) statusStore.kick()
+          if (result?.ok && BOARD_MUTATION_METHODS.has(method)) statusStore.kick()
           if (!result?.ok) {
             const err = new Error(result?.error?.message ?? 'hive/' + method + ' failed')
             err.code = result?.error?.code
@@ -9023,6 +9339,8 @@ window.__ModuleLoader__.load({
         const entryClicks = createEntryClickBus()
         const statusStore = createStatusStore({
           callBoard: () => callRemote('board', {}),
+          connection: ctx.connection,
+          remote: ctx.get?.('remote') ?? null,
         })
         ctx.effect(() => showNativeWaits(statusStore, openSession, t), 'ghost-hive: native approval and question alerts')
         ctx.effect(() => () => statusStore.stop(), 'ghost-hive: status store lifecycle')
@@ -9030,9 +9348,9 @@ window.__ModuleLoader__.load({
           name: 'conversation.input.dock', id: 'ghost-hive-manager', order: 15, locale: NS,
           inject: () => ({ t, statusStore }),
         }, ManagerComposerHint)), 'ghost-hive: first manager turn')
-        // A reconnected wire repulls immediately (official connection event).
+        // A reconnected wire reconnects the event stream and repulls immediately (official connection event).
         if (typeof ctx.on === 'function') {
-          ctx.effect(() => ctx.on('connection/reset', () => statusStore.kick()), 'ghost-hive: refresh on reconnect')
+          ctx.effect(() => ctx.on('connection/reset', () => statusStore.handleConnectionReset()), 'ghost-hive: refresh on reconnect')
         }
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ t, ruleProps, callRemote, openSession, unarchiveSession: typeof ctx.get('uiWorkspace')?.unarchiveSession === 'function' ? unarchiveSession : undefined, startConsult, discuss: discussWithManager, statusStore, handoffUnclaimed, prepareDraft, continueInspection, entryClicks, startModelDraft, copyModelDraft }),

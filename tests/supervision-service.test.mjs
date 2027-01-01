@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import childProcess, { execFileSync } from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { readHead } from '../plugin/dsh-ghost-hive/lib/async-git.js'
 import { openExecutionStore } from '../plugin/dsh-ghost-hive/lib/execution-store.js'
 import { openWorktreeStore } from '../plugin/dsh-ghost-hive/lib/worktree-store.js'
 import { openIterationStore } from '../plugin/dsh-ghost-hive/lib/iteration-store.js'
@@ -97,6 +99,7 @@ function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pen
       return { records: eventsOf(address.sessionId).map(event => ({ type: 'event', event })), hasMore: false }
     },
   }
+  const listeners = new Map()
   const ctx = {
     get(name) {
       if (name === 'sessionController') return sessionController
@@ -109,7 +112,8 @@ function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pen
       if (name === 'subagents') return { waitForTreeWork: async () => false }
       return undefined
     },
-    on() {},
+    on(name, handler) { listeners.set(name, handler) },
+    effect(register) { const dispose = register(); if (dispose) t.after(dispose) },
   }
   const recordOf = number => store.getByIssue(REPO, number)
   const headOf = worktree => {
@@ -132,7 +136,7 @@ function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pen
       const session = sessions.get(targetRecord.sessionId)
       if (!session) throw new Error('session unavailable for evidence')
       return {
-        headCommit: headOf(targetRecord.worktreePath), issueState: 'OPEN', body: targetIntake.bodyExcerpt,
+        headCommit: await readHead(targetRecord.worktreePath), issueState: 'OPEN', body: targetIntake.bodyExcerpt,
         events: structuredClone(eventsOf(targetRecord.sessionId)), eventsReadable: true,
         nativeRunning: session.running === true, queueLength: 0, pendingInput: [...session.pendingInput],
       }
@@ -183,7 +187,7 @@ function makeHarness(t, { numbers = [7], capacity = 1, lifecycleGate = null, pen
     return headOf(worktree)
   }
   const addEvent = (sessionId, event) => { const list = eventsOf(sessionId); list.push({ seq: ++seq, ...event }); eventsBySession.set(sessionId, list) }
-  return { sessionController, dir, store, worktreeStore, intakes, space, sessions, created, prompted, recallRequests, eventsOf, eventsBySession, recordOf, headOf, capacityService, supervision, settleLatest, commit, addEvent, baseCommit }
+  return { listeners, sessionController, dir, store, worktreeStore, intakes, space, sessions, created, prompted, recallRequests, eventsOf, eventsBySession, recordOf, headOf, capacityService, supervision, settleLatest, commit, addEvent, baseCommit }
 }
 
 test('recall checks the parent plan in the same space for a released child', async t => {
@@ -666,4 +670,45 @@ test('supervision recall detects a fresh native manual stop or read-only questio
   assert.equal(questioning.recordOf(7).manualGate, undefined)
   const qDoc = JSON.parse(fs.readFileSync(qFile, 'utf8'))
   assert.equal(qDoc.executions.find(item => item.id === questioning.recordOf(7).id).handoffRecall, undefined)
+})
+
+test('supervision checks changed commits without blocking the Host', async t => {
+  const h = makeHarness(t)
+  await h.capacityService.tick()
+  h.commit(7, 'advance before handoff')
+  h.settleLatest(7)
+  const sync = childProcess.execFileSync
+  const calls = []
+  try {
+    childProcess.execFileSync = (cmd, args, options) => {
+      if (cmd === 'git') calls.push(args.slice(2))
+      return sync(cmd, args, options)
+    }
+    syncBuiltinESMExports()
+    await h.supervision.scan('manual')
+  } finally {
+    childProcess.execFileSync = sync
+    syncBuiltinESMExports()
+  }
+  assert.deepEqual(calls, [])
+  assert.equal(h.recallRequests.length, 0)
+})
+
+test('a burst of native events rechecks only the affected session and one trailing barrier', async t => {
+  const h = makeHarness(t, { numbers: [7, 8], capacity: 2 })
+  await h.capacityService.tick()
+  const target = h.recordOf(7).sessionId
+  assert.ok(target && h.recordOf(8).sessionId !== target)
+  await new Promise(resolve => setTimeout(resolve, 550))
+  const reads = []
+  const events = h.sessionController.events
+  h.sessionController.events = async request => { reads.push(request.address.sessionId); return events(request) }
+  const emit = h.listeners.get('session/event')
+  emit({ id: target }, { type: 'turn/end' })
+  await new Promise(resolve => setTimeout(resolve, 550))
+  const single = reads.splice(0)
+  assert.ok(single.length > 0 && single.every(id => id === target))
+  for (let i = 0; i < 25; i++) emit({ id: target }, { type: 'turn/end' })
+  await new Promise(resolve => setTimeout(resolve, 550))
+  assert.deepEqual(reads, single)
 })
