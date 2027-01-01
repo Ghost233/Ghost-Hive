@@ -1984,7 +1984,6 @@ export function createCapacityService(ctx, deps, config = {}) {
       }
     }
     if (activeTickCount > 0) {
-      deferredPrecheck = true
       return { released, lifted, deferred: true, granted: [], occupied: null, results: [] }
     }
     if (startAuthorization && gateOpen() && !disposed && !settings?.paused()) await preflightStartAuthorization()
@@ -2054,37 +2053,43 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
   }
   const sessionManaged = sessionId => typeof sessionId === 'string' && managedSessions.has(sessionId)
-  function isManagedRecord(record) {
-    return (record.sessions ?? []).some(entry => sessionManaged(entry.sessionId))
-  }
-  // Sync every managed record (not just the one that fired) so the native barrier,
-  // which settles slightly after turn/end, is reliably observed. A short delayed
-  // retry catches the join after the last event of a round without any daemon.
-  // Coalesce activity that arrives during a scan. The captured state may predate
-  // the final turn/end even after the delayed retry has fired.
-  let syncPending = false
-  function syncAllManaged() {
-    if (disposed || !gateOpen()) return
-    if (syncing) { syncPending = true; return }
-    syncPending = false
+  // Preserve events received while native settlement is in flight. An old session
+  // can still signal the join of a transferred round, so match its lineage too.
+  const pendingSessions = new Set()
+  const settleRetries = new Map()
+  function syncPendingSessions() {
+    if (syncing || disposed || !gateOpen() || pendingSessions.size === 0) return
     syncing = true
-    ;(async () => {
+    queueMicrotask(async () => {
       try {
+        const batch = new Set(pendingSessions)
+        pendingSessions.clear()
         for (const record of executionStore.list()) {
-          if (record.sessionId && isManagedRecord(record)) await syncManagedIssue(record.repoKey, record.number)
+          if (disposed || !gateOpen()) break
+          if (!record.sessionId || (!batch.has(record.sessionId) && !record.sessions?.some(entry => batch.has(entry.sessionId)))) continue
+          await syncManagedIssue(record.repoKey, record.number)
         }
+      } catch (error) {
+        getSvc('logger')?.warn?.('dsh-ghost-hive settle: ' + (error?.code ?? 'unavailable'))
       } finally {
         syncing = false
-        if (syncPending) syncAllManaged()
+        syncPendingSessions()
       }
-    })().catch(() => {})
+    })
   }
   function settleManaged(sessionId) {
-    if (disposed || !gateOpen()) { if (!gateOpen()) block('capacity-settle'); return }
-    if (!sessionManaged(sessionId)) return
-    syncAllManaged()
-    const timer = setTimeout(() => { retryTimers.delete(timer); syncAllManaged() }, 400)
-    retryTimers.add(timer)
+    if (disposed || !sessionManaged(sessionId) || !gateOpen()) return
+    pendingSessions.add(sessionId)
+    syncPendingSessions()
+    // One trailing check per session covers the native barrier after turn/end.
+    clearTimeout(settleRetries.get(sessionId))
+    const timer = setTimeout(() => {
+      settleRetries.delete(sessionId)
+      if (disposed || !gateOpen()) return
+      pendingSessions.add(sessionId)
+      syncPendingSessions()
+    }, 400)
+    settleRetries.set(sessionId, timer)
     timer.unref?.()
   }
   function installSettleListener() {
@@ -3287,6 +3292,9 @@ export function createCapacityService(ctx, deps, config = {}) {
       clearExpansionTimer()
       for (const timer of retryTimers) clearTimeout(timer)
       retryTimers.clear()
+      for (const timer of settleRetries.values()) clearTimeout(timer)
+      settleRetries.clear()
+      pendingSessions.clear()
       if (authorizationNudgeTimer !== null) clearTimeout(authorizationNudgeTimer)
       authorizationNudgeTimer = null
       if (authorizationStopTimer !== null) clearTimeout(authorizationStopTimer)
