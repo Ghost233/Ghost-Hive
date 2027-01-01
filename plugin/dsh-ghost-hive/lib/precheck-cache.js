@@ -160,7 +160,17 @@ export function createPrecheckCache({
     const list = Array.isArray(items) ? items.filter(Boolean) : []
     const targets = onlyDirty ? list.filter(item => !isFresh(item)) : list
     if (targets.length === 0) return []
-    return Promise.all(targets.map(item => runLoad(item, { force, notify })))
+    // Bound fan-out during a cold start or missed-event reconciliation.
+    let index = 0
+    const results = []
+    async function worker() {
+      while (index < targets.length && !disposed && canRun() && !isPaused()) {
+        const i = index++
+        results[i] = await runLoad(targets[i], { force, notify })
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(2, targets.length) }, worker))
+    return results
   }
 
   function schedule(items, { onlyDirty = true, force = false } = {}) {
@@ -168,7 +178,7 @@ export function createPrecheckCache({
     const list = Array.isArray(items) ? items.filter(Boolean) : []
     const targets = onlyDirty && !force ? list.filter(item => !isFresh(item)) : list
     if (targets.length === 0) return false
-    for (const item of targets) void runLoad(item, { force })
+    void ensureAll(targets, { onlyDirty, force, notify: true })
     return true
   }
 
@@ -215,7 +225,7 @@ export function createPrecheckCache({
     }
     if (refresh && !disposed && canRun() && !isPaused()) {
       const targets = listItems().filter(item => (item?.spaceId ?? null) === (spaceId ?? null))
-      for (const item of targets) void runLoad(item, { force: true })
+      void ensureAll(targets, { force: true, notify: true })
     }
     return { invalidated: matchedKeys.length > 0, keys: matchedKeys }
   }
@@ -225,7 +235,7 @@ export function createPrecheckCache({
     for (const key of keys) markDirty(key)
     if (refresh && !disposed && canRun() && !isPaused()) {
       const targets = listItems()
-      for (const item of targets) void runLoad(item, { force: true })
+      void ensureAll(targets, { force: true, notify: true })
     }
     return { invalidated: keys.length > 0, keys }
   }

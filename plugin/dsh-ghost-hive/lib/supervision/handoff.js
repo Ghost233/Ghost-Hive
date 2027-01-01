@@ -7,7 +7,6 @@
 // re-queues it under the existing seat rules and delivers the recall to the
 // CURRENT effective executor session only. A delivered recall that still makes
 // no progress is suppressed and left to supervision (#214), never re-woken.
-import { execFileSync } from 'node:child_process'
 import { parseAcceptanceItems, fingerprintOf, dependencyBlockersOf, commitProgressOf } from '../resume-guidance.js'
 import { readCommitProgress } from '../async-git.js'
 import { redactSensitiveText } from '../redact.js'
@@ -216,8 +215,9 @@ function handoffBaseline(record, review, lastRound) {
   return { roundSessionId, currentSessionId, resumeHead, source, reviewFixGap, firstReview, baselineHead, reviewingRecall }
 }
 
-export async function readHandoffProgress(record, review, to) {
+export async function readHandoffProgress(record, review, to, known) {
   const { baselineHead: from } = handoffBaseline(record, review, latestRound(record))
+  if (known && known.from === from && known.to === to) return known
   const progress = await readCommitProgress({ worktreePath: record?.worktreePath, from, to })
   return { from, to, progress }
 }

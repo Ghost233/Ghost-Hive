@@ -405,6 +405,7 @@ export function createCapacityService(ctx, deps, config = {}) {
   let disposed = false
   let precheckTickScheduled = false
   let activeTickCount = 0
+  let deferredPrecheck = false
   const isPausedFlag = () => Boolean(settings?.paused?.() || capacityBackfillRef?.paused)
   function baselineHeadOf(record) {
     const storedHead = typeof record?.resume?.headCommit === 'string' && record.resume.headCommit !== '' ? record.resume.headCommit : null
@@ -481,7 +482,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     if (!recordSpaceActive(intakeRecord.spaceId)) return false
     if (!executionRecord || executionRecord.autoResendBlocked === true) return false
     if (recordHasUnknownDelivery(executionRecord)) return false
-    return releasesSeat(executionRecord) || Boolean(intakeRecord.standalone)
+    return releasesSeat(executionRecord)
   }
   function listPrecheckItems() {
     let intakes = []
@@ -532,10 +533,7 @@ export function createCapacityService(ctx, deps, config = {}) {
     const commitProgress = injected && typeof injected.commitProgress === 'string'
       ? injected.commitProgress
       : await readCommitProgress({ worktreePath: item.worktreePath, from: item.baselineHead, to: headCommit })
-    const needsSeparateHandoff = Boolean(item.execution?.handoffRecall || item.review?.status === 'in-review' || item.review?.status === 'fix-requested')
-    const handoffProgress = needsSeparateHandoff
-      ? await readHandoffProgress(item.execution, item.review, headCommit)
-      : { from: item.baselineHead, to: headCommit, progress: commitProgress }
+    const handoffProgress = await readHandoffProgress(item.execution, item.review, headCommit, { from: item.baselineHead, to: headCommit, progress: commitProgress })
     return {
       headCommit,
       commitProgress,
@@ -546,11 +544,13 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
   }
   function schedulePrecheckTick() {
-    if (disposed || precheckTickScheduled || activeTickCount > 0 || !gateOpen() || isPausedFlag()) return
+    if (disposed || precheckTickScheduled || !gateOpen() || isPausedFlag()) return
+    if (activeTickCount > 0) { deferredPrecheck = true; return }
     precheckTickScheduled = true
     queueMicrotask(() => {
       precheckTickScheduled = false
-      if (disposed || activeTickCount > 0 || !gateOpen() || isPausedFlag()) return
+      if (disposed || !gateOpen() || isPausedFlag()) return
+      if (activeTickCount > 0) { deferredPrecheck = true; return }
       runTick()
     })
   }
@@ -1187,7 +1187,7 @@ export function createCapacityService(ctx, deps, config = {}) {
       const freshCommitProgress = typeof evidence?.commitProgress === 'string'
         ? evidence.commitProgress
         : await readCommitProgress({ worktreePath: record.worktreePath, from: baselineHeadOf(record), to: checkedHead ?? null })
-      const freshHandoffProgress = await readHandoffProgress(record, freshReview, checkedHead ?? null)
+      const freshHandoffProgress = await readHandoffProgress(record, freshReview, checkedHead ?? null, { from: baselineHeadOf(record), to: checkedHead ?? null, progress: freshCommitProgress })
       evidence = { ...evidence, commitProgress: freshCommitProgress, handoffProgress: freshHandoffProgress }
       const baseDecision = planProgress(record, resumeIntake, evidence, freshReview)
       if (recall) {
@@ -1977,13 +1977,14 @@ export function createCapacityService(ctx, deps, config = {}) {
     }
     {
       const latestExec = executionStore.getByIssue(repoKey, issueNumber)
-      const latestIntake = intakeStore.listTakeovers().find(item => item.spaceId === latestExec?.spaceId && item.repoKey === latestExec?.repoKey && item.number === latestExec?.number)
+      const latestIntake = freshIntakeOf(latestExec)
       if (latestExec && latestIntake) {
         precheckCache.invalidateIssue(repoKey, issueNumber, { spaceId: latestExec.spaceId, reason: 'settle-transition', refresh: false })
         await precheckIssue(latestExec, latestIntake, { force: true })
       }
     }
     if (activeTickCount > 0) {
+      deferredPrecheck = true
       return { released, lifted, deferred: true, granted: [], occupied: null, results: [] }
     }
     if (startAuthorization && gateOpen() && !disposed && !settings?.paused()) await preflightStartAuthorization()
@@ -2867,8 +2868,10 @@ export function createCapacityService(ctx, deps, config = {}) {
       return stopScheduled || nudgeScheduled
     },
     start() {
-      if (reviewAutoFix || reviewAutoRereview) return drainReviewQueue().then(() => runTick())
-      return runTick()
+      if (!gateOpen() || isPausedFlag() || disposed) return runTick()
+      // Explicit starts can follow external commits without a watcher (embedded hosts).
+      const start = () => precheckCandidates({ force: true }).then(() => runTick())
+      return reviewAutoFix || reviewAutoRereview ? drainReviewQueue().then(start) : start()
     },
     /** One-shot restart recovery for the production entry: verify missed
      * completions and refill only active, already-authorized ready work. It is
@@ -2998,6 +3001,7 @@ export function createCapacityService(ctx, deps, config = {}) {
         return { ...summary, results }
       } finally {
         activeTickCount -= 1
+        if (!activeTickCount && deferredPrecheck) { deferredPrecheck = false; schedulePrecheckTick() }
       }
     },
     /** #209: targeted answer continuation; never grants an unrelated waiting ticket. */

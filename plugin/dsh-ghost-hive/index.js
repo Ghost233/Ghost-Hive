@@ -2640,7 +2640,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           if (target?.repoKey && target.number) trackExecution(executionStore.getByIssue(target.repoKey, target.number))
         } else if (store === executionStore && target?.repoKey) {
           trackExecution(target)
-          capacity.capacityService?.invalidateIssue?.(target.repoKey, target.number, { spaceId: target.spaceId, reason: 'execution-mutation' })
+          if (target.seats?.at(-1)?.status === 'released') {
+            capacity.capacityService?.invalidateIssue?.(target.repoKey, target.number, { spaceId: target.spaceId, reason: 'execution-mutation' })
+          }
         }
         reminders.scan()
         reminderScheduler.reschedule()
