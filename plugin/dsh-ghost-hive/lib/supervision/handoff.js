@@ -7,8 +7,8 @@
 // re-queues it under the existing seat rules and delivers the recall to the
 // CURRENT effective executor session only. A delivered recall that still makes
 // no progress is suppressed and left to supervision (#214), never re-woken.
-import { execFileSync } from 'node:child_process'
 import { parseAcceptanceItems, fingerprintOf, dependencyBlockersOf, commitProgressOf } from '../resume-guidance.js'
+import { readCommitProgress } from '../async-git.js'
 import { redactSensitiveText } from '../redact.js'
 import { isFreshTaskReturn } from '../task-return/index.js'
 import { evaluateIssuePlanContinuation } from './plan-continuation.js'
@@ -198,6 +198,40 @@ function provenReviewFixGap({ record, review, lastRound, source, currentSessionI
   }
 }
 
+function handoffBaseline(record, review, lastRound) {
+  const roundSessionId = nonEmpty(lastRound?.sessionId) ? lastRound.sessionId : null
+  const currentSessionId = nonEmpty(record?.sessionId) ? record.sessionId : null
+  const resumeHead = nonEmpty(record?.resume?.headCommit) ? record.resume.headCommit : null
+  const source = recalledSource(record, review, lastRound)
+  const reviewFixGap = provenReviewFixGap({ record, review, lastRound, source, currentSessionId, roundSessionId })
+  const firstReview = source && review.status === 'in-review' && Array.isArray(review.rounds) && review.rounds.length === 0
+    && review.currentCandidate?.round === 1 && review.currentCandidate.ownerSessionId === currentSessionId
+    && review.executorSessionId === currentSessionId && review.executionId === record.id && review.issueKey === record.issueKey
+    && review.worktreePath === record.worktreePath && review.branch === record.branch
+    && record.seats?.at(-1)?.deliveryId === lastRound.id
+  const baselineHead = firstReview ? record.handoffRecall.headCommit
+    : reviewFixGap?.candidateCommit ?? resumeHead ?? (nonEmpty(record?.baseCommit) ? record.baseCommit : null)
+  const reviewingRecall = firstReview || (review?.status === 'in-review' && !!reviewFixGap)
+  return { roundSessionId, currentSessionId, resumeHead, source, reviewFixGap, firstReview, baselineHead, reviewingRecall }
+}
+
+export async function readHandoffProgress(record, review, to, known) {
+  const { baselineHead: from } = handoffBaseline(record, review, latestRound(record))
+  if (known && known.from === from && known.to === to) return known
+  const progress = await readCommitProgress({ worktreePath: record?.worktreePath, from, to })
+  return { from, to, progress }
+}
+
+function handoffProgress(evidence, record, from, to, reviewingRecall) {
+  if ('handoffProgress' in evidence) {
+    const result = evidence.handoffProgress
+    return result && result.from === from && result.to === to ? result.progress : 'unknown'
+  }
+  if (!reviewingRecall && typeof evidence.commitProgress === 'string') return evidence.commitProgress
+  if (!record?.worktreePath) return from && from === to ? 'same' : 'unknown'
+  return commitProgressOf({ worktreePath: record.worktreePath, from, to })
+}
+
 /**
  * Classify the latest settled round. Only 'omission' is eligible for the first
  * recall; every wait, receipt, progress, transfer, in-progress round and
@@ -217,31 +251,16 @@ export function classifyHandoffOmission({ record, intake = null, review = null, 
   const lastRound = latestRound(record)
   const lastRoundId = nonEmpty(lastRound?.id) ? lastRound.id : null
   const roundKey = lastRound ? lastRoundId + ':' + (Number.isSafeInteger(lastRound.endSeq) ? lastRound.endSeq : '?') : null
-  const roundSessionId = nonEmpty(lastRound?.sessionId) ? lastRound.sessionId : null
-  const currentSessionId = nonEmpty(record?.sessionId) ? record.sessionId : null
+  const { roundSessionId, currentSessionId, resumeHead, source, reviewFixGap, firstReview, baselineHead, reviewingRecall } = handoffBaseline(record, review, lastRound)
   const targetSessionId = currentSessionId
   const headRead = typeof evidence.headCommit === 'string' || evidence.headCommit === null
   const headCommit = nonEmpty(evidence.headCommit) ? evidence.headCommit : null
-  const resumeHead = nonEmpty(record?.resume?.headCommit) ? record.resume.headCommit : null
-  const source = recalledSource(record, review, lastRound)
-  const reviewFixGap = provenReviewFixGap({ record, review, lastRound, source, currentSessionId, roundSessionId })
-  const firstReview = source && review.status === 'in-review' && Array.isArray(review.rounds) && review.rounds.length === 0
-    && review.currentCandidate?.round === 1 && review.currentCandidate.ownerSessionId === currentSessionId
-    && review.executorSessionId === currentSessionId && review.executionId === record.id && review.issueKey === record.issueKey
-    && review.worktreePath === record.worktreePath && review.branch === record.branch
-    && record.seats?.at(-1)?.deliveryId === lastRound.id
-  const baselineHead = firstReview ? record.handoffRecall.headCommit
-    : reviewFixGap?.candidateCommit ?? resumeHead ?? (nonEmpty(record?.baseCommit) ? record.baseCommit : null)
   const resumeChecked = record?.resume?.checkedCount
   let baselineChecked = null
   if (source && reviewFixGap) baselineChecked = record.handoffRecall.checkedCount
   else if (Number.isSafeInteger(resumeChecked)) baselineChecked = resumeHead !== null ? resumeChecked : Math.min(resumeChecked, checkedCount)
   const newChecks = baselineChecked !== null && checkedCount > baselineChecked
-  const reviewingRecall = firstReview || (review?.status === 'in-review' && !!reviewFixGap)
-  const commitProgress = !reviewingRecall && typeof evidence.commitProgress === 'string'
-    ? evidence.commitProgress
-    : (!headCommit || !baselineHead ? 'unknown'
-      : (record?.worktreePath ? commitProgressOf({ worktreePath: record.worktreePath, from: baselineHead, to: headCommit }) : (headCommit === baselineHead ? 'same' : 'unknown')))
+  const commitProgress = handoffProgress(evidence, record, baselineHead, headCommit, reviewingRecall)
   const fingerprint = fingerprintOf({ headCommit, checkedCount })
   const issueState = evidence.issueState ?? intake?.issueState ?? null
   const evidenceSummary = { headCommit, baselineHead, commitProgress, checkedCount, baselineChecked, issueState }

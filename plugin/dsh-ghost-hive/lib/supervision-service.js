@@ -8,7 +8,7 @@
 // the native session and its seat remain intact.
 import path from 'node:path'
 import { serviceSelection } from './model-settings.js'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import { inspectWorktree } from './reuse/executor-reuse.js'
@@ -21,7 +21,8 @@ import { noticeMessage } from './reminders.js'
 import { readCurrentTurnUserText } from './github-issue.js'
 import { withOwningPlan, parseAcceptanceItems, planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from './resume-guidance.js'
 import { spaceLifecycleOf } from './store.js'
-import { planHandoffRecall, recallResolved, shouldResolveRecallState } from './supervision/handoff.js'
+import { readHead } from './async-git.js'
+import { readHandoffProgress, planHandoffRecall, recallResolved, shouldResolveRecallState } from './supervision/handoff.js'
 import { openFollowupVerificationStore, planFollowupVerification, classifyFollowupVerification, summarizeFollowupVerification, findingSummaries } from './supervision/followup.js'
 import { PLAN_WAIT_KIND } from './supervision/plan-continuation.js'
 import { isSummaryIntake } from './owner/convert.js'
@@ -218,14 +219,6 @@ export function createSupervisionService({
   }
   const native = () => (typeof nativeServices === 'function' ? nativeServices() : nativeServices) ?? {}
 
-  function headCommitOf(worktreePath) {
-    if (typeof worktreePath !== 'string' || worktreePath === '') return null
-    try {
-      const head = execFileSync('git', ['-C', worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-      return head === '' ? null : head
-    } catch { return null }
-  }
-
   function offlineBlockedOf(record) {
     const episode = offlineStore?.getByIssue?.(record.repoKey, record.number) ?? null
     return episode !== null && OFFLINE_BLOCKING.has(episode.state)
@@ -342,6 +335,13 @@ export function createSupervisionService({
       const changedAfterPlan = blocked()
       if (changedAfterPlan) return changedAfterPlan
     }
+    const reviewNow = () => reviewStore?.getLatestByIssue?.(latest.repoKey, latest.number) ?? task.review ?? null
+    const review = reviewNow()
+    const headCommit = await readHead(latest.worktreePath)
+    const handoffProgress = await readHandoffProgress(latest, review, headCommit)
+    const held = blocked()
+    if (held) return held
+    if (!isDeepStrictEqual(review, reviewNow())) return null
     const refreshed = executionStore.getById(record.id)
     if (!sameExecutionRound(refreshed, latest) || JSON.stringify(refreshed.handoffRecall ?? null) !== JSON.stringify(markerNow)) return null
     const evidence = {
@@ -349,7 +349,7 @@ export function createSupervisionService({
       issueState: intake.issueState ?? null,
       events: liveEvents,
       eventsReadable: task.eventsReadable === true,
-      headCommit: headCommitOf(latest.worktreePath),
+      headCommit, handoffProgress,
       manualGate: liveManualGate ?? null,
       nativeUnreadable: !nativeFacts.readable,
       nativeRunning: nativeFacts.running === true,
@@ -359,7 +359,7 @@ export function createSupervisionService({
       ...(issuePlan !== undefined ? { issuePlan } : {}),
       ...(activeParticipation ? { participation: activeParticipation } : {}),
     }
-    const decision = planHandoffRecall({ record: latest, intake: withOwningPlan(intake, intakeStore), review: reviewStore?.getLatestByIssue?.(latest.repoKey, latest.number) ?? task.review ?? null, evidence, now: nowMs })
+    const decision = planHandoffRecall({ record: latest, intake: withOwningPlan(intake, intakeStore), review, evidence, now: nowMs })
     const issueKey = latest.issueKey
     const followupPlan = planFollowupVerification({ record: latest, marker: markerNow, decision, now: nowMs })
     let followup = null
@@ -741,6 +741,9 @@ export function createSupervisionService({
     const managed = Array.isArray(options.issueKeys) && options.issueKeys.length > 0
       ? allManaged.filter(task => options.issueKeys.includes(task.record.issueKey))
       : allManaged
+    if (managed.length === 0 && allManaged.length > 0 && origin === 'events') {
+      return { origin, managed: 0, due: 0, checked: [], skipped: 'no-matching-tasks' }
+    }
     if (managed.length === 0) {
       if (!options.immediate) disarmFallback()
       if (!options.immediate) await recoverDiagnosis(null)
@@ -1215,12 +1218,27 @@ export function createSupervisionService({
 
   // Coalesce store changes: one debounced event scan, one fallback timer, and
   // nothing scheduled at all while no managed task exists.
-  function noteChange() {
+  const changedKeys = new Set()
+  let scanAll = false
+  function noteChange(issueKey) {
     if (disposed) return
-    if (listTasks().length === 0) { disarmFallback(); return }
-    armFallback()
+    if (typeof issueKey === 'string' && issueKey) changedKeys.add(issueKey)
+    else scanAll = true
     if (debounceTimer !== null) return
-    debounceTimer = timers.setTimeout(() => { debounceTimer = null; runScan('events') }, debounceMs)
+    if (listTasks().length === 0) {
+      changedKeys.clear()
+      scanAll = false
+      disarmFallback()
+      return
+    }
+    armFallback()
+    debounceTimer = timers.setTimeout(() => {
+      debounceTimer = null
+      const issueKeys = scanAll ? undefined : [...changedKeys]
+      scanAll = false
+      changedKeys.clear()
+      runScan('events', { issueKeys }).catch(error => logger?.warn?.('dsh-ghost-hive supervision: ' + error.message))
+    }, debounceMs)
     debounceTimer?.unref?.()
   }
 

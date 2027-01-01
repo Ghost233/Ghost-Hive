@@ -251,21 +251,21 @@ test('默认每天一次且时间可调：全局与单仓停用立即生效，�
   } finally { h.service.dispose(); fs.rmSync(h.root, { recursive: true, force: true }) }
 })
 
-test('版本读取来自真实 Git HEAD（只读确定性命令），无提交或非仓库返回明确失败原因', () => {
+test('版本读取来自真实 Git HEAD（只读确定性命令），无提交或非仓库返回明确失败原因', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hive-repo-ver-'))
   try {
-    assert.equal(readRepoVersion(path.join(root, 'missing')).ok, false)
+    assert.equal((await readRepoVersion(path.join(root, 'missing'))).ok, false)
     const repo = path.join(root, 'repo')
     fs.mkdirSync(repo)
     execFileSync('git', ['init', '-q'], { cwd: repo })
-    assert.equal(readRepoVersion(repo).ok, false, '无提交不算有效版本')
+    assert.equal((await readRepoVersion(repo)).ok, false, '无提交不算有效版本')
     execFileSync('git', ['-c', 'user.email=a@b.c', '-c', 'user.name=test', 'commit', '-q', '--allow-empty', '-m', 'one'], { cwd: repo })
-    const one = readRepoVersion(repo)
+    const one = await readRepoVersion(repo)
     assert.equal(one.ok, true)
     assert.match(one.commit, /^[0-9a-f]{40}$/)
     assert.equal(typeof one.branch, 'string')
     execFileSync('git', ['-c', 'user.email=a@b.c', '-c', 'user.name=test', 'commit', '-q', '--allow-empty', '-m', 'two'], { cwd: repo })
-    const two = readRepoVersion(repo)
+    const two = await readRepoVersion(repo)
     assert.notEqual(two.commit, one.commit)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })

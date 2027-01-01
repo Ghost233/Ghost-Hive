@@ -209,6 +209,16 @@ async function setup(t, { mode = 'full', capacity = 5, issues = null } = {}) {
   }
   const agents = new Map()
   const liveSessions = new Map()
+  const workingDirectory = {
+    get: session => controller.sessions.get(session.id)?.cwd,
+    async set(agent, cwd) {
+      const session = controller.sessions.get(agent.session.id)
+      assert.equal(session.cwd, agent.session.header.cwd)
+      assert.equal(path.dirname(path.dirname(cwd)), agent.session.header.cwd)
+      assert.equal(path.basename(path.dirname(cwd)), '.worktree')
+      session.cwd = cwd
+    },
+  }
   const ctx = {
     logger: { info() {}, warn() {} },
     workspaceRegistry,
@@ -218,7 +228,7 @@ async function setup(t, { mode = 'full', capacity = 5, issues = null } = {}) {
     jobs: null,
     sessions: { get(sessionId) { return liveSessions.get(sessionId) } },
     permissionPresets: { set() {} },
-    get(name) { return { workspaceRegistry, sessionController: controller, agents: ctx.agents, subagents: ctx.subagents, jobs: null, logger: ctx.logger }[name] },
+    get(name) { return { workingDirectory, workspaceRegistry, sessionController: controller, agents: ctx.agents, subagents: ctx.subagents, jobs: null, logger: ctx.logger }[name] },
     on(eventName, handler) { if (!listeners.has(eventName)) listeners.set(eventName, []); listeners.get(eventName).push(handler) },
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') t.after(() => dispose()) },
   }
@@ -226,8 +236,8 @@ async function setup(t, { mode = 'full', capacity = 5, issues = null } = {}) {
   controller.create = async request => {
     const out = await origControllerCreate({ ...request, cwd: request.cwd ?? workspaces.get(request.workspaceId)?.path })
     if (request?.workspaceId && sessionMembers.has(request.workspaceId)) sessionMembers.get(request.workspaceId).add(out.sessionId)
-    liveSessions.set(out.sessionId, { id: out.sessionId, snapshotEvents: () => controller.sessions.get(out.sessionId)?.events ?? [] })
-    agents.set(out.sessionId, { id: out.sessionId, get status() { return controller.sessions.get(out.sessionId)?.state.running ? 'running' : 'idle' }, whenIdle: async () => {}, model: { select() {} }, inject() {} })
+    liveSessions.set(out.sessionId, { id: out.sessionId, header: { cwd: controller.sessions.get(out.sessionId).cwd }, snapshotEvents: () => controller.sessions.get(out.sessionId)?.events ?? [] })
+    agents.set(out.sessionId, { id: out.sessionId, session: liveSessions.get(out.sessionId), get status() { return controller.sessions.get(out.sessionId)?.state.running ? 'running' : 'idle' }, whenIdle: async () => {}, model: { select() {} }, inject() {} })
     return out
   }
   const emit = (sessionId, type, data) => {

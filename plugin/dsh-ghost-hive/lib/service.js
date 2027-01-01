@@ -520,10 +520,16 @@ function answerContinuationOf(service) {
   })
   return service.answerContinuation
 }
+function notifyBoard(service, reason, immediate = false) {
+  const hub = service?.boardEvents
+  if (!hub) return
+  try { if (immediate && typeof hub.notifyImmediate === 'function') hub.notifyImmediate(reason); else if (typeof hub.notify === 'function') hub.notify(reason) } catch { /* notification must never break RPC */ }
+}
+
 export class HiveRemoteService extends TypertRemoteService {
   static inject = ['workspaceRegistry']
 
-  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, ownerAsync = null, scheduling = null }) {
+  constructor(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, ownerAsync = null, scheduling = null, boardEvents = null }) {
     super(ctx, SERVICE_KEY, { namespace: HIVE_REMOTE_NAMESPACE })
     this.managerCoordinator = managerHandover
     this.ownerCoordinator = ownerHandover
@@ -569,6 +575,7 @@ export class HiveRemoteService extends TypertRemoteService {
     this.coalesce = coalesce
     this.suggestionService = suggestions
     this.ownerAsync = ownerAsync
+    this.boardEvents = boardEvents
     hiveServiceInstance = this
   }
 
@@ -989,7 +996,9 @@ export class HiveRemoteService extends TypertRemoteService {
       if (!event) throw new Error('收件箱中没有该事项（可能已过期或不属于当前空间）。')
       if (!event.decisionEligible) throw new Error('该事项不提供收件箱业务决定；请打开来源会话或工单处理。')
       const payload = input !== null && typeof input === 'object' ? input : {}
-      return this.decisions.decide(event, payload)
+      const decided = this.decisions.decide(event, payload)
+      notifyBoard(this, 'decision')
+      return decided
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1375,13 +1384,17 @@ export class HiveRemoteService extends TypertRemoteService {
       // Buffered normal messages for a stopped ticket must never fire later;
       // native stop/cancel itself is never routed through or delayed by coalesce.
       try { this.coalesce?.cancelByIssue(repoKey, number) } catch { /* never block native stop */ }
-      return await stopManagedIssue({ executionStore: this.executionStore, intakeStore: this.intakeStore, ...this.nativeServices(), repoKey, number, signal })
+      const result = await stopManagedIssue({ executionStore: this.executionStore, intakeStore: this.intakeStore, ...this.nativeServices(), repoKey, number, signal })
+      notifyBoard(this, 'stop-issue', true)
+      return result
     } catch (error) { throw toRemoteError(error) }
   }
 
   async cancelIssues(input, signal) {
     try {
-      return await cancelBoardIssues(this, input, signal)
+      const result = await cancelBoardIssues(this, input, signal)
+      notifyBoard(this, 'cancel-issues', true)
+      return result
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1411,7 +1424,7 @@ export class HiveRemoteService extends TypertRemoteService {
   async continueIssue(repoKey, number, signal) {
     try {
       signal?.throwIfAborted()
-      return await continueManagedIssue({
+      const result = await continueManagedIssue({
         executionStore: this.executionStore,
         intakeStore: this.intakeStore,
         worktreeStore: this.worktreeStore,
@@ -1419,8 +1432,11 @@ export class HiveRemoteService extends TypertRemoteService {
         repoKey, number, signal,
         afterSettled: async () => {
           try { await this.capacityService?.syncIssue?.(String(repoKey), Number(number)) } catch { /* the settle listener or a later sync owns the lift */ }
+          notifyBoard(this, 'continue-settled')
         },
       })
+      notifyBoard(this, 'continue-issue', true)
+      return result
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1441,6 +1457,7 @@ export class HiveRemoteService extends TypertRemoteService {
       }
       if (typeof this.intakeStore?.setManualPriority !== 'function') throw new Error('接管台账不可用，无法调整人工优先级。')
       const result = this.intakeStore.setManualPriority({ repoKey: key, number: issueNumber, priority, sessionId: null, model: null })
+      notifyBoard(this, 'priority')
       return { record: result.record, previousPriority: result.previous, manualPriority: result.manualPriority }
     } catch (error) { throw toRemoteError(error) }
   }
@@ -1562,7 +1579,9 @@ export class HiveRemoteService extends TypertRemoteService {
 
   async createSpace(name, multiRepoMode, icon, color) {
     try {
-      return { space: this.store.createSpace({ name, multiRepoMode: multiRepoMode ?? false, icon, color }) }
+      const space = this.store.createSpace({ name, multiRepoMode: multiRepoMode ?? false, icon, color })
+      notifyBoard(this, 'space')
+      return { space }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -1736,13 +1755,16 @@ export class HiveRemoteService extends TypertRemoteService {
         throw new Error(`仍有在途工单 ${inFlight.map(item => item.key).join('、')}。请先完成工单，或在主会话中明确工单去向后解除绑定。`)
       }
       this.store.removeSpace({ spaceId })
+      notifyBoard(this, 'space')
       return { spaceId }
     } catch (error) { throw toRemoteError(error) }
   }
 
   async updateSpace(spaceId, name, icon, color) {
     try {
-      return { space: this.store.updateSpace({ spaceId, name, icon, color }) }
+      const space = this.store.updateSpace({ spaceId, name, icon, color })
+      notifyBoard(this, 'space')
+      return { space }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -2040,7 +2062,9 @@ export class HiveRemoteService extends TypertRemoteService {
     try {
       signal?.throwIfAborted()
       if (!this.capacityService || typeof this.capacityService.setDefaultCapacity !== 'function') throw new Error('容量控制入口未接入。')
-      return { settings: await this.capacityService.setDefaultCapacity(value) }
+      const settings = await this.capacityService.setDefaultCapacity(value)
+      notifyBoard(this, 'capacity')
+      return { settings }
     } catch (error) { throw toRemoteError(error) }
   }
 
@@ -2048,20 +2072,26 @@ export class HiveRemoteService extends TypertRemoteService {
     try {
       signal?.throwIfAborted()
       if (!this.capacityService || typeof this.capacityService.setOverrideCapacity !== 'function') throw new Error('容量控制入口未接入。')
-      return { settings: await this.capacityService.setOverrideCapacity(value ?? null) }
+      const settings = await this.capacityService.setOverrideCapacity(value ?? null)
+      notifyBoard(this, 'capacity')
+      return { settings }
     } catch (error) { throw toRemoteError(error) }
   }
 
   async setReviewCapacityDefault(value, signal) {
     try {
       if (!this.capacityService) throw new Error('容量服务未接入。')
-      return { settings: await this.capacityService.setDefaultReviewCapacity(value ?? null) }
+      const settings = await this.capacityService.setDefaultReviewCapacity(value ?? null)
+      notifyBoard(this, 'capacity')
+      return { settings }
     } catch (error) { throw toRemoteError(error) }
   }
   async setReviewCapacityOverride(value, signal) {
     try {
       if (!this.capacityService) throw new Error('容量服务未接入。')
-      return { settings: await this.capacityService.setReviewOverrideCapacity(value ?? null) }
+      const settings = await this.capacityService.setReviewOverrideCapacity(value ?? null)
+      notifyBoard(this, 'capacity')
+      return { settings }
     } catch (error) { throw toRemoteError(error) }
   }
   async schedulingStatus(signal) {
@@ -2073,7 +2103,9 @@ export class HiveRemoteService extends TypertRemoteService {
   async changeScheduling(action, expected, confirmed, signal) {
     try {
       signal?.throwIfAborted()
-      return await this.scheduling.change(action, expected, confirmed)
+      const result = await this.scheduling.change(action, expected, confirmed)
+      notifyBoard(this, 'scheduling', true)
+      return result
     } catch (error) { throw toRemoteError(error) }
   }
   async setCapacityPaused(paused, signal) {
@@ -2082,8 +2114,16 @@ export class HiveRemoteService extends TypertRemoteService {
       if (!this.capacityService || typeof this.capacityService.pause !== 'function') throw new Error('容量控制入口未接入。')
       const settings = paused === true ? this.capacityService.pause() : await this.capacityService.resume()
       this.supervision?.noteChange?.()
+      notifyBoard(this, 'capacity', true)
       return { settings }
     } catch (error) { throw toRemoteError(error) }
+  }
+
+  boardEventsStream(signal) {
+    if (!this.boardEvents || typeof this.boardEvents.stream !== 'function') {
+      return (async function* () { return })()
+    }
+    return this.boardEvents.stream(signal)
   }
 }
 
@@ -2096,7 +2136,13 @@ for (const method of REMOTE_EXPORTS) {
     addInitializer(initializer) { initializer.call(Object.create(HiveRemoteService.prototype)) },
   })
 }
+Remote({ name: 'boardEvents', mode: 'stream' })(HiveRemoteService.prototype.boardEventsStream, {
+  name: 'boardEventsStream',
+  private: false,
+  static: false,
+  addInitializer(initializer) { initializer.call(Object.create(HiveRemoteService.prototype)) },
+})
 
-export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, ownerAsync = null, scheduling = null }) {
-  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, worktreeStore, capacityService, onboardingStore, modelSettings, supervisionConfig, diagnosisConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, adjudicationStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, participationStore, exclusiveResourceStore, exchange, coalesce, suggestions, ownerAsync, scheduling })
+export function registerHiveRemote(ctx, { store, workspaceRegistry, intakeStore = null, executionStore = null, worktreeStore = null, capacityService = null, onboardingStore = null, modelSettings = null, supervisionConfig = null, diagnosisConfig = null, reminders = null, eventNotifications = null, supervisionEntries = null, supervision = null, diagnosis = null, inboxReads = null, decisions = null, answerContinuation = null, lifecycleGate = null, candidateStore = null, mainSettleStore = null, executionPrStore = null, reviewStore = null, adjudicationStore = null, mergeStore = null, repoDescriptions = null, discovery = null, startAuthorizationStore = null, managerHandover = null, ownerHandover = null, managerHandoverStore = null, ownerHandoverStore = null, lifecycle = null, canActSpace = null, queueAuthority = null, workRecordStore = null, participationStore = null, exclusiveResourceStore = null, exchange = null, coalesce = null, suggestions = null, ownerAsync = null, scheduling = null, boardEvents = null }) {
+  return new HiveRemoteService(ctx, { store, workspaceRegistry, intakeStore, executionStore, worktreeStore, capacityService, onboardingStore, modelSettings, supervisionConfig, diagnosisConfig, reminders, eventNotifications, supervisionEntries, supervision, diagnosis, inboxReads, decisions, answerContinuation, lifecycleGate, candidateStore, mainSettleStore, executionPrStore, reviewStore, adjudicationStore, mergeStore, repoDescriptions, discovery, startAuthorizationStore, managerHandover, ownerHandover, managerHandoverStore, ownerHandoverStore, lifecycle, canActSpace, queueAuthority, workRecordStore, participationStore, exclusiveResourceStore, exchange, coalesce, suggestions, ownerAsync, scheduling, boardEvents })
 }

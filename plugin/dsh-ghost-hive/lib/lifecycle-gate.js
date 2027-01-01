@@ -70,7 +70,7 @@ export function createSchedulingControl({ lifecycle, queue, pause, reconcile, pr
     if (action === 'reconcile' && current.phase !== 'active') {
       await reconcile()
     } else if (action === 'pause' && (current.phase === 'active' || pending) && confirmed === true) {
-      pause(Boolean(pending))
+      await pause(Boolean(pending))
       pending = null
     } else if (action === 'resume' && current.checkedAt && confirmed === true) {
       await resume({ kind: 'continue', generation: current.generation, disabledAt: current.disabledAt }, '在 Hive 全局设置中确认恢复')
@@ -205,6 +205,20 @@ export function openLifecycleGate(filePath, { now = nowIso, startup = false } = 
       requireCurrentLoad()
       if (state.phase === 'active' || (state.phase === 'awaiting-manual-resume' && cancelResume)) closeWindow(reason, inFlight, settings)
       return clone(state)
+    },
+    // Commit the closed gate before waiting for Git. A reload or reconciliation
+    // during capture must never inherit late observations from an older window.
+    async captureBaseline({ inFlight, settings, cancelResume, headCommit, remoteBaseline }) {
+      const closed = gate.beginDisable({ reason: 'settings', inFlight, settings, cancelResume })
+      for (const entry of closed.window.inFlight) {
+        if (!entry.worktreePath) continue
+        entry.headCommit = await headCommit(entry.worktreePath)
+        entry.remoteTracking = await remoteBaseline(entry, entry.worktreePath)
+      }
+      requireCurrentLoad()
+      if (state.phase !== 'disabled' || state.generation !== closed.generation) return
+      state.window.inFlight = closed.window.inFlight
+      persist()
     },
     /** Record reconciliation results; never opens the gate. */
     recordReconciliation({ report, settings = null, generation } = {}) {
@@ -565,8 +579,15 @@ export async function reconcileDisableWindow({ window, executionStore, intakeSto
   const entries = []
   const work = new Map((window.inFlight ?? []).map(entry => [entry.issueKey, entry]))
   if (window.reason === 'plugin-loaded') {
-    for (const entry of describeInFlight({ executionStore, intakeStore, remoteBaseline, includeOpen: true })) {
-      if (work.get(entry.issueKey)?.sessionId !== entry.sessionId) work.set(entry.issueKey, entry)
+    for (const entry of describeInFlight({ executionStore, intakeStore, includeOpen: true })) {
+      if (work.get(entry.issueKey)?.sessionId !== entry.sessionId) {
+        if (remoteBaseline && entry.worktreePath) {
+          const [repoKey, number] = entry.issueKey.split('#')
+          try { entry.remoteTracking = await remoteBaseline(executionStore.getByIssue(repoKey, Number(number)), entry.worktreePath) }
+          catch (error) { entry.remoteTracking = { refs: null, error: String(error?.message ?? error).slice(0, 300) } }
+        }
+        work.set(entry.issueKey, entry)
+      }
     }
   }
   for (const before of work.values()) {
@@ -578,9 +599,9 @@ export async function reconcileDisableWindow({ window, executionStore, intakeSto
     if (nativeState !== null && before.sessionId) {
       try { session = await nativeState(before.sessionId, record) } catch (error) { session = { error: String(error?.message ?? error).slice(0, 300) } }
     }
-    const headAfter = session?.worktree?.head ?? (record?.worktreePath ? headCommit(record.worktreePath) : null)
+    const headAfter = session?.worktree?.head ?? (record?.worktreePath ? await headCommit(record.worktreePath) : null)
     const newCommits = !before.headCommit || !headAfter ? null
-      : before.headCommit === headAfter ? 0 : countCommits(before.headCommit, headAfter, record.worktreePath)
+      : before.headCommit === headAfter ? 0 : await countCommits(before.headCommit, headAfter, record.worktreePath)
     const deliveriesAfter = deliveriesOf(record)
     const newDeliveries = deliveriesAfter.filter(delivery => !before.deliveries.some(old => old.id === delivery.id))
     let issue = { state: intake?.issueState ?? null, source: 'intake-store', status: intake?.issueState ? 'persisted' : 'unverified', error: null }

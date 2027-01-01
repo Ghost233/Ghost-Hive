@@ -118,6 +118,7 @@ export function openCapacityBackfill({
   isSessionWaiting = null,
   isExcludedSession = null,
   isParticipantHeld = null,
+  precheck = null,
 } = {}) {
   if (!intakeStore || typeof intakeStore.listTakeovers !== 'function') throw new SchedulerError('INTAKE_STORE_REQUIRED', '补位入口需要接管存储。')
   if (!executionStore || typeof executionStore.list !== 'function' || typeof executionStore.getByIssue !== 'function') throw new SchedulerError('EXECUTION_STORE_REQUIRED', '补位入口需要执行登记存储。')
@@ -502,6 +503,9 @@ export function openCapacityBackfill({
   }
 
   async function tick(options = {}) {
+    if (typeof precheck === 'function') {
+      await precheck(options)
+    }
     const { pending, ...summary } = start(options)
     const results = await Promise.all(pending)
     return { ...summary, results }
