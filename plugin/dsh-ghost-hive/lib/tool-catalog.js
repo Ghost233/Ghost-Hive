@@ -8,7 +8,7 @@ const groups = {
   space: 'create_space enable_multi_repo bind_workspace resolve_issue_owner update_owner',
   lifecycle: 'lifecycle pause_space archive_space resume_space unbind_space',
   manager: 'query_issue_progress read_project_map consult_owner takeover_issue plan_iteration',
-  owner: 'query_issue_progress list_repo_active_issues owner_arrange_tasks exchange read_project_map return_task_result',
+  owner: 'query_issue_progress owner_arrange_tasks exchange read_project_map return_task_result',
   execution: 'query_issue_progress exchange register_wait record_work return_task_result',
   review: 'read_review submit_review_round request_review_fix record_work',
   arbitration: 'submit_adjudication read_review record_work',
@@ -29,6 +29,7 @@ const groups = {
   participation: 'assign_plan_participants report_participant_result manage_plan_participant inspect_plan_participation',
   resources: 'exclusive_resource',
   handoff: 'owner_task_submit owner_task_status owner_task_execute',
+  discussion: 'list_repo_active_issues read_issue_discussion post_issue_discussion',
 }
 const names = Object.fromEntries(Object.entries(groups).map(([key, group]) => [key, group.split(' ').map(name => 'hive_' + name)]))
 
@@ -60,7 +61,7 @@ export function createHiveCatalog(host, roleFor) {
     install() {
       register(defineTool({
         name: 'hive_tools',
-        description: 'Load one optional Hive group next step, replacing the previous group. default resets. Space IDs/progress: status. Takeover/plan: manager. Bind: space. Start reviews: review_admin. Resubmit: followup. PR/merge: pr. Read work records: records. Recovery: recovery. Participants: participation. Exclusive resources: resources. Async owner handoff/maintenance: handoff. No permission changes.',
+        description: 'Load one optional Hive group next step, replacing the previous group. default resets. Space IDs/progress: status. Takeover/plan: manager. Bind: space. Start reviews: review_admin. Resubmit: followup. PR/merge: pr. Read work records: records. Issue discussion/active list: discussion. Recovery: recovery. Participants: participation. Exclusive resources: resources. Async owner handoff/maintenance: handoff. No permission changes.',
         parameters: { group: { type: 'string', required: true, enum: Object.keys(groups) } },
         output: {
           schema: { type: 'object', additionalProperties: false, properties: { tools: { type: 'array', required: true, items: { type: 'string' } } } },

@@ -6,6 +6,8 @@ import { createPollHub } from '../poll/hub.js'
 import { comparePollComments, commentContentHash, createManagedIssueFetcher } from '../poll/source.js'
 import { classifyTarget, buildReview, summaryOf, fingerprintTargets, classifyCommentChanges, decisionOfItems, deriveLedgerCloseReceipt } from '../external-change.js'
 import { classifyComment, parseWorkMarker, normalizeBody } from '../work-record/index.js'
+import { hasReliablePlanBaseline, planSyncWorkKey } from '../work-record/plan.js'
+import { evaluateCommentPlanStatus, evaluateCommentDiscussionStatus } from '../coordination/issue-discussion.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { spaceLifecycleOf } from '../store.js'
 
@@ -131,8 +133,40 @@ function commentItemsOf(result, comment) {
   }
 }
 
-function buildCommentEvent(issueKey, comment, result, now, eventId = null, edited = false) {
+function planEventFields(planMeta) {
+  if (!planMeta?.isPlan) return {}
+  return {
+    planComment: true,
+    ...(planMeta.planMalformed ? { planMalformed: true } : {}),
+    planAuthorized: planMeta.planAuthorized === true,
+    planEcho: planMeta.planEcho === true,
+    planChanged: planMeta.planChanged === true,
+    divisionChanged: planMeta.divisionChanged === true,
+    planDigest: planMeta.planDigest ?? null,
+    ...(planMeta.previousPlanDigest ? { previousPlanDigest: planMeta.previousPlanDigest } : {}),
+    ...(planMeta.divisionFingerprint ? { divisionFingerprint: planMeta.divisionFingerprint } : {}),
+  }
+}
+
+function discussionEventFields(discussionMeta) {
+  if (!discussionMeta?.isDiscussion) return {}
+  return {
+    discussionComment: true,
+    ...(discussionMeta.discussionMalformed ? { discussionMalformed: true } : {}),
+    discussionAuthorized: discussionMeta.discussionAuthorized === true,
+    discussionTargetActive: discussionMeta.discussionTargetActive === true,
+    ...(discussionMeta.discussionKind ? { discussionKind: discussionMeta.discussionKind } : {}),
+    ...(discussionMeta.discussionFrom ? { discussionFrom: discussionMeta.discussionFrom } : {}),
+    ...(discussionMeta.discussionTo ? { discussionTo: discussionMeta.discussionTo } : {}),
+    ...(discussionMeta.discussionReplyTo ? { discussionReplyTo: discussionMeta.discussionReplyTo } : {}),
+    ...(discussionMeta.discussionDigest ? { discussionDigest: discussionMeta.discussionDigest } : {}),
+  }
+}
+
+function buildCommentEvent(issueKey, comment, result, now, eventId = null, edited = false, planMeta = null, discussionMeta = null) {
   const commentId = comment.commentId
+  const planFields = planEventFields(planMeta)
+  const discussionFields = discussionEventFields(discussionMeta)
   const base = {
     id: eventId ?? issueKey + '/comment/' + commentId,
     issueKey,
@@ -144,6 +178,57 @@ function buildCommentEvent(issueKey, comment, result, now, eventId = null, edite
     at: now,
     commentEvent: true,
     ...(edited ? { edited: true } : {}),
+    ...planFields,
+    ...discussionFields,
+  }
+  if (planMeta?.planStatus === 'echo') {
+    return {
+      status: 'self',
+      event: {
+        ...base,
+        kind: 'self-work-comment',
+        source: 'automatic',
+        recordKey: planMeta.recordKey ?? null,
+        severity: 'info',
+        decision: 'continue',
+        summary: '自写计划评论回声（摘要已核实），不作为外部变更、授权或提醒触发',
+        items: [],
+      },
+      items: [],
+    }
+  }
+  if (planMeta?.planStatus === 'malformed') {
+    const summary = '评论 ' + commentId + ' 含异常计划标记，先核实来源，不触发改派'
+    const item = { kind: 'comment-source-unknown', severity: 'confirm', summary, commentId, author: comment.author ?? null, source: 'marker-unverified' }
+    return {
+      status: 'needs-verification',
+      event: { ...base, source: 'marker-unverified', severity: 'confirm', decision: 'wait-for-confirmation', summary, items: [item] },
+      items: [item],
+    }
+  }
+  if (planMeta?.planStatus === 'unknown-author') {
+    const summary = '计划评论 ' + commentId + ' 缺少作者身份，来源未知，先核实来源，不触发改派'
+    const item = { kind: 'comment-source-unknown', severity: 'confirm', summary, commentId, author: null, source: 'unknown' }
+    return {
+      status: 'unknown',
+      event: { ...base, source: 'unknown', severity: 'confirm', decision: 'wait-for-confirmation', summary, items: [item] },
+      items: [item],
+    }
+  }
+  if (planMeta?.planStatus === 'changed') {
+    return {
+      status: 'plan',
+      event: {
+        ...base,
+        source: 'plan',
+        recordKey: planMeta.recordKey ?? null,
+        severity: 'info',
+        decision: 'continue',
+        summary: planMeta.divisionChanged ? '计划评论已更新（分工变化），请按原单链接只读核对最新分工' : '计划评论已更新（无分工变化）',
+        items: [],
+      },
+      items: [],
+    }
   }
   if (result.source === 'automatic' && result.receiptVerified === true) {
     return {
@@ -236,6 +321,7 @@ export function createManagedPollService(options = {}) {
   const intakeStore = options.intakeStore
   const pollStore = options.pollStore
   const workRecordStore = options.workRecordStore ?? null
+  const executionStore = options.executionStore ?? null
   const listSpaces = options.listSpaces ?? (() => (typeof options.store?.listSpaces === 'function' ? options.store.listSpaces({ includeArchived: true }) : []))
   const readIssue = options.readIssue ?? readGitHubIssue
   const readComments = options.readComments ?? readIssueComments
@@ -400,12 +486,26 @@ export function createManagedPollService(options = {}) {
     let seenComments = {}
     let initializedNow = false
 
+    const records = typeof workRecordStore?.list === 'function' ? workRecordStore.list({ issueKey: key }) : []
+    const planRecord = records.find(item => item?.kind === 'plan' && item.workKey === planSyncWorkKey(record.spaceId, key))
+      ?? records.find(item => item?.kind === 'plan' && item.spaceId === record.spaceId && hasReliablePlanBaseline(item))
+      ?? null
+    const planSeenFields = (comment, planMeta) => planMeta.isPlan
+      ? { planComment: true, url: comment.url ?? null, planDigest: planMeta.planDigest ?? null, divisionFingerprint: planMeta.divisionFingerprint ?? null }
+      : {}
     if (initial) {
       initializedNow = true
-      for (const comment of comments) seenComments[comment.commentId] = { status: 'baseline', hash: commentContentHash(comment) }
+      const commentRef = { ...ref, key, repoKey: record.repoKey }
+      for (const comment of comments) {
+        const planMeta = evaluateCommentPlanStatus({ comment, ref: commentRef, planRecord, expectedLogin, accountVerified })
+        seenComments[comment.commentId] = {
+          status: 'baseline',
+          hash: commentContentHash(comment),
+          ...planSeenFields(comment, planMeta),
+        }
+      }
     } else {
       seenComments = structuredClone(existingTarget.seenComments ?? {})
-      const records = typeof workRecordStore?.list === 'function' ? workRecordStore.list({ issueKey: key }) : []
       const receiptsByAnchor = new Map()
       for (const item of records) {
         if (!item?.receipt) continue
@@ -421,6 +521,23 @@ export function createManagedPollService(options = {}) {
           continue
         }
         const commentRef = { ...ref, key, repoKey: record.repoKey }
+        const planMeta = evaluateCommentPlanStatus({ comment, ref: commentRef, planRecord, priorSeen: prior, expectedLogin, accountVerified })
+        const isSameRepoActiveTicket = candidateKey => {
+          const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+          const targetIntake = intakes.find(item => item?.spaceId === record.spaceId
+            && (item.repoKey + '#' + item.number).toLowerCase() === String(candidateKey ?? '').toLowerCase()) ?? null
+          if (!targetIntake || targetIntake.repoKey.toLowerCase() !== String(record.repoKey).toLowerCase()) return false
+          if (targetIntake.issueState === 'CLOSED' || targetIntake.scope?.state === 'cancelled' || targetIntake.takeover?.state === 'released') return false
+          if (typeof executionStore?.list === 'function') {
+            const execRec = executionStore.list().find(item => item?.spaceId === record.spaceId
+              && (item.issueKey ?? (item.repoKey + '#' + item.number)).toLowerCase() === String(candidateKey ?? '').toLowerCase()) ?? null
+            if (execRec && (execRec.status === 'failed' || execRec.status === 'cancelled')) return false
+          }
+          return true
+        }
+        const discussionMeta = !planMeta.isPlan
+          ? evaluateCommentDiscussionStatus({ comment, ref: commentRef, planRecord, expectedLogin, accountVerified, isSameRepoActiveTicket })
+          : null
         const result = classifyPolledComment({
           ...comment,
           author: comment.author,
@@ -430,7 +547,7 @@ export function createManagedPollService(options = {}) {
         const eventId = changed
           ? key + '/comment/' + comment.commentId + '/' + (restored ? 'restored' : 'rev') + '/' + hash.slice(0, 12)
           : null
-        const built = buildCommentEvent(key, comment, result, now, eventId, changed)
+        const built = buildCommentEvent(key, comment, result, now, eventId, changed, planMeta, discussionMeta)
         if (restored) built.event.restored = true
         seenComments[comment.commentId] = {
           status: built.status,
@@ -438,6 +555,7 @@ export function createManagedPollService(options = {}) {
           decision: built.event.decision,
           eventId: built.event.id,
           hash,
+          ...planSeenFields(comment, planMeta),
         }
         newChanges.push(built.event)
         commentItems.push(...built.items)
@@ -445,13 +563,18 @@ export function createManagedPollService(options = {}) {
       for (const [commentId, prior] of Object.entries(seenComments)) {
         if (!prior || prior.status === 'missing' || currentIds.has(commentId)) continue
         const source = prior.source ?? 'baseline'
-        const summary = '已记录评论 ' + commentId + ' 在工单中消失（可能被删除）；先核实来源，不按自动记录或授权处理'
+        const summary = prior.planComment
+          ? '已记录计划评论 ' + commentId + ' 在工单中消失（可能被删除）；先核实来源，不自动改派'
+          : '已记录评论 ' + commentId + ' 在工单中消失（可能被删除）；先核实来源，不按自动记录或授权处理'
         const item = { kind: 'comment-needs-verification', severity: 'confirm', summary, commentId, source: 'comment-removed' }
         const event = {
           id: key + '/comment/' + commentId + '/removed/' + (prior.hash?.slice(0, 12) ?? 'na'),
           issueKey: key,
           kind: 'comment-removed',
           commentId,
+          ...(prior.url ? { url: prior.url } : {}),
+          ...(prior.planComment ? { planComment: true } : {}),
+          ...(prior.planDigest ? { planDigest: prior.planDigest } : {}),
           source: source === 'automatic' ? 'automatic-missing' : source,
           at: now,
           severity: 'confirm',

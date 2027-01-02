@@ -49,6 +49,7 @@
     "lib/intervention/*.js",
     "lib/diagnostics/*.js",
     "lib/collaboration/*.js",
+    "lib/coordination/*.js",
     "lib/reporting/*.js",
 
     "lib/task-return/*.js",

@@ -26,7 +26,8 @@ description: Ghost Hive 执行者角色指引：从唤醒信息定位原单、�
 - **提交与兜底**：保持本单分支候选提交与干净工作树，前台 Bash 首行写 `# [HIVE-TEST]`、次行起写真实测试命令并保留退出码。完成后优先调 `hive_return_task_result`；收件不代表验收，已有回执不重复提交，明确拒绝须说明原因且不得绕过。仅当工具缺失、调用中断、超时或回执不明时，不重试，在最终回复写摘要并另起一行输出 `HIVE-RESULT {"tool":"hive_return_task_result","args":{...}}`（单行合法 JSON，填入原参数，不含凭据或原始日志；无法安全保留时只说明缺口）。聊天声明不算完成。
 - **路由对象**：
   - 最终成果 → Hive（核实候选并安排正式独立审查）。
-  - 联调/版本/证据 → `hive_exchange` 发给对端完整工单 `owner/repo#N`（带 branch/commit/worktreePath 与 `evidence`）；按原请求单独输出 `HIVE-EXCHANGE-REPLY`，不合并多个 exchangeId。
+  - 同仓协作讨论 → 经 `hive_tools({ group: 'discussion' })` 按需加载后，优先用 `hive_post_issue_discussion` 在相关 Issue 直接提问与回复（附完整工单引用 `owner/repo#N`、提交与验证结果），不依赖私聊；收到定位提醒后用 `hive_read_issue_discussion` 按链接只读重读最新计划或回复，已读不等于同意让出修改权；无评论权限须明确报阻塞，未写入的口头结论不生效。
+  - 联调/版本/证据（既有在途通道）→ `hive_exchange` 发给对端完整工单 `owner/repo#N`（带 branch/commit/worktreePath 与 `evidence`）；按原请求单独输出 `HIVE-EXCHANGE-REPLY`，不合并多个 exchangeId。
   - 咨询/范围/契约/升级（或对端未开工、等待资源、已完成）→ `hive_exchange` `target=owner`（或仓库标识）；不为咨询启动开发或预建会话。
 
 ## 4. 切回旧单与记录

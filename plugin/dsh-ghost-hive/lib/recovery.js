@@ -602,6 +602,10 @@ async function recoverIssueLocked({
   modelForRole = null,
   gate = null,
   errorBasis = null,
+  workRecordStore = null,
+  arrangementStore = null,
+  issueCoordination = null,
+  listSpaces = null,
   env = process.env,
   signal = null,
 } = {}) {
@@ -661,7 +665,23 @@ async function recoverIssueLocked({
     record: summarizeRecord(record),
     ...(standaloneScene ? { standalone: standaloneScene } : {}),
   }
+  let coordinationRecheck = null
+  if (typeof issueCoordination?.recheckBeforeAction === 'function') {
+    if (gate?.canAct?.() !== false) issueCoordination.retry?.().catch?.(() => {})
+    coordinationRecheck = issueCoordination.recheckBeforeAction({
+      spaceId: record.spaceId,
+      issueKey: record.issueKey,
+      expectedPlanDigest: record.planContinuation?.planDigest ?? null,
+    })
+    result.coordinationRecheck = coordinationRecheck
+  }
   if (action === 'inspect') return result
+  if (coordinationRecheck?.stale === true) {
+    const error = new Error('恢复动作 ' + action + ' 被拦截：协同重查发现分工或计划已更新，请先按链接只读重读最新计划：' + (coordinationRecheck.latestCommentUrl ?? record.issueKey))
+    error.code = 'RECOVERY_PLAN_STALE'
+    error.result = result
+    throw error
+  }
 
   // 4) 授权动作的共同前置：人工门/待答已被 classification 拦截；再核工单仍授权。
   if (classification.state !== 'provably-lost' && classification.state !== 'interrupted-preparation' && classification.state !== 'session-unrecoverable') {
@@ -826,6 +846,11 @@ async function recoverIssueLocked({
       artifactRoots,
       verifySignature,
       verifiedArtifactReceipts,
+      workRecordStore,
+      arrangementStore,
+      issueCoordination,
+      listSpaces,
+      expectedPlanDigest: record.planContinuation?.planDigest ?? null,
       deliveryId: newDeliveryId,
       instruction: '',
       prepareWorktree: prepareWorktree ?? undefined,
@@ -988,6 +1013,11 @@ async function recoverIssueLocked({
     artifactRoots,
     verifySignature,
     verifiedArtifactReceipts,
+    workRecordStore,
+    arrangementStore,
+    issueCoordination,
+    listSpaces,
+    expectedPlanDigest: record.planContinuation?.planDigest ?? null,
     deliveryId: newDeliveryId,
     instruction: managed?.instruction ?? '',
     openNewSession: managed ? null : 'user-requested',
