@@ -140,17 +140,31 @@ export function resolveCoordinationRecipientForIntake({ space, intake, intakes =
  * Verify whether a bound coordination session is still present in the space's
  * primary coordination workspace and not archived.
  */
+export function isSessionArchived(workspaceRegistry, sessionId) {
+  if (!workspaceRegistry || !nonEmpty(sessionId)) return false
+  const archived = workspaceRegistry.archivedSessionIds
+  const target = sessionId.trim()
+  return archived instanceof Set ? archived.has(target) : Array.isArray(archived) && archived.includes(target)
+}
+
+/** Classify a session's active and retired main-issue bindings within one space. */
+export function coordinationSessionRolesInSpace(intakes, spaceId, sessionId) {
+  const activeRoots = []
+  const retiredRoots = []
+  if (!nonEmpty(spaceId) || !nonEmpty(sessionId)) return { activeRoots, retiredRoots }
+  const target = sessionId.trim()
+  for (const item of Array.isArray(intakes) ? intakes : []) {
+    if (!item || item.spaceId !== spaceId || !isMainIssueRoot(item)) continue
+    if (activeCoordinationSessionId(item) === target) activeRoots.push(item)
+    else if (isRetiredCoordinationSession(item, target)) retiredRoots.push(item)
+  }
+  return { activeRoots, retiredRoots }
+}
+
 export function isCoordinationSessionUsable(space, sessionId, workspaceRegistry) {
   if (!space || !nonEmpty(sessionId) || !workspaceRegistry) return false
-  const primary = space.multiRepoMode ? space.coordinationRepo : space.repo
-  if (!primary) return false
-  const workspace = workspaceRegistry.get?.(primary.workspaceId)
-    ?? (typeof workspaceRegistry.list === 'function' ? workspaceRegistry.list().find(w => w?.id === primary.workspaceId) : null)
-  if (!workspace || !Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(sessionId)) return false
-  if (!matchesBinding(workspaceRegistry, workspace, primary)) return false
-  const archived = workspaceRegistry.archivedSessionIds
-  const isArchived = archived instanceof Set ? archived.has(sessionId) : Array.isArray(archived) && archived.includes(sessionId)
-  return !isArchived
+  return Boolean(primaryWorkspaceFor(space, workspaceRegistry, sessionId.trim()))
+    && !isSessionArchived(workspaceRegistry, sessionId)
 }
 
 /**
@@ -188,7 +202,9 @@ function primaryWorkspaceFor(space, workspaceRegistry, sessionId) {
   const primary = space?.multiRepoMode ? space?.coordinationRepo : space?.repo
   if (!primary || !workspaceRegistry) return null
   const list = typeof workspaceRegistry.list === 'function' ? workspaceRegistry.list() : []
-  const workspace = (Array.isArray(list) ? list : []).find(item => item?.id === primary.workspaceId) ?? workspaceRegistry.get?.(primary.workspaceId) ?? null
+  const workspace = workspaceRegistry.get?.(primary.workspaceId)
+    ?? (Array.isArray(list) ? list : []).find(item => item?.id === primary.workspaceId)
+    ?? null
   if (!workspace || !Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(sessionId)) return null
   if (!matchesBinding(workspaceRegistry, workspace, primary)) return null
   return workspace
@@ -216,6 +232,9 @@ export function assertMainIssueSessionAuthorized({ space, rootIntake, targetInta
   }
   if (!primaryWorkspaceFor(space, workspaceRegistry, caller)) {
     throw new MainIssueSessionError('WORKSPACE_MISMATCH', `会话 ${caller} 不属于空间「${space.name}」的协调工作区，拒绝操作。`)
+  }
+  if (isSessionArchived(workspaceRegistry, caller)) {
+    throw new MainIssueSessionError('MAIN_ISSUE_SESSION_ARCHIVED', `会话 ${caller} 已归档，拒绝继续操作。`)
   }
   // Single space manager retains authority across all main issues.
   const spaceManager = nonEmpty(space.managerSessionId) ? space.managerSessionId.trim() : null

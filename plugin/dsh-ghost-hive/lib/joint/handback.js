@@ -6,7 +6,12 @@
 
 import { parseIssueReference } from '../github-issue.js'
 import { OwnerIntegrationAuthorityError, authorizeRepoToolCall, authorizeMainIssueOrManagerSession, callerSessionId } from '../integration/owner-authority.js'
-import { activeCoordinationSessionId, resolveCoordinationRecipientForIntake } from '../coordination/main-issue-session.js'
+import {
+  MainIssueSessionError,
+  activeCoordinationSessionId,
+  isSessionArchived,
+  resolveCoordinationRecipientForIntake,
+} from '../coordination/main-issue-session.js'
 import { JointSourceError, normalizeJointPhase } from '../joint-source.js'
 import { finalCandidateGate } from '../final-candidate.js'
 import { spaceLifecycleOf } from '../store.js'
@@ -71,6 +76,9 @@ export async function handbackJointEvidence({
     throw new JointSourceError('SPACE_NOT_ACTIVE', '空间当前为 ' + spaceLifecycleOf(space) + '，不登记联验证据；零写入。')
   }
   const caller = callerSessionId(agent)
+  if (isSessionArchived(workspaceRegistry, caller)) {
+    throw new MainIssueSessionError('MAIN_ISSUE_SESSION_ARCHIVED', `会话 ${caller} 已归档，拒绝回交联验证据。`)
+  }
   const isMainIssueCaller = Boolean(caller) && activeCoordinationSessionId(intake) === caller
   const authority = isMainIssueCaller
     ? authorizeMainIssueOrManagerSession({ space, rootIntake: intake, targetIntake: intake, agent, workspaceRegistry, intakeStore })

@@ -7,7 +7,15 @@ import { spaceLifecycleOf } from '../store.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { evaluateVerificationEvidence, verificationNoticeLines, verificationKindLabel } from '../no-worktree.js'
 import { reuseBadgeText } from '../verification-reuse.js'
-import { activeCoordinationSessionId, resolveRootForIntake, resolveCoordinationRecipientForIntake } from '../coordination/main-issue-session.js'
+import {
+  activeCoordinationSessionId,
+  coordinationSessionRolesInSpace,
+  isCoordinationSessionUsable,
+  isSessionArchived,
+  resolveRootForIntake,
+  resolveCoordinationRecipientForIntake,
+  rootKeyOfRecord,
+} from '../coordination/main-issue-session.js'
 
 export const TASK_RETURN_NOTICE_KIND = 'hive-status'
 
@@ -155,24 +163,42 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     throw new TaskReturnError('UNAUTHORIZED_SESSION', `会话 ${fromSessionId} 不是工单 ${intake.repoKey}#${intake.number} 的当前执行者、本仓负责人、实际管理者或发起方，拒绝回传。`)
   }
 
+  function currentRegistry() {
+    if (ctx?.workspaceRegistry) return ctx.workspaceRegistry
+    try { return ctx?.get?.('workspaceRegistry') ?? null } catch { return null }
+  }
+
   function assertBatchReaderAuthorized(space, { agent, sessionId, isSubagent }) {
     const fromSessionId = (nonEmptyString(sessionId) ? sessionId.trim() : null) ?? sessionIdOfAgent(agent)
     if (!fromSessionId) throw new TaskReturnError('UNAUTHORIZED_SESSION', '缺少原生主会话身份，拒绝读取批次汇总。')
     if (isSubagent === true || isSubagentAgent(agent)) {
       throw new TaskReturnError('UNAUTHORIZED_SESSION', '子代理或侧会话不能读取空间批次汇总。')
     }
+    const registry = currentRegistry()
+    if (isSessionArchived(registry, fromSessionId)) {
+      throw new TaskReturnError('UNAUTHORIZED_SESSION', `会话 ${fromSessionId} 已归档，拒绝读取批次汇总。`)
+    }
     const intakes = (intakeStore?.listTakeovers?.() ?? []).filter(item => item.spaceId === space.id)
     const managerSession = managerSessionFor(store, intakeStore, space.id, null)
-    if (managerSession && fromSessionId === managerSession) return
-    if (intakes.some(item => !isCancelledIntake(item) && activeCoordinationSessionId(item) === fromSessionId)) return
-    if (allSpaceRepos(space).some(repo => repo.owner?.sessionId === fromSessionId)) return
-    if (intakes.some(item => !isCancelledIntake(item) && (item.takeover?.sessionId === fromSessionId || item.mainSessionId === fromSessionId))) return
-    if (intakes.some(item => !isCancelledIntake(item) && executionStore?.getByIssue?.(item.repoKey, item.number)?.sessionId === fromSessionId)) return
-    const registry = ctx?.workspaceRegistry
+    if (managerSession && fromSessionId === managerSession) return { kind: 'full' }
+    if (allSpaceRepos(space).some(repo => repo.owner?.sessionId === fromSessionId)) return { kind: 'full' }
+    const { activeRoots, retiredRoots } = coordinationSessionRolesInSpace(intakes, space.id, fromSessionId)
+    const liveActiveRoots = activeRoots.filter(item => !isCancelledIntake(item))
+    if (liveActiveRoots.length > 0) {
+      if (registry && !isCoordinationSessionUsable(space, fromSessionId, registry)) {
+        throw new TaskReturnError('SPACE_ACCESS_DENIED', `主单会话 ${fromSessionId} 已离开协调工作区或已归档，拒绝读取批次汇总。`)
+      }
+      return { kind: 'scoped', rootKeys: new Set(liveActiveRoots.map(rootKeyOfRecord).filter(Boolean)) }
+    }
+    if (activeRoots.length > 0 || retiredRoots.length > 0) {
+      throw new TaskReturnError('UNAUTHORIZED_SESSION', `会话 ${fromSessionId} 为历史退役或已取消主单会话，拒绝读取空间批次汇总。`)
+    }
+    if (intakes.some(item => !isCancelledIntake(item) && (item.takeover?.sessionId === fromSessionId || item.mainSessionId === fromSessionId))) return { kind: 'full' }
+    if (intakes.some(item => !isCancelledIntake(item) && executionStore?.getByIssue?.(item.repoKey, item.number)?.sessionId === fromSessionId)) return { kind: 'full' }
     if (registry && typeof registry.get === 'function') {
       for (const repo of allSpaceRepos(space)) {
         const ws = registry.get(repo.workspaceId)
-        if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(fromSessionId)) return
+        if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(fromSessionId)) return { kind: 'full' }
       }
     }
     throw new TaskReturnError('SPACE_ACCESS_DENIED', `会话 ${fromSessionId} 不属于空间「${space.name}」，拒绝读取批次汇总。`)
@@ -188,9 +214,17 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       && receipt.deliveryId === assignment.deliveryId
   }
 
-  function batchSummary(spaceId) {
+  function batchSummary(spaceId, scope = null) {
     const space = store.getSpace(spaceId)
-    const intakes = (intakeStore?.listTakeovers?.() ?? []).filter(item => item.spaceId === spaceId)
+    const spaceIntakes = (intakeStore?.listTakeovers?.() ?? []).filter(item => item.spaceId === spaceId)
+    const intakes = scope?.kind === 'scoped'
+      ? spaceIntakes.filter(item => {
+          if (item.standalone) return false
+          const key = rootKeyOfRecord(item)
+          return (key !== null && scope.rootKeys.has(key))
+            || (nonEmptyString(item.parentKey) && scope.rootKeys.has(item.parentKey))
+        })
+      : spaceIntakes
     const activeIntakes = intakes.filter(item => !isCancelledIntake(item))
     const items = activeIntakes
       .slice()
@@ -506,8 +540,8 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       if (!nonEmptyString(spaceId)) throw new TaskReturnError('SPACE_REQUIRED', '必须提供 spaceId。')
       const space = store.getSpace(spaceId)
       if (!space) throw new TaskReturnError('SPACE_NOT_FOUND', `空间不存在：${spaceId}`)
-      assertBatchReaderAuthorized(space, { agent, sessionId, isSubagent })
-      return batchSummary(spaceId)
+      const scope = assertBatchReaderAuthorized(space, { agent, sessionId, isSubagent })
+      return batchSummary(spaceId, scope)
     },
     async listReturns({ spaceId = null } = {}) {
       return Object.values(doc.receipts).filter(item => !spaceId || item.spaceId === spaceId).map(item => structuredClone(item))

@@ -1,6 +1,15 @@
 import { callerDirectory } from './workspace.js'
 import { authorizeManagerSession } from './integration/owner-authority.js'
-import { activeCoordinationSessionId, resolveRootForIntake } from './coordination/main-issue-session.js'
+import {
+  activeCoordinationSessionId,
+  assertMainIssueSessionAuthorized,
+  coordinationSessionRolesInSpace,
+  isCoordinationSessionUsable,
+  isRetiredCoordinationSession,
+  isSessionArchived,
+  resolveRootForIntake,
+  rootKeyOfRecord,
+} from './coordination/main-issue-session.js'
 import { managerInstruction, managerProof } from './manager-instruction.js'
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -2804,6 +2813,9 @@ export async function executeProgressQuery({
   const ref = parseIssueReference(reference)
   const existing = intakeStore.getTakeover(ref)
   if (!existing) return { found: false, ref }
+  if (isSessionArchived(workspaceRegistry, agent?.session?.id)) {
+    throw new IssueIntakeError('MAIN_ISSUE_SESSION_ARCHIVED', `会话 ${agent.session.id} 已归档，拒绝查询进度或写入查询记录。`)
+  }
   let caller
   if (existing.standalone) {
     // #138: a standalone issue is queryable only from its own business-repo
@@ -2832,10 +2844,21 @@ export async function executeProgressQuery({
     const allIntakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
     const isSpaceManager = caller.space.managerSessionId === callerSessionId
     const isRepoOwner = allSpaceRepos(caller.space).some(repo => repo?.owner?.sessionId === callerSessionId)
-    if (!isSpaceManager && !isRepoOwner && intakeStore?.hasActiveCoordinationSession?.(callerSessionId)) {
+    if (!isSpaceManager && !isRepoOwner) {
+      const { activeRoots, retiredRoots } = coordinationSessionRolesInSpace(allIntakes, existing.spaceId, callerSessionId)
       const owningRoot = resolveRootForIntake(existing, allIntakes)
-      if (!owningRoot || activeCoordinationSessionId(owningRoot) !== callerSessionId) {
-        throw new IssueIntakeError('MAIN_ISSUE_SCOPE_FORBIDDEN', `主单会话 ${callerSessionId} 无权查询其他主单工单 ${ref.owner}/${ref.repo}#${ref.number}。`)
+      if (owningRoot && isRetiredCoordinationSession(owningRoot, callerSessionId)) {
+        throw new IssueIntakeError('MAIN_ISSUE_SESSION_RETIRED', `会话 ${callerSessionId} 已从主单 ${rootKeyOfRecord(owningRoot)} 更换停用，拒绝查询进度或写入查询记录。`)
+      }
+      if (activeRoots.length > 0) {
+        if (!isCoordinationSessionUsable(caller.space, callerSessionId, workspaceRegistry)) {
+          throw new IssueIntakeError('WORKSPACE_MISMATCH', `主单会话 ${callerSessionId} 已离开协调工作区或已归档，拒绝查询进度。`)
+        }
+        if (!owningRoot || activeCoordinationSessionId(owningRoot) !== callerSessionId) {
+          throw new IssueIntakeError('MAIN_ISSUE_SCOPE_FORBIDDEN', `主单会话 ${callerSessionId} 无权查询其他主单工单 ${ref.owner}/${ref.repo}#${ref.number}。`)
+        }
+      } else if (retiredRoots.length > 0) {
+        throw new IssueIntakeError('MAIN_ISSUE_SESSION_RETIRED', `会话 ${callerSessionId} 为历史退役主单会话，拒绝退回普通工作区权限查询进度。`)
       }
     }
   }
@@ -2932,12 +2955,14 @@ export async function executeScopeAdjustment({
   }
   const { space } = caller
   const sessionId = agent.session.id
+  if (isSessionArchived(workspaceRegistry, sessionId)) {
+    throw new IssueIntakeError('MAIN_ISSUE_SESSION_ARCHIVED', `会话 ${sessionId} 已归档，拒绝调整在途范围。`)
+  }
   const isBoundCoordSession = activeCoordinationSessionId(rootRecord) === sessionId
   if (isBoundCoordSession) {
-    const header = agent?.session?.header ?? null
-    if (header && (header.origin === 'subagent' || header.parentSession || (header.delegationDepth ?? 0) > 0)) {
-      throw new IssueIntakeError('MAIN_SESSION_REQUIRED', '请在主单原生主会话中调整范围，子代理不能代为操作。')
-    }
+    assertMainIssueSessionAuthorized({ space, rootIntake: rootRecord, targetIntake: rootRecord, agent, workspaceRegistry, intakeStore })
+  } else if (isRetiredCoordinationSession(rootRecord, sessionId) && space.managerSessionId !== sessionId) {
+    throw new IssueIntakeError('MAIN_ISSUE_SESSION_RETIRED', `会话 ${sessionId} 已从主单 ${ref.key} 更换停用，拒绝调整在途范围。`)
   }
   const claimMainSession = !isBoundCoordSession && mainSessionClaim(space, caller.repo)
   if (claimMainSession) assertSpaceMainSession(intakeStore, space, sessionId)

@@ -6,6 +6,7 @@ import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserModuleFixture, makeIssue, makePlanItem } from '../fixtures/user-module-coordination.mjs'
 import { parseIssueReference } from '../../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { openIntakeStore } from '../../plugin/dsh-ghost-hive/lib/intake-store.js'
 import { openManagerHandoverStore } from '../../plugin/dsh-ghost-hive/lib/manager/handover-store.js'
 import { createManagerHandover } from '../../plugin/dsh-ghost-hive/lib/manager/handover.js'
 import { resolveSpaceManagerClaim } from '../../plugin/dsh-ghost-hive/lib/manager/authority.js'
@@ -21,7 +22,7 @@ import { buildBoardSnapshot } from '../../plugin/dsh-ghost-hive/lib/board.js'
 import { registerHiveRemote } from '../../plugin/dsh-ghost-hive/lib/service.js'
 import { createHiveCatalog } from '../../plugin/dsh-ghost-hive/lib/tool-catalog.js'
 import { executeReadIssueDiscussion } from '../../plugin/dsh-ghost-hive/lib/coordination/issue-discussion.js'
-import { executeProgressQuery } from '../../plugin/dsh-ghost-hive/lib/intake.js'
+import { executeProgressQuery, executeScopeAdjustment } from '../../plugin/dsh-ghost-hive/lib/intake.js'
 import {
   activeCoordinationSessionId,
   isMainIssueRoot,
@@ -790,4 +791,287 @@ test('standalone issue is excluded from main-issue sessions, guidancePending rec
     exec: readExec, agent: host.sessions.get(open1.sessionId).agent,
   }), err => err?.code === 'DISCUSSION_SESSION_RETIRED')
   assert.equal(fx.intakeStore.hasActiveCoordinationSession(open2.sessionId), true)
+})
+
+test('fix334: retired, archived, and departed sessions are rejected across progress, scope adjustment, handback, and scoped batch summary', async t => {
+  const { fx, host, remote, ref100, ref200, ref101, ref201 } = setupDualMainScene(t)
+  fx.takeoverStandalone({ number: 300, title: '普通独立单' })
+  const open1 = await remote.mainIssueChat(fx.repo.repoKey, 100)
+  const open2 = await remote.mainIssueChat(fx.repo.repoKey, 200)
+  const ref102 = parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#102`)
+  const ref202 = parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#202`)
+  const ref300 = parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#300`)
+
+  // Add cancelled children under #100 and #200 so cancelledCount scoping is verified too.
+  const spaceNow = fx.hiveStore.getSpace(fx.space.id)
+  const issue102 = makeIssue(fx.repo, 102, '已取消子单102')
+  const issue203 = makeIssue(fx.repo, 203, '已取消子单203')
+  fx.intakeStore.adjustScope({
+    space: spaceNow, rootRef: ref100, sessionId: 'session-manager-a',
+    changes: [{ action: 'append', ref: issue102.ref, issue: issue102.issue, item: makePlanItem(fx.repo, 100, 102, '已取消子单102') }],
+  })
+  fx.intakeStore.adjustScope({
+    space: spaceNow, rootRef: ref100, sessionId: 'session-manager-a',
+    changes: [{ action: 'cancel', ref: issue102.ref }],
+  })
+  fx.intakeStore.adjustScope({
+    space: spaceNow, rootRef: ref200, sessionId: 'session-manager-a',
+    changes: [{ action: 'append', ref: issue203.ref, issue: issue203.issue, item: makePlanItem(fx.repo, 200, 203, '已取消子单203') }],
+  })
+  fx.intakeStore.adjustScope({
+    space: spaceNow, rootRef: ref200, sessionId: 'session-manager-a',
+    changes: [{ action: 'cancel', ref: issue203.ref }],
+  })
+  const root100 = fx.intakeStore.getTakeover(ref100)
+  const agent1 = host.sessions.get(open1.sessionId).agent
+  const agent2 = host.sessions.get(open2.sessionId).agent
+  const mgrAgent = host.sessions.get('session-manager-a').agent
+  const ownerAgent = host.sessions.get('session-owner-1').agent
+
+  // Helper for scope adjustment agent whose open user turn requests appending #103.
+  const makeScopeAgent = (baseAgent, text) => ({
+    ...baseAgent,
+    session: {
+      ...baseAgent.session,
+      readEvents: async () => [
+        { type: 'turn/start', seq: 1, data: { turn: 1 } },
+        { type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } },
+        { type: 'step/start', seq: 3, data: { turn: 1, step: 1 } },
+      ],
+    },
+  })
+  const stubReadIssue = async ({ ref }) => ({
+    url: ref.url, number: ref.number, title: `工单 ${ref.number}`, state: 'OPEN',
+    body: '测试正文', bodyExcerpt: '测试正文', bodyTruncated: false, labels: [],
+    author: 'fixture', updatedAt: new Date().toISOString(), blockedBy: [],
+  })
+
+  // --- Part A: task-return getBatchSummary scoping & rejection ---
+  const notices = []
+  const taskReturn = createTaskReturnService({
+    stateDir: fx.stateDir,
+    store: fx.hiveStore,
+    intakeStore: fx.intakeStore,
+    executionStore: fx.executionStore,
+    consult: { async injectStatus(n) { n.beforeInject?.(); notices.push(n); return { accepted: true } } },
+    ctx: { workspaceRegistry: host.registry },
+  })
+  await taskReturn.returnResult({ reference: ref101.key, sessionId: 'session-exec-login', summary: '登录私有结果101', evidence: ['commit:' + COMMIT_A], receiptId: 'fix334-r101' })
+  await taskReturn.returnResult({ reference: ref201.key, sessionId: 'session-exec-reset', summary: '重置私有结果201', evidence: ['commit:' + COMMIT_B], receiptId: 'fix334-r201' })
+
+  // Active main-issue #100 sees ONLY #100, #101 (and its own cancelled #102 count = 1).
+  const batch100 = await taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: agent1 })
+  assert.deepEqual(batch100.items.map(i => i.issueKey).sort(), [ref100.key, ref101.key].sort())
+  assert.equal(batch100.totalManaged, 2)
+  assert.equal(batch100.returnedCount, 1)
+  assert.equal(batch100.pendingCount, 1)
+  assert.equal(batch100.cancelledCount, 1)
+  assert.doesNotMatch(JSON.stringify(batch100), /重置私有结果201|#200|#201|#202|#203|#300/)
+
+  // Active main-issue #200 sees ONLY #200, #201, #202 (and its own cancelled #203 count = 1).
+  const batch200 = await taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: agent2 })
+  assert.deepEqual(batch200.items.map(i => i.issueKey).sort(), [ref200.key, ref201.key, ref202.key].sort())
+  assert.equal(batch200.totalManaged, 3)
+  assert.equal(batch200.returnedCount, 1)
+  assert.equal(batch200.pendingCount, 2)
+  assert.equal(batch200.cancelledCount, 1)
+  assert.doesNotMatch(JSON.stringify(batch200), /登录私有结果101|#100|#101|#102|#300/)
+
+  // Manager & repo owner keep full-space visibility.
+  const batchMgr = await taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: mgrAgent })
+  assert.equal(batchMgr.totalManaged, 6)
+  assert.equal(batchMgr.returnedCount, 2)
+  assert.equal(batchMgr.cancelledCount, 2)
+  const batchOwner = await taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: ownerAgent })
+  assert.equal(batchOwner.totalManaged, 6)
+
+  // Ordinary non-coordination workspace member preserves existing behavior.
+  const batchMember = await taskReturn.getBatchSummary({ spaceId: fx.space.id, sessionId: 'session-stranger' })
+  assert.equal(batchMember.totalManaged, 6)
+
+  // Cancelled-only active coordination session cannot fall back to workspace member.
+  fx.takeoverMainPlan({ mainNumber: 400, mainTitle: '已取消主单400', sessionId: 'session-manager-a', children: [] })
+  const ref400 = parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#400`)
+  fx.intakeStore.setCoordinationSession({
+    ref: ref400, spaceId: fx.space.id, sessionId: 'session-cancelled-coord', workspaceId: fx.workspace.id, reason: 'opened',
+  })
+  fx.workspace.sessionIds.push('session-cancelled-coord')
+  const intakePath = path.join(fx.stateDir, 'intakes.json')
+  const diskDoc = JSON.parse(fs.readFileSync(intakePath, 'utf8'))
+  const rec400 = diskDoc.intakes.find(i => i.number === 400)
+  rec400.scope = { state: 'cancelled', cancelledAt: new Date().toISOString(), reason: 'cancelled-for-test' }
+  rec400.cancelled = true
+  fs.writeFileSync(intakePath, JSON.stringify(diskDoc, null, 2))
+  const taskReturnCancelled = createTaskReturnService({
+    stateDir: fx.stateDir,
+    store: fx.hiveStore,
+    intakeStore: openIntakeStore(intakePath),
+    executionStore: fx.executionStore,
+    consult: { async injectStatus(n) { n.beforeInject?.(); notices.push(n); return { accepted: true } } },
+    ctx: { workspaceRegistry: host.registry },
+  })
+  await assert.rejects(
+    () => taskReturnCancelled.getBatchSummary({ spaceId: fx.space.id, sessionId: 'session-cancelled-coord' }),
+    err => err?.code === 'UNAUTHORIZED_SESSION',
+  )
+
+  // --- Part B: archived & left-workspace enforcement ---
+  const jointSource = openJointSource({ agreementsFile: path.join(fx.stateDir, 'fix334-joint-agreements.json'), evidenceFile: path.join(fx.stateDir, 'fix334-joint-evidence.json') })
+  jointSource.registerAgreement({
+    spaceId: fx.space.id, mainKey: ref100.repoKey, mainNumber: 100,
+    jointId: 'joint-fix334', repos: [fx.repo.repoKey], summary: 'fix334 联验', phase: 'pre-merge',
+  })
+  const candStoreView = {
+    list: () => [{
+      id: 'cand-100', spaceId: fx.space.id, mainKey: ref100.repoKey, mainNumber: 100, repoKey: fx.repo.repoKey,
+      status: 'prepared', stale: false, bodySync: 'synced', pendingPush: null, complete: true,
+      headCommit: COMMIT_A, targetBranch: 'dev', headBranch: 'iter/100', createdAt: new Date().toISOString(),
+      pr: { number: 1100, url: 'https://github.com/acme-org/user-service/pull/1100' },
+      sources: [{ issueKey: ref101.key, changedFiles: ['src/auth/login.js'] }], risks: [], gaps: [], drift: { advancedFiles: [] },
+    }],
+  }
+
+  // Positive baseline: active open1 can handback, adjust scope, and query progress.
+  const hbOk = await handbackJointEvidence({
+    space: spaceNow, intake: fx.intakeStore.getTakeover(ref100), agent: agent1,
+    workspaceRegistry: host.registry, sessionController: host.sessionController, intakeStore: fx.intakeStore,
+    jointSource, candidateStore: candStoreView, repoKey: fx.repo.repoKey,
+    jointId: 'joint-fix334', command: 'node --test ok', exitCode: 0, commit: COMMIT_A,
+  })
+  assert.equal(hbOk.handback.actor, 'main-issue-session')
+  const shortRepo = `${fx.repo.owner}/${fx.repo.repo}`
+  const adjOk = await executeScopeAdjustment({
+    listSpaces: () => fx.hiveStore.listSpaces(), workspaceRegistry: host.registry, intakeStore: fx.intakeStore,
+    agent: makeScopeAgent(agent1, `${shortRepo}#100 追加 ${shortRepo}#103`),
+    reference: ref100.url, readIssue: stubReadIssue,
+  })
+  assert.equal(adjOk.adjustments.length, 1)
+  assert.equal(fx.intakeStore.getTakeover(ref100).mainSessionId, 'session-manager-a')
+
+  // Archive open1 (remains in workspace.sessionIds): ALL 4 paths must reject with zero writes.
+  const actBeforeArchive = fx.intakeStore.getTakeover(ref100).activity.length
+  host.archived.add(open1.sessionId)
+  assert.throws(() => assertMainIssueSessionAuthorized({
+    space: spaceNow, rootIntake: fx.intakeStore.getTakeover(ref100), targetIntake: fx.intakeStore.getTakeover(ref100),
+    agent: agent1, workspaceRegistry: host.registry, intakeStore: fx.intakeStore,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_ARCHIVED')
+  await assert.rejects(() => executeProgressQuery({
+    workingDirectory: fx.repoPath, listSpaces: () => fx.hiveStore.listSpaces(),
+    workspaceRegistry: host.registry, intakeStore: fx.intakeStore, executionStore: fx.executionStore,
+    agent: agent1, reference: ref100.url, readIssue: stubReadIssue,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_ARCHIVED')
+  await assert.rejects(() => executeScopeAdjustment({
+    listSpaces: () => fx.hiveStore.listSpaces(), workspaceRegistry: host.registry, intakeStore: fx.intakeStore,
+    agent: makeScopeAgent(agent1, `${shortRepo}#100 追加 ${shortRepo}#104`),
+    reference: ref100.url, readIssue: stubReadIssue,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_ARCHIVED')
+  await assert.rejects(() => handbackJointEvidence({
+    space: spaceNow, intake: fx.intakeStore.getTakeover(ref100), agent: agent1,
+    workspaceRegistry: host.registry, sessionController: host.sessionController, intakeStore: fx.intakeStore,
+    jointSource, candidateStore: candStoreView, repoKey: fx.repo.repoKey,
+    jointId: 'joint-fix334', command: 'node --test archived', exitCode: 0, commit: COMMIT_A,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_ARCHIVED')
+  await assert.rejects(() => taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: agent1 }), err => err?.code === 'UNAUTHORIZED_SESSION')
+  assert.equal(fx.intakeStore.getTakeover(ref100).activity.length, actBeforeArchive)
+  host.archived.delete(open1.sessionId)
+
+  // Archive manager & repo owner: progress/scope/handback/batch must also reject.
+  host.archived.add('session-manager-a')
+  await assert.rejects(() => executeProgressQuery({
+    workingDirectory: fx.repoPath, listSpaces: () => fx.hiveStore.listSpaces(),
+    workspaceRegistry: host.registry, intakeStore: fx.intakeStore, executionStore: fx.executionStore,
+    agent: mgrAgent, reference: ref100.url, readIssue: stubReadIssue,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_ARCHIVED')
+  await assert.rejects(() => executeScopeAdjustment({
+    listSpaces: () => fx.hiveStore.listSpaces(), workspaceRegistry: host.registry, intakeStore: fx.intakeStore,
+    agent: makeScopeAgent(mgrAgent, `${shortRepo}#100 追加 ${shortRepo}#104`),
+    reference: ref100.url, readIssue: stubReadIssue,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_ARCHIVED')
+  await assert.rejects(() => handbackJointEvidence({
+    space: spaceNow, intake: fx.intakeStore.getTakeover(ref100), agent: mgrAgent,
+    workspaceRegistry: host.registry, sessionController: host.sessionController, intakeStore: fx.intakeStore,
+    jointSource, candidateStore: candStoreView, repoKey: fx.repo.repoKey,
+    jointId: 'joint-fix334', command: 'node --test archived-mgr', exitCode: 0, commit: COMMIT_A,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_ARCHIVED')
+  await assert.rejects(() => taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: mgrAgent }), err => err?.code === 'UNAUTHORIZED_SESSION')
+  host.archived.delete('session-manager-a')
+
+  host.archived.add('session-owner-1')
+  await assert.rejects(() => handbackJointEvidence({
+    space: spaceNow, intake: fx.intakeStore.getTakeover(ref100), agent: ownerAgent,
+    workspaceRegistry: host.registry, sessionController: host.sessionController, intakeStore: fx.intakeStore,
+    jointSource, candidateStore: candStoreView, repoKey: fx.repo.repoKey,
+    jointId: 'joint-fix334', command: 'node --test archived-owner', exitCode: 0, commit: COMMIT_A,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_ARCHIVED')
+  await assert.rejects(() => taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: ownerAgent }), err => err?.code === 'UNAUTHORIZED_SESSION')
+  host.archived.delete('session-owner-1')
+
+  // Remove open2 from coordination workspace: ALL 4 paths must reject with zero writes.
+  const wsIdx = fx.workspace.sessionIds.indexOf(open2.sessionId)
+  assert.ok(wsIdx >= 0)
+  fx.workspace.sessionIds.splice(wsIdx, 1)
+  const act200Before = fx.intakeStore.getTakeover(ref200).activity.length
+  assert.throws(() => assertMainIssueSessionAuthorized({
+    space: spaceNow, rootIntake: fx.intakeStore.getTakeover(ref200), targetIntake: fx.intakeStore.getTakeover(ref200),
+    agent: agent2, workspaceRegistry: host.registry, intakeStore: fx.intakeStore,
+  }), err => err?.code === 'WORKSPACE_MISMATCH')
+  await assert.rejects(() => executeProgressQuery({
+    workingDirectory: fx.repoPath, listSpaces: () => fx.hiveStore.listSpaces(),
+    workspaceRegistry: host.registry, intakeStore: fx.intakeStore, executionStore: fx.executionStore,
+    agent: agent2, reference: ref200.url, readIssue: stubReadIssue,
+  }), err => err?.code === 'SPACE_ACCESS_DENIED' || err?.code === 'WORKSPACE_MISMATCH')
+  await assert.rejects(() => executeScopeAdjustment({
+    listSpaces: () => fx.hiveStore.listSpaces(), workspaceRegistry: host.registry, intakeStore: fx.intakeStore,
+    agent: makeScopeAgent(agent2, `${shortRepo}#200 追加 ${shortRepo}#204`),
+    reference: ref200.url, readIssue: stubReadIssue,
+  }), err => err?.code === 'SPACE_ACCESS_DENIED' || err?.code === 'WORKSPACE_MISMATCH')
+  await assert.rejects(() => handbackJointEvidence({
+    space: spaceNow, intake: fx.intakeStore.getTakeover(ref200), agent: agent2,
+    workspaceRegistry: host.registry, sessionController: host.sessionController, intakeStore: fx.intakeStore,
+    jointSource, candidateStore: candStoreView, repoKey: fx.repo.repoKey,
+    jointId: 'joint-fix334', command: 'node --test departed', exitCode: 0, commit: COMMIT_A,
+  }), err => err?.code === 'WORKSPACE_MISMATCH')
+  await assert.rejects(() => taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: agent2 }), err => err?.code === 'SPACE_ACCESS_DENIED')
+  assert.equal(fx.intakeStore.getTakeover(ref200).activity.length, act200Before)
+  fx.workspace.sessionIds.push(open2.sessionId)
+
+  // --- Part C: retired main-issue session MUST NOT fall back to workspace member ---
+  await remote.newMainIssueChat(fx.repo.repoKey, 100, open1.sessionId)
+  assert.ok(fx.workspace.sessionIds.includes(open1.sessionId), 'retired session remains in workspace to test non-fallback')
+  const act100Before = fx.intakeStore.getTakeover(ref100).activity.length
+  const act101Before = fx.intakeStore.getTakeover(ref101).activity.length
+  const act200BeforeRet = fx.intakeStore.getTakeover(ref200).activity.length
+  for (const targetRef of [ref100, ref101, ref200]) {
+    await assert.rejects(() => executeProgressQuery({
+      workingDirectory: fx.repoPath, listSpaces: () => fx.hiveStore.listSpaces(),
+      workspaceRegistry: host.registry, intakeStore: fx.intakeStore, executionStore: fx.executionStore,
+      agent: agent1, reference: targetRef.url, readIssue: stubReadIssue,
+    }), err => err?.code === 'MAIN_ISSUE_SESSION_RETIRED')
+  }
+  // Standalone #300 also remains closed to retired main-issue session.
+  await assert.rejects(() => executeProgressQuery({
+    workingDirectory: fx.repoPath, listSpaces: () => fx.hiveStore.listSpaces(),
+    workspaceRegistry: host.registry, intakeStore: fx.intakeStore, executionStore: fx.executionStore,
+    agent: agent1, reference: ref300.url, readIssue: stubReadIssue,
+  }))
+  assert.equal(fx.intakeStore.getTakeover(ref100).activity.length, act100Before)
+  assert.equal(fx.intakeStore.getTakeover(ref101).activity.length, act101Before)
+  assert.equal(fx.intakeStore.getTakeover(ref200).activity.length, act200BeforeRet)
+  await assert.rejects(() => executeScopeAdjustment({
+    listSpaces: () => fx.hiveStore.listSpaces(), workspaceRegistry: host.registry, intakeStore: fx.intakeStore,
+    agent: makeScopeAgent(agent1, `${shortRepo}#100 追加 ${shortRepo}#104`),
+    reference: ref100.url, readIssue: stubReadIssue,
+  }), err => err?.code === 'MAIN_ISSUE_SESSION_RETIRED')
+  await assert.rejects(() => taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: agent1 }), err => err?.code === 'UNAUTHORIZED_SESSION')
+
+  // Current manager & active #200 remain healthy after open1 retires.
+  const mgrProg = await executeProgressQuery({
+    workingDirectory: fx.repoPath, listSpaces: () => fx.hiveStore.listSpaces(),
+    workspaceRegistry: host.registry, intakeStore: fx.intakeStore, executionStore: fx.executionStore,
+    agent: mgrAgent, reference: ref100.url, readIssue: stubReadIssue,
+  })
+  assert.equal(mgrProg.found, true)
+  const batch200After = await taskReturn.getBatchSummary({ spaceId: fx.space.id, agent: agent2 })
+  assert.deepEqual(batch200After.items.map(i => i.issueKey).sort(), [ref200.key, ref201.key, ref202.key].sort())
+  void root100; void ref102
 })
