@@ -20,6 +20,7 @@ import { executeTakeoverBatch, managerOrderPassed, executeProgressQuery, analyze
 import { renderOwnerSplitTrace } from './lib/owner/split.js'
 import { openOwnerArrangementStore } from './lib/owner/arrangement-store.js'
 import { executeOwnerArrange, executeOwnerReviewAdvice, executeExecutorSuggestAdjustment, executeManagerSummaryResults, ownerArrangementSummaryForProgress, renderOwnerArrangementResult } from './lib/owner/arrangement-service.js'
+import { executeOwnerQueryRepoIssues, renderSameRepoActiveIssues } from './lib/owner/repo-issues.js'
 import { continueManagedIssue } from './lib/board-control.js'
 import { analyzeManagerContinueIntent, summarizeExecutionGate, renderExecutionGateSummary } from './lib/manager-control.js'
 import { openModelSettings, readModelCatalog, validateRoleSelection, normalizeSelection, formatSelection, resolveServiceSelection, ROLES } from './lib/model-settings.js'
@@ -5137,6 +5138,30 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
   catalogTools.register(defineTool({
+    name: 'hive_list_repo_active_issues',
+    description: 'Bound repo owner only (read-only). List other active in-flight issues in the same actual repository across different coordination main issues and standalone tickets, returning only goal, declared scope, branch, actual change summary, and explicit unknown/needs-verification status.',
+    parameters: {
+      reference: { type: 'string', description: 'Optional target issue reference (owner/repo#N) to identify the repo and exclude self.' },
+      repository: { type: 'string', description: 'Optional repository selector (owner/repo or workspaceId) when the owner session covers multiple repos.' },
+      excludeSelf: { type: 'boolean', description: 'Whether to exclude the issue named in reference (default true).' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { repoKey: { type: 'string' }, items: { type: 'array', required: true }, summary: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderSameRepoActiveIssues(value) }],
+    },
+    async execute(args, exec) {
+      return executeOwnerQueryRepoIssues({
+        listSpaces: opts => store.listSpaces(opts),
+        workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
+        intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore,
+        exec: execFileAsync, agent: exec.agent,
+        reference: args?.reference ?? null,
+        repository: args?.repository ?? null,
+        excludeSelf: args?.excludeSelf !== false,
+      })
+    },
+  }))
+  catalogTools.register(defineTool({
     name: 'hive_owner_arrange_tasks',
     description: 'Bound owner only. Schedule existing children in parallel unless blocked. Use assignments for formal splits. No changes to scope, authority or ownership.',
     parameters: {
@@ -5153,7 +5178,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       return executeOwnerArrange({
         listSpaces: () => store.listSpaces(), workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
-        intakeStore, executionStore, arrangementStore, reworkStore, worktreeStore,
+        intakeStore, executionStore, arrangementStore, reworkStore, worktreeStore, workRecordStore,
         canAct: canActInSpace, exec: execFileAsync, agent: exec.agent,
         reference: args.reference, tickets: args.tickets, adjustments: args.adjustments ?? [], policy: args.policy, note: args.note ?? null,
       })

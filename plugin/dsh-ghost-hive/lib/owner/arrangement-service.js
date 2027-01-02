@@ -4,6 +4,7 @@ import { parseIssueReference } from '../github-issue.js'
 import { findCallerRepos, repoMatchesReference } from '../intake.js'
 import { isNoWorktreeMode, releaseIssueWorktreeWriter } from '../worktree.js'
 import { ArrangementError, createOwnerArrangement, updateOwnerArrangement, evaluateOwnerArrangement as evaluate, buildOwnerSummaryReport, recordExecutorAdvice, applyExecutorAdvice, normalizeArrangementTicket as normalizeTicket, normalizeSharedDeliveryOption } from './arrangement.js'
+import { findSameRepoActiveIssues, renderSameRepoActiveIssues } from './repo-issues.js'
 
 function iso(now) { return now instanceof Date ? now.toISOString() : (typeof now === 'string' && now ? now : new Date().toISOString()) }
 function parseRef(value) {
@@ -164,7 +165,7 @@ function persistPriorityChanges({ intakeStore, tickets, agent, model, now }) {
 }
 
 export async function executeOwnerArrange({
-  listSpaces, workspaceRegistry, intakeStore, executionStore = null, arrangementStore, reworkStore = null, worktreeStore = null,
+  listSpaces, workspaceRegistry, intakeStore, executionStore = null, arrangementStore, reworkStore = null, worktreeStore = null, workRecordStore = null,
   canAct = null, exec = undefined, agent,
   reference, tickets = undefined, adjustments = [], policy = undefined, note = null, now = new Date(),
 }) {
@@ -213,9 +214,18 @@ export async function executeOwnerArrange({
     const saved = arrangementStore.put(record)
     const marked = saved.tickets.filter(ticket => priorityUpdates.some(update => update.key === ticket.key && update.priority === ticket.priority))
     const appliedPriority = priorityUpdates.length > 0 ? persistPriorityChanges({ intakeStore, tickets: marked, agent, model, now: nowIso }) : []
-    const evaluated = evaluate({ arrangement: saved, intakeStore, executionStore, reworkStore, now: nowIso })
-    const report = buildOwnerSummaryReport({ arrangement: saved, evaluation: evaluated, intakeStore, executionStore, reworkStore })
-    return { found: true, created: true, changed: true, reused: false, arrangement: evaluated, report, appliedPriority }
+  const evaluated = evaluate({ arrangement: saved, intakeStore, executionStore, reworkStore, now: nowIso })
+  const report = buildOwnerSummaryReport({ arrangement: saved, evaluation: evaluated, intakeStore, executionStore, reworkStore })
+  const sameRepoActive = await findSameRepoActiveIssues({
+    repoKey: ref.repoKey,
+    workspacePath: repo?.workspacePath ?? null,
+    spaces: typeof listSpaces === 'function' ? (listSpaces({ includeArchived: true }) ?? []) : [],
+    excludeRootKey: ref.key,
+    intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore,
+    ...(exec ? { exec } : {}),
+    now: nowIso,
+  })
+  return { found: true, created: true, changed: true, reused: false, arrangement: evaluated, report, appliedPriority, sameRepoActive }
   }
 
   // Update an existing owner arrangement. Adjustments never alter requirements or ticket ownership.
@@ -282,7 +292,18 @@ export async function executeOwnerArrange({
   const appliedPriority = persistPriorityChanges({ intakeStore, tickets: saved.tickets.filter(ticket => priorityUpdates.some(update => update.key === ticket.key && update.priority === ticket.priority)), agent, model, now: nowIso })
   const evaluated = evaluate({ arrangement: saved, intakeStore, executionStore, reworkStore, now: nowIso })
   const report = buildOwnerSummaryReport({ arrangement: saved, evaluation: evaluated, intakeStore, executionStore, reworkStore })
-  return { found: true, created: false, changed: true, reused: false, arrangement: evaluated, report, appliedPriority, ...(writerReleases.length ? { writerReleases } : {}) }
+  const sameRepoActive = added.length > 0
+    ? await findSameRepoActiveIssues({
+      repoKey: ref.repoKey,
+      workspacePath: repo?.workspacePath ?? null,
+      spaces: typeof listSpaces === 'function' ? (listSpaces({ includeArchived: true }) ?? []) : [],
+      excludeRootKey: ref.key,
+      intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore,
+      ...(exec ? { exec } : {}),
+      now: nowIso,
+    })
+    : null
+  return { found: true, created: false, changed: true, reused: false, arrangement: evaluated, report, appliedPriority, ...(writerReleases.length ? { writerReleases } : {}), ...(sameRepoActive ? { sameRepoActive } : {}) }
 }
 
 export async function executeOwnerReviewAdvice({
@@ -414,6 +435,9 @@ export function renderOwnerArrangementResult(value) {
   if (value.advice) lines.push(`执行者建议 ${value.advice.id}（${value.advice.kind}）· ${value.advice.status === 'pending' ? '待负责人复核' : value.advice.status === 'accepted' ? '负责人已采纳' : '负责人未采纳'}${value.advice.note ? ' · ' + value.advice.note : ''}`)
   if (Array.isArray(value.writerReleases) && value.writerReleases.length > 0) {
     for (const rel of value.writerReleases) lines.push(`共享写入锁 ${rel.issueKey}：${rel.released ? '已释放' : '未释放（' + (rel.reason ?? 'unknown') + '）'}`)
+  }
+  if (value.sameRepoActive && Array.isArray(value.sameRepoActive.items) && value.sameRepoActive.items.length > 0) {
+    lines.push(renderSameRepoActiveIssues(value.sameRepoActive))
   }
   return lines.join('\n')
 }

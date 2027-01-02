@@ -54,7 +54,7 @@ test('role changes refresh defaults and optional groups replace each other', asy
   const agent = { id: 'test' }
   for (const [next, name] of Object.entries({ manager: 'plan_iteration', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
     role = next
-    const count = { manager: 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
+    const count = { manager: 6, owner: 7, execution: 6, review: 5, arbitration: 4 }[role]
     if (role === 'review') {
       const picker = source.get('hive_tools', agent)
       assert.match(picker.description, /Read work records: records/)
