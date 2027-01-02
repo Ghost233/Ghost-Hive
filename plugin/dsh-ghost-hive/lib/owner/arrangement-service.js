@@ -3,6 +3,10 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const defaultGitExec = promisify(execFile)
 import { parseIssueReference } from '../github-issue.js'
 import { findCallerRepos, repoMatchesReference } from '../intake.js'
 import { isNoWorktreeMode, releaseIssueWorktreeWriter } from '../worktree.js'
@@ -24,6 +28,7 @@ import {
   assessSharedPartCoordination,
   isActiveCoordinatedTicket,
   sameIssueKeyInRepo,
+  requiredHandoffCommitsForTicket,
 } from './arrangement.js'
 import { canonicalRepoKey, findSameRepoActiveIssues, readRepoIdentity, readWorktreeSummary, renderSameRepoActiveIssues, resolveMatchSets } from './repo-issues.js'
 
@@ -229,7 +234,7 @@ function persistPriorityChanges({ intakeStore, tickets, agent, model }) {
   return applied
 }
 
-async function queryRepoActiveIssues({ ref, repo, repoIdentity = null, spaces, intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore, exec, nowIso }) {
+async function queryRepoActiveIssues({ ref, repo, repoIdentity = null, spaces, intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore, reviewStore = null, exec, nowIso }) {
   return findSameRepoActiveIssues({
     repoKey: ref.repoKey,
     repoIdentity,
@@ -241,6 +246,7 @@ async function queryRepoActiveIssues({ ref, repo, repoIdentity = null, spaces, i
     executionStore,
     worktreeStore,
     workRecordStore,
+    reviewStore,
     ...(exec ? { exec } : {}),
     now: nowIso,
   })
@@ -303,10 +309,34 @@ async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, e
         { part: handoff.part, fromWriter: handoff.fromWriter, toWriter: handoff.toWriter, uncommitted: dirtyFiles },
       )
     }
+    const gitRun = typeof exec === 'function' ? exec : defaultGitExec
+    const requestedCommit = typeof handoff.handoffCommit === 'string' && handoff.handoffCommit ? handoff.handoffCommit : null
+    if (requestedCommit) {
+      const wtPath = oldWt?.path ?? oldExecution?.worktreePath ?? null
+      if (!wtPath) {
+        throw new ArrangementError(
+          'SHARED_PART_WORKTREE_UNVERIFIED',
+          `无法核实交接提交 ${requestedCommit}（缺少原修改方 ${handoff.fromWriter} 的工作树路径）。`,
+          { part: handoff.part, fromWriter: handoff.fromWriter, toWriter: handoff.toWriter, handoffCommit: requestedCommit },
+        )
+      }
+      try {
+        await gitRun('git', ['-C', wtPath, 'merge-base', '--is-ancestor', requestedCommit, 'HEAD'], { encoding: 'utf8', timeout: 15_000 })
+      } catch {
+        throw new ArrangementError(
+          'SHARED_PART_HANDOFF_COMMIT_UNVERIFIED',
+          `原修改方 ${handoff.fromWriter} 的工作树 HEAD 不包含声明的交接提交 ${requestedCommit}，拒绝交接共享部分 ${handoff.part}。`,
+          { part: handoff.part, fromWriter: handoff.fromWriter, toWriter: handoff.toWriter, handoffCommit: requestedCommit },
+        )
+      }
+    }
+    const verifiedCommit = requestedCommit ?? wtSummary.head ?? null
     verified.push({
       part: handoff.part,
       fromWriter: handoff.fromWriter,
       toWriter: handoff.toWriter,
+      ...(verifiedCommit ? { handoffCommit: verifiedCommit } : {}),
+      ...(handoff.contract ? { contract: handoff.contract } : {}),
       affectedOtherRoots: handoff.affectedOtherRoots,
       affectedTicketKeys: handoff.affectedTicketKeys,
       branch: wtSummary.branch ?? null,
@@ -319,6 +349,58 @@ async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, e
     })
   }
   return verified
+}
+
+/**
+ * Verify that a receiving ticket's real Git ref (HEAD or candidateCommit) actually contains
+ * every required handoff commit recorded in coordination entries or verified handoff decisions.
+ * Producer declarations ("done") in comments or plans never substitute for Git ancestry checks.
+ */
+export async function verifyHandoffBaseline({
+  ticketKey,
+  allArrangements = [],
+  worktreePath,
+  targetRef = 'HEAD',
+  repoKey = null,
+  repoKeys = null,
+  exec = defaultGitExec,
+} = {}) {
+  const requirements = requiredHandoffCommitsForTicket({ ticketKey, allArrangements, repoKey, repoKeys })
+  if (requirements.length === 0) return { ok: true, code: null, reason: null, checked: [], missing: [] }
+  if (!worktreePath || typeof worktreePath !== 'string' || !fs.existsSync(worktreePath)) {
+    return {
+      ok: false,
+      code: 'HANDOFF_BASELINE_UNVERIFIED',
+      reason: `无法核实接收方 ${ticketKey} 的实际工作树基线（路径缺失），禁止继续使用交接成果。`,
+      checked: [],
+      missing: requirements.map(req => ({ ...req, reason: 'worktree-missing' })),
+    }
+  }
+  const gitRun = typeof exec === 'function' ? exec : defaultGitExec
+  const checked = []
+  const missing = []
+  for (const req of requirements) {
+    try {
+      await gitRun('git', ['-C', worktreePath, 'cat-file', '-e', `${req.commit}^{commit}`], { encoding: 'utf8', timeout: 15_000 })
+      await gitRun('git', ['-C', worktreePath, 'merge-base', '--is-ancestor', req.commit, targetRef], { encoding: 'utf8', timeout: 15_000 })
+      checked.push({ ...req, targetRef, present: true })
+    } catch {
+      const item = { ...req, targetRef, present: false, reason: `actual ${targetRef} does not contain ${req.commit}` }
+      checked.push(item)
+      missing.push(item)
+    }
+  }
+  if (missing.length > 0) {
+    const summary = missing.map(m => `${m.part}@${m.commit}${m.fromWriter ? '（来自 ' + shortIssueRefOf(m.fromWriter) + '）' : ''}`).join('；')
+    return {
+      ok: false,
+      code: 'HANDOFF_BASELINE_MISSING_COMMIT',
+      reason: `接收方 ${ticketKey} 的实际基线（${targetRef}）尚未包含交接提交：${summary}。前一方声明完成不能替代版本核验，请先基于该提交更新基线后再继续。`,
+      checked,
+      missing,
+    }
+  }
+  return { ok: true, code: null, reason: null, checked, missing: [] }
 }
 
 /** Deterministic plan step id compatible with work-record/plan.js STEP_ID_RE. */
@@ -353,12 +435,13 @@ function buildCoordinationStep(entry, targetKey, existingStep = null) {
   const doNotText = entry.doNotModify?.length ? ` · 暂不改：${entry.doNotModify.join(', ')}` : ''
   const resumeText = entry.resumeWhen ? ` · 何时接续：${entry.resumeWhen}` : ''
   const contractText = entry.contract ? ` · 接口约定：${entry.contract}` : ''
+  const handoffText = entry.handoffCommit ? ` · 基线提交：${entry.handoffCommit}` : ''
   const nextStepText = entry.independentWork ? ` · 下一步：${entry.independentWork}` : ''
 
   if (isWriter) {
     return {
       id: stepId,
-      title: `共享分工：${part}（${modeLabel}）· 范围：${part}${doNotText}${resumeText}`,
+      title: `共享分工：${part}（${modeLabel}）· 范围：${part}${contractText}${handoffText}${doNotText}${resumeText}`,
       status: existingStep?.status === 'completed' ? 'completed' : 'in_progress',
       owner: shortIssueRefOf(writerKey),
       ...(entry.reason ? { reason: entry.reason } : {}),
@@ -368,7 +451,7 @@ function buildCoordinationStep(entry, targetKey, existingStep = null) {
     const refOwner = writerKey ?? waitForKey
     return {
       id: stepId,
-      title: `引用共享分工：${part}（${modeLabel}）${nextStepText || ' · 下一步：继续独立步骤'}${doNotText}${resumeText}`,
+      title: `引用共享分工：${part}（${modeLabel}）${contractText}${handoffText}${nextStepText || ' · 下一步：继续独立步骤'}${doNotText}${resumeText}`,
       status: entry.mode === 'wait-step' ? 'blocked' : (existingStep?.status === 'completed' ? 'completed' : 'pending'),
       owner: shortIssueRefOf(refOwner),
       link: shortIssueRefOf(refOwner),
@@ -378,7 +461,7 @@ function buildCoordinationStep(entry, targetKey, existingStep = null) {
   }
   return {
     id: stepId,
-    title: `共享分工：${part}（${modeLabel}）· 范围：${part}${contractText}${doNotText}${resumeText}`,
+    title: `共享分工：${part}（${modeLabel}）· 范围：${part}${contractText}${handoffText}${doNotText}${resumeText}`,
     status: existingStep?.status === 'completed' ? 'completed' : 'pending',
     owner: shortIssueRefOf(canonicalTarget),
     ...(entry.reason ? { reason: entry.reason } : {}),
@@ -467,6 +550,7 @@ function coordinationDiffKey(entries) {
       contract: entry.contract ?? null,
       reason: entry.reason ?? null,
       handoffFrom: entry.handoffFrom ?? null,
+      handoffCommit: entry.handoffCommit ?? null,
     })))
 }
 
@@ -628,6 +712,8 @@ function buildCrossRootHandoffUpdates({ allArrangements, candidateRootKey, verif
           if (!sameIssueKeyInRepo(entry.writer, handoff.fromWriter, repoKeys)) continue
           entry.writer = handoff.toWriter
           entry.handoffFrom = handoff.fromWriter
+          if (handoff.handoffCommit || handoff.head) entry.handoffCommit = handoff.handoffCommit ?? handoff.head
+          if (handoff.contract && !entry.contract) entry.contract = handoff.contract
           entry.updatedAt = nowIso
           if (actorSessionId) entry.decidedBy = actorSessionId
           if (note) entry.reason = note
@@ -656,7 +742,7 @@ function buildCrossRootHandoffUpdates({ allArrangements, candidateRootKey, verif
 }
 
 export async function executeOwnerArrange({
-  listSpaces, workspaceRegistry, intakeStore, executionStore = null, arrangementStore, reworkStore = null, worktreeStore = null, workRecordStore = null,
+  listSpaces, workspaceRegistry, intakeStore, executionStore = null, arrangementStore, reworkStore = null, worktreeStore = null, workRecordStore = null, reviewStore = null,
   syncIssuePlan = null, canAct = null, exec = undefined, agent,
   reference, tickets = undefined, adjustments = [], policy = undefined, note = null, now = new Date(),
 }) {
@@ -721,6 +807,39 @@ export async function executeOwnerArrange({
 
       let candidateToSave = candidate
       if (verifiedHandoffs.length > 0 || verifiedReleases.length > 0) {
+        let nextTickets = candidate.tickets
+        if (verifiedHandoffs.length > 0) {
+          nextTickets = candidate.tickets.map(ticket => {
+            if (!Array.isArray(ticket?.coordination) || ticket.coordination.length === 0) return ticket
+            let ticketChanged = false
+            const nextCoord = ticket.coordination.map(entry => {
+              if (entry?.mode !== 'single-writer') return entry
+              const matched = verifiedHandoffs.find(handoff =>
+                normalizeSharedPartKey(entry.part) === handoff.part
+                && sameIssueKeyInRepo(entry.writer, handoff.toWriter, repoKeys)
+                && (sameIssueKeyInRepo(entry.handoffFrom, handoff.fromWriter, repoKeys)
+                  || sameIssueKeyInRepo(ticket.key, handoff.fromWriter, repoKeys)
+                  || sameIssueKeyInRepo(ticket.key, handoff.toWriter, repoKeys)),
+              )
+              if (!matched) return entry
+              const verifiedCommit = matched.handoffCommit ?? matched.head ?? null
+              const nextEntry = { ...entry }
+              let entryChanged = false
+              if (verifiedCommit && nextEntry.handoffCommit !== verifiedCommit) {
+                nextEntry.handoffCommit = verifiedCommit
+                entryChanged = true
+              }
+              if (matched.contract && !nextEntry.contract) {
+                nextEntry.contract = matched.contract
+                entryChanged = true
+              }
+              if (!entryChanged) return entry
+              ticketChanged = true
+              return nextEntry
+            })
+            return ticketChanged ? { ...ticket, coordination: nextCoord } : ticket
+          })
+        }
         const extraDecisions = []
         if (verifiedHandoffs.length > 0) {
           extraDecisions.push({
@@ -744,13 +863,14 @@ export async function executeOwnerArrange({
         }
         candidateToSave = {
           ...candidate,
+          tickets: nextTickets,
           decisions: [...(candidate.decisions ?? []), ...extraDecisions],
         }
       }
 
       // Query same-repo active issues ONCE covering BOTH cross-root and same-root siblings.
       const sameRepoActiveAll = await queryRepoActiveIssues({
-        ref, repo, repoIdentity, spaces: latestSpaces, intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore, exec, nowIso,
+        ref, repo, repoIdentity, spaces: latestSpaces, intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore, reviewStore, exec, nowIso,
       })
       const overlapAssessment = assessSharedPartCoordination({
         targetTickets: candidateToSave.tickets,

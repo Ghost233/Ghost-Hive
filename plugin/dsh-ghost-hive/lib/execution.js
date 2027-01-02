@@ -7,6 +7,7 @@ import { redactSensitiveText } from './redact.js'
 import { structuredFailureOf } from './model-limits.js'
 import { executorWakeLines, executorContextBoundaryLines } from './skills/executor-protocol.js'
 import { buildIssueCoordinationBoundaryLines, assembleDispatchCoordination } from './coordination/issue-discussion.js'
+import { verifyHandoffBaseline } from './owner/arrangement-service.js'
 import { inspectWorktree, prepareDispatchReuse, prepareSwitchBack, reusedSessionGuard, nativeWorkQueue } from './reuse/executor-reuse.js'
 import { assertStandaloneScene } from './standalone/scene.js'
 import {
@@ -1506,6 +1507,26 @@ export async function dispatchIssueExecution({
         }
         throw new WorktreePreparationError(writerCheck.code, writerCheck.message, { record: writerCheck.record })
       }
+      if (arrangementStore && typeof arrangementStore.list === 'function' && record.worktreePath) {
+        const baselineCheck = await verifyHandoffBaseline({
+          ticketKey: record.issueKey,
+          allArrangements: arrangementStore.list(),
+          worktreePath: record.worktreePath,
+          targetRef: 'HEAD',
+          repoKey: intake?.repoKey ?? record.repoKey,
+        })
+        if (!baselineCheck.ok) {
+          const freshNow = executionStore.getById(record.id)
+          const heldNow = freshNow?.seats?.at(-1)
+          if (heldNow?.status === 'held' && heldNow.deliveryId === null) {
+            executionStore.releaseSeat(record.id, {
+              reason: 'handoff-baseline-missing',
+              evidence: { missing: baselineCheck.missing },
+            })
+          }
+          throw new WorktreePreparationError(baselineCheck.code, baselineCheck.reason, { missing: baselineCheck.missing })
+        }
+      }
     }
     const hasCoordinationContext = Boolean(coordination || workRecordStore || issueCoordination || arrangementStore || listSpaces)
     const effectiveCoordination = coordination ?? (hasCoordinationContext
@@ -1518,6 +1539,7 @@ export async function dispatchIssueExecution({
         executionStore,
         worktreeStore,
         workRecordStore,
+        reviewStore,
         issueCoordination,
         listSpaces,
         expectedPlanDigest,

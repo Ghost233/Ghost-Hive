@@ -540,6 +540,7 @@ export async function assembleDispatchCoordination({
   executionStore = null,
   worktreeStore = null,
   workRecordStore = null,
+  reviewStore = null,
   issueCoordination = null,
   listSpaces = null,
   exec = undefined,
@@ -571,6 +572,7 @@ export async function assembleDispatchCoordination({
         executionStore,
         worktreeStore,
         workRecordStore,
+        reviewStore,
         ...(exec ? { exec } : {}),
         now,
       })

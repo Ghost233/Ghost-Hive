@@ -9,10 +9,21 @@ const EXTRA_SECRETS = [
 ]
 const SENSITIVE_QUERY_KEY = /(?:^|[-_.])(?:token|access[-_]?token|refresh[-_]?token|auth|authorization|api[-_]?key|apikey|secret|password|passwd|signature|sig|credential|cookie|session|private[-_]?key|key)(?:$|[-_.])/i
 
+const LABELED_COMMIT_SHA = /(基线提交：)([0-9a-f]{40}|[0-9a-f]{64})(?=[\s·，,。；;）)\]]|$)/g
+
 function scrub(text) {
   let next = String(text ?? '')
   const privateKey = '\u0000PRIVATE_KEY\u0000'
+  const commitShas = []
   next = next.replace(PRIVATE_KEY_BLOCK, privateKey)
+  // Explicitly labeled Git baseline commit SHAs are public traceability evidence
+  // (same rationale as sanitizeEvidenceUrl and version commit SHAs in format.js).
+  // Unlabeled long hex blobs stay redacted by redactSensitiveText.
+  next = next.replace(LABELED_COMMIT_SHA, (_whole, label, sha) => {
+    const token = `\u0000COMMIT_SHA_${commitShas.length}\u0000`
+    commitShas.push(label + sha)
+    return token
+  })
   next = redactSensitiveText(next)
   for (const pattern of EXTRA_SECRETS) next = next.replace(pattern, match => {
     if (match.includes('://')) return match.replace(/^([a-z][a-z0-9+.-]*:\/\/).*@/i, '$1[redacted]@')
@@ -23,6 +34,9 @@ function scrub(text) {
     const key = prefix.slice(1, -1)
     return SENSITIVE_QUERY_KEY.test(key) || /token|secret|passw|signature/i.test(value) ? prefix + '[redacted]' : whole
   })
+  for (let i = 0; i < commitShas.length; i += 1) {
+    next = next.replace(`\u0000COMMIT_SHA_${i}\u0000`, commitShas[i])
+  }
   next = next.replace(privateKey, '[redacted-private-key]')
   return next
 }

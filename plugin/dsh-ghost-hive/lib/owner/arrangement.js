@@ -5,7 +5,9 @@ import { randomUUID } from 'node:crypto'
 import { parseIssueReference } from '../github-issue.js'
 import { isSummaryIntake } from './convert.js'
 import { isNoWorktreeMode, SHARED_DELIVERY_ALLOWED_KEYS, SHARED_DELIVERY_KEY_RE } from '../worktree.js'
-import { canonicalRepoKey } from './repo-issues.js'
+import { canonicalRepoKey, extractPlanSummary } from './repo-issues.js'
+
+const COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/
 
 export const OWNER_ARRANGEMENT_SCHEMA_VERSION = 1
 export const DEFAULT_REWORK_BACKLOG_THRESHOLD = 2
@@ -112,6 +114,11 @@ export function normalizeCoordinationEntry(raw, { repoKey = null, ticketKey = nu
   const handoffFrom = raw.handoffFrom !== undefined && raw.handoffFrom !== null && String(raw.handoffFrom).trim() !== ''
     ? normalizeCoordinationRef(raw.handoffFrom, { repoKey, field: 'handoffFrom' })
     : null
+  const handoffCommitRaw = raw.handoffCommit !== undefined && raw.handoffCommit !== null ? String(raw.handoffCommit).trim() : ''
+  if (handoffCommitRaw !== '' && !COMMIT_SHA_RE.test(handoffCommitRaw)) {
+    throw new ArrangementError('COORDINATION_INVALID', `coordination.handoffCommit 必须是完整 40–64 位小写十六进制提交 SHA：${handoffCommitRaw}`)
+  }
+  const handoffCommit = handoffCommitRaw !== '' ? handoffCommitRaw : null
   const doNotModify = uniqueStrings(raw.doNotModify)
   const entry = {
     part,
@@ -125,6 +132,7 @@ export function normalizeCoordinationEntry(raw, { repoKey = null, ticketKey = nu
     ...(nonEmpty(raw.contract) ? { contract: raw.contract.trim() } : {}),
     ...(nonEmpty(raw.reason) ? { reason: raw.reason.trim() } : {}),
     ...(handoffFrom ? { handoffFrom } : {}),
+    ...(handoffCommit ? { handoffCommit } : {}),
     verified: raw.verified !== false,
     updatedAt: nonEmpty(raw.updatedAt) ? raw.updatedAt : now,
     ...(nonEmpty(actorSessionId ?? raw.decidedBy) ? { decidedBy: actorSessionId ?? raw.decidedBy } : {}),
@@ -217,6 +225,8 @@ function collectActiveSingleWriterMap(arrangements, { repoKey = null, repoKeys =
           spaceId: arrangement.spaceId,
           handoffFrom: entry.handoffFrom ?? null,
           handoffFromIdentity: entry.handoffFrom ? aliasIdentityOfKey(entry.handoffFrom, allowed) : null,
+          handoffCommit: entry.handoffCommit ?? null,
+          contract: entry.contract ?? null,
           entry,
         })
       }
@@ -282,6 +292,8 @@ export function validateRepoCoordination({ candidateArrangement, allArrangements
             part,
             fromWriter,
             toWriter: requestedWriter,
+            ...(handoffClaim?.handoffCommit ? { handoffCommit: handoffClaim.handoffCommit } : {}),
+            ...(handoffClaim?.contract ? { contract: handoffClaim.contract } : {}),
             affectedOtherRoots: [...new Set(otherClaims.map(claim => claim.rootKey))],
             affectedTicketKeys: [...new Set(otherClaims.map(claim => claim.ticketKey))],
           })
@@ -320,6 +332,8 @@ export function validateRepoCoordination({ candidateArrangement, allArrangements
             part,
             fromWriter: priorWriter,
             toWriter: requestedWriter,
+            ...(handoffClaim?.handoffCommit ? { handoffCommit: handoffClaim.handoffCommit } : {}),
+            ...(handoffClaim?.contract ? { contract: handoffClaim.contract } : {}),
             affectedOtherRoots: [],
             affectedTicketKeys: [...new Set(priorAllClaims.map(claim => claim.ticketKey))],
           })
@@ -399,17 +413,28 @@ export function findMatchingCoordinationSyncHold(holds = [], { repoKey = null, r
   return null
 }
 
-function tokensOfTargetTicket(ticket, activeByKey) {
-  const tokens = new Set()
-  const active = activeByKey.get(canonicalTicketKeyOf(ticket))
-  for (const p of active?.scope?.declared ?? []) {
+function addActiveIssuePaths(tokens, issue) {
+  for (const p of issue?.scope?.declared ?? []) {
     const norm = normalizeSharedPartKey(p)
     if (norm) tokens.add(norm)
   }
-  for (const entry of active?.changes?.uncommitted ?? []) {
+  for (const entry of issue?.changes?.uncommitted ?? []) {
     const norm = normalizeSharedPartKey(entry?.path)
     if (norm) tokens.add(norm)
   }
+  for (const p of issue?.changes?.committedFiles ?? []) {
+    const norm = normalizeSharedPartKey(p)
+    if (norm) tokens.add(norm)
+  }
+  for (const p of issue?.changes?.candidateFiles ?? []) {
+    const norm = normalizeSharedPartKey(p)
+    if (norm) tokens.add(norm)
+  }
+}
+
+function tokensOfTargetTicket(ticket, activeByKey) {
+  const tokens = new Set()
+  addActiveIssuePaths(tokens, activeByKey.get(canonicalTicketKeyOf(ticket)))
   for (const coord of Array.isArray(ticket?.coordination) ? ticket.coordination : []) {
     const norm = normalizeSharedPartKey(coord?.part)
     if (norm) tokens.add(norm)
@@ -419,20 +444,404 @@ function tokensOfTargetTicket(ticket, activeByKey) {
 
 function tokensOfPeerIssue(peer, arrangedTicket) {
   const tokens = new Set()
-  for (const p of peer?.scope?.declared ?? []) {
-    const norm = normalizeSharedPartKey(p)
-    if (norm) tokens.add(norm)
-  }
-  for (const entry of peer?.changes?.uncommitted ?? []) {
-    const norm = normalizeSharedPartKey(entry?.path)
-    if (norm) tokens.add(norm)
-  }
+  addActiveIssuePaths(tokens, peer)
   const coords = arrangedTicket?.coordination ?? peer?.arrangement?.coordination ?? []
   for (const coord of Array.isArray(coords) ? coords : []) {
     const norm = normalizeSharedPartKey(coord?.part)
     if (norm) tokens.add(norm)
   }
   return tokens
+}
+
+function fileMatchesPart(file, part) {
+  const normFile = normalizeSharedPartKey(file)
+  const normPart = normalizeSharedPartKey(part)
+  if (!normFile || !normPart) return false
+  if (normFile === normPart) return true
+  const prefix = normPart.endsWith('/') ? normPart : normPart + '/'
+  return normFile.startsWith(prefix)
+}
+
+/**
+ * Pure check for actual changed files (committed/candidate/uncommitted) against:
+ * - active coordination sync holds,
+ * - conflicting single-writer claims,
+ * - plan doNotModify markers and peer single-writer ownership,
+ * - undeclared overlaps with other active same-repo tickets' actual diffs or declared scopes.
+ * Independent files outside peer overlap never pause integration.
+ */
+export function checkTicketDiffOverlap({
+  ticketKey,
+  changedFiles = [],
+  planRecord = null,
+  activeIssues = [],
+  allArrangements = [],
+  syncHolds = [],
+  repoKey = null,
+  repoKeys = null,
+} = {}) {
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  const canonicalSelf = canonicalTicketKeyOf({ key: ticketKey })
+  const selfIdentity = aliasIdentityOfKey(canonicalSelf, allowed)
+  const files = uniqueStrings((Array.isArray(changedFiles) ? changedFiles : []).map(normalizeSharedPartKey))
+
+  const syncHold = findMatchingCoordinationSyncHold(syncHolds, { repoKey, repoKeys: [...allowed], ticketKey: canonicalSelf, parts: files })
+  if (syncHold) {
+    return {
+      blocked: true,
+      code: 'COORDINATION_SYNC_INCOMPLETE',
+      reason: `共享部分（${(syncHold.parts ?? []).join('、') || '未知'}）多单计划同步未完成（失败：${syncHold.failedTicket ?? '未知'}），重查完成前暂停集成。`,
+      syncHold,
+      writerConflicts: [],
+      doNotModifyViolations: [],
+      undeclaredOverlaps: [],
+      outOfDeclaredScope: [],
+      overlappingFiles: files,
+      peers: [...new Set(syncHold.tickets ?? [])],
+      preserved: true,
+    }
+  }
+
+  const writerConflicts = findConflictingSharedPartWriters(allArrangements, { repoKey, repoKeys: [...allowed], ticketKey: canonicalSelf })
+  if (writerConflicts.length > 0) {
+    const first = writerConflicts[0]
+    return {
+      blocked: true,
+      code: 'SHARED_PART_WRITER_CONFLICT',
+      reason: `共享部分 ${first.part} 存在冲突的多个修改方（${first.writers.join('、')}），保留双方成果并暂停集成，等待负责人确认处理方。`,
+      syncHold: null,
+      writerConflicts,
+      doNotModifyViolations: [],
+      undeclaredOverlaps: [],
+      outOfDeclaredScope: [],
+      overlappingFiles: files.filter(file => fileMatchesPart(file, first.part)),
+      peers: [...new Set(first.tickets ?? [])].filter(key => !sameIssueKeyInRepo(key, canonicalSelf, allowed)),
+      preserved: true,
+    }
+  }
+
+  const arrangedById = new Map()
+  for (const arrangement of Array.isArray(allArrangements) ? allArrangements : []) {
+    if (allowed.size > 0 && !allowed.has(canonicalRepoKey(arrangement?.repoKey))) continue
+    for (const ticket of Array.isArray(arrangement?.tickets) ? arrangement.tickets : []) {
+      if (!isActiveCoordinatedTicket(ticket)) continue
+      arrangedById.set(aliasIdentityOfKey(canonicalTicketKeyOf(ticket), allowed), ticket)
+    }
+  }
+  const selfTicket = arrangedById.get(selfIdentity) ?? null
+  const selfCoords = Array.isArray(selfTicket?.coordination) ? selfTicket.coordination : []
+  const planSummary = planRecord ? extractPlanSummary(planRecord, canonicalSelf) : null
+  const declaredScope = Array.isArray(planSummary?.declaredScope) ? planSummary.declaredScope.map(normalizeSharedPartKey).filter(Boolean) : []
+  const planDoNotModify = Array.isArray(planSummary?.doNotModify) ? planSummary.doNotModify.map(normalizeSharedPartKey).filter(Boolean) : []
+
+  const doNotModifyViolations = []
+  const seenDoNot = new Set()
+  const pushDoNot = (file, part, source, owner = null) => {
+    const k = `${file}::${part}::${source}::${owner ?? ''}`
+    if (seenDoNot.has(k)) return
+    seenDoNot.add(k)
+    doNotModifyViolations.push({ file, part, source, ...(owner ? { owner } : {}) })
+  }
+
+  for (const file of files) {
+    for (const forbidden of planDoNotModify) {
+      if (fileMatchesPart(file, forbidden)) pushDoNot(file, forbidden, 'plan-do-not-modify')
+    }
+    for (const entry of selfCoords) {
+      for (const forbidden of entry?.doNotModify ?? []) {
+        if (fileMatchesPart(file, forbidden)) pushDoNot(file, normalizeSharedPartKey(forbidden), 'coordination-do-not-modify', entry.writer ?? entry.waitFor ?? null)
+      }
+      if (entry?.mode === 'single-writer' && entry.writer && !sameIssueKeyInRepo(entry.writer, canonicalSelf, allowed) && fileMatchesPart(file, entry.part)) {
+        pushDoNot(file, normalizeSharedPartKey(entry.part), 'single-writer-owned-by-peer', entry.writer)
+      }
+      if (entry?.mode === 'wait-step' && entry.waitFor && fileMatchesPart(file, entry.part)) {
+        pushDoNot(file, normalizeSharedPartKey(entry.part), 'wait-step-pending-peer', entry.waitFor)
+      }
+    }
+  }
+
+  const singleWriterMap = collectActiveSingleWriterMap(allArrangements, { repoKey, repoKeys: [...allowed] })
+  for (const [part, claims] of singleWriterMap.entries()) {
+    const otherWriters = [...distinctWriters(claims).values()].filter(w => !sameIssueKeyInRepo(w, canonicalSelf, allowed))
+    if (otherWriters.length === 0) continue
+    for (const file of files) {
+      if (fileMatchesPart(file, part)) pushDoNot(file, part, 'repo-single-writer-owned-by-peer', otherWriters[0])
+    }
+  }
+
+  const undeclaredOverlaps = []
+  const seenUndeclared = new Set()
+  for (const peer of Array.isArray(activeIssues) ? activeIssues : []) {
+    const peerParsed = parseKey(peer?.issueKey)
+    if (!peerParsed) continue
+    const peerId = aliasIdentityOfKey(`${canonicalRepoKey(peerParsed.repoKey) ?? peerParsed.repoKey}#${peerParsed.number}`, allowed)
+    if (peerId === selfIdentity) continue
+    const peerTicket = arrangedById.get(peerId) ?? null
+    const peerTokens = tokensOfPeerIssue(peer, peerTicket)
+    for (const file of files) {
+      const matchedToken = [...peerTokens].find(token => fileMatchesPart(file, token) || fileMatchesPart(token, file))
+      if (!matchedToken) continue
+      const covering = selfCoords.find(coord => coord?.verified !== false && (fileMatchesPart(file, coord.part) || fileMatchesPart(matchedToken, coord.part)))
+      const allowedByCoord = Boolean(covering && (
+        covering.mode === 'parallel'
+        || covering.mode === 'contract-parallel'
+        || (covering.mode === 'single-writer' && covering.writer && sameIssueKeyInRepo(covering.writer, canonicalSelf, allowed))
+      ))
+      if (allowedByCoord) continue
+      const k = `${file}::${peer.issueKey}`
+      if (seenUndeclared.has(k)) continue
+      seenUndeclared.add(k)
+      undeclaredOverlaps.push({
+        file,
+        peerIssueKey: peer.issueKey,
+        peerPart: matchedToken,
+        peerOwnership: peer.ownership?.kind ?? 'unknown',
+      })
+    }
+  }
+
+  const outOfDeclaredScope = declaredScope.length > 0
+    ? files.filter(file => !declaredScope.some(scopePart => fileMatchesPart(file, scopePart)))
+    : []
+
+  const overlappingFiles = [...new Set([
+    ...doNotModifyViolations.map(v => v.file),
+    ...undeclaredOverlaps.map(v => v.file),
+  ])].sort()
+  const peers = [...new Set([
+    ...doNotModifyViolations.map(v => v.owner).filter(Boolean),
+    ...undeclaredOverlaps.map(v => v.peerIssueKey).filter(Boolean),
+  ])].sort()
+  const blocked = doNotModifyViolations.length > 0 || undeclaredOverlaps.length > 0
+  const reasonParts = []
+  if (doNotModifyViolations.length > 0) {
+    reasonParts.push(`改动触及暂不改/他人负责的共享部分：${[...new Set(doNotModifyViolations.map(v => v.file))].join(', ')}`)
+  }
+  if (undeclaredOverlaps.length > 0) {
+    reasonParts.push(`发现未申报的实际差异重叠：${[...new Set(undeclaredOverlaps.map(v => `${v.file} <-> ${v.peerIssueKey}`))].join('; ')}`)
+  }
+  return {
+    blocked,
+    code: blocked ? 'SHARED_PART_OVERLAP_PAUSED' : null,
+    reason: blocked ? `${reasonParts.join('；')}。已保留双方成果并暂停相关步骤集成，请先在 Issue 说明原因并由负责人确认处理方。` : null,
+    syncHold: null,
+    writerConflicts: [],
+    doNotModifyViolations,
+    undeclaredOverlaps,
+    outOfDeclaredScope,
+    overlappingFiles,
+    peers,
+    preserved: true,
+  }
+}
+
+function collectTicketRelationRefs(ticket, intake, allowed) {
+  const refs = new Set()
+  const addRef = value => {
+    if (!nonEmpty(value)) return
+    const normalized = normalizeKey(value)
+    const parsed = parseKey(normalized)
+    if (!parsed) return
+    refs.add(aliasIdentityOfKey(`${canonicalRepoKey(parsed.repoKey) ?? parsed.repoKey}#${parsed.number}`, allowed))
+  }
+  for (const dep of Array.isArray(ticket?.after) ? ticket.after : []) addRef(dep)
+  for (const dep of Array.isArray(ticket?.prerequisites) ? ticket.prerequisites : []) addRef(dep)
+  for (const dep of Array.isArray(intake?.dependencies) ? intake.dependencies : []) addRef(dep)
+  if (ticket?.sharedDelivery?.fromIssue) addRef(ticket.sharedDelivery.fromIssue)
+  return refs
+}
+
+function collectCoordinationPartMap(ticket, allowed) {
+  const byPart = new Map()
+  for (const entry of Array.isArray(ticket?.coordination) ? ticket.coordination : []) {
+    const part = normalizeSharedPartKey(entry?.part)
+    if (!part) continue
+    const refs = new Set()
+    for (const field of ['writer', 'waitFor', 'handoffFrom']) {
+      if (!nonEmpty(entry[field])) continue
+      const parsed = parseKey(normalizeKey(entry[field]))
+      if (parsed) refs.add(aliasIdentityOfKey(`${canonicalRepoKey(parsed.repoKey) ?? parsed.repoKey}#${parsed.number}`, allowed))
+    }
+    byPart.set(part, { entry, refs })
+  }
+  return byPart
+}
+
+/**
+ * Identify earlier merged tickets in the same iteration that require a cross-requirement
+ * trial merge with the current ticket — covering both file overlaps and persisted
+ * coordination relations across disjoint files (shared part, writer/waitFor/handoffFrom,
+ * handoff decisions, owner `after` sequence, plan prerequisites, sharedDelivery, or a
+ * coordination part matching the peer's affected files). Independent tickets return [].
+ */
+export function findRelatedMergedTickets({
+  ticketKey,
+  changedFiles = [],
+  mergedBefore = [],
+  allArrangements = [],
+  repoKey = null,
+  repoKeys = null,
+  intake = null,
+  intakeStore = null,
+} = {}) {
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  const canonicalSelf = canonicalTicketKeyOf({ key: ticketKey })
+  const selfIdentity = aliasIdentityOfKey(canonicalSelf, allowed)
+  const selfFiles = uniqueStrings((Array.isArray(changedFiles) ? changedFiles : []).map(normalizeSharedPartKey))
+  const selfFileSet = new Set(selfFiles)
+
+  const arrangedById = new Map()
+  const handoffLinks = new Map()
+  const addHandoffLink = (leftId, rightId, part) => {
+    if (!leftId || !rightId || leftId === rightId) return
+    const key = leftId === selfIdentity ? rightId : (rightId === selfIdentity ? leftId : null)
+    if (!key) return
+    if (!handoffLinks.has(key)) handoffLinks.set(key, new Set())
+    handoffLinks.get(key).add(part ? `handoff:${part}` : 'handoff')
+  }
+
+  for (const arrangement of Array.isArray(allArrangements) ? allArrangements : []) {
+    if (allowed.size > 0 && !allowed.has(canonicalRepoKey(arrangement?.repoKey))) continue
+    for (const ticket of Array.isArray(arrangement?.tickets) ? arrangement.tickets : []) {
+      if (!isActiveCoordinatedTicket(ticket)) continue
+      arrangedById.set(aliasIdentityOfKey(canonicalTicketKeyOf(ticket), allowed), ticket)
+    }
+    for (const decision of Array.isArray(arrangement?.decisions) ? arrangement.decisions : []) {
+      if (decision?.type !== 'shared-part-handoff' || !Array.isArray(decision.handoffs)) continue
+      for (const handoff of decision.handoffs) {
+        if (!handoff) continue
+        const part = normalizeSharedPartKey(handoff.part)
+        const fromId = nonEmpty(handoff.fromWriter) ? aliasIdentityOfKey(normalizeKey(handoff.fromWriter), allowed) : null
+        const toId = nonEmpty(handoff.toWriter) ? aliasIdentityOfKey(normalizeKey(handoff.toWriter), allowed) : null
+        addHandoffLink(fromId, toId, part)
+        for (const affectedKey of Array.isArray(handoff.affectedTicketKeys) ? handoff.affectedTicketKeys : []) {
+          const affectedId = aliasIdentityOfKey(normalizeKey(affectedKey), allowed)
+          addHandoffLink(fromId, affectedId, part)
+          addHandoffLink(toId, affectedId, part)
+        }
+      }
+    }
+  }
+
+  const selfTicket = arrangedById.get(selfIdentity) ?? null
+  const selfCoordParts = collectCoordinationPartMap(selfTicket, allowed)
+  const selfRelationRefs = collectTicketRelationRefs(selfTicket, intake, allowed)
+
+  // Keep only the latest merged record per issue identity so superseded repair merges are not re-verified.
+  const latestByIdentity = new Map()
+  for (const previous of Array.isArray(mergedBefore) ? mergedBefore : []) {
+    if (!previous || typeof previous !== 'object') continue
+    const prevKey = nonEmpty(previous.issueKey) ? previous.issueKey : (previous.repoKey && Number.isSafeInteger(previous.number) ? `${previous.repoKey}#${previous.number}` : null)
+    if (!prevKey) continue
+    const prevId = aliasIdentityOfKey(normalizeKey(prevKey), allowed)
+    if (!prevId || prevId === selfIdentity) continue
+    latestByIdentity.set(prevId, { merge: previous, prevKey, prevId })
+  }
+
+  const related = []
+  for (const { merge, prevKey, prevId } of latestByIdentity.values()) {
+    const prevFiles = uniqueStrings((Array.isArray(merge.checks?.affectedFiles) ? merge.checks.affectedFiles : []).map(normalizeSharedPartKey))
+    const overlap = prevFiles.filter(file => selfFileSet.has(file))
+    const reasons = []
+    const addReason = reason => { if (!reasons.includes(reason)) reasons.push(reason) }
+
+    if (overlap.length > 0) addReason('file-overlap')
+
+    const prevTicket = arrangedById.get(prevId) ?? null
+    const prevIntake = typeof intakeStore?.getTakeover === 'function'
+      ? intakeStore.getTakeover({ repoKey: merge.repoKey, number: merge.number })
+      : null
+    const prevCoordParts = collectCoordinationPartMap(prevTicket, allowed)
+    const prevRelationRefs = collectTicketRelationRefs(prevTicket, prevIntake, allowed)
+
+    for (const [part, info] of selfCoordParts.entries()) {
+      if (prevCoordParts.has(part)) addReason(`shared-part:${part}`)
+      if (info.refs.has(prevId)) addReason(`coordination-ref:${part}`)
+      if (prevFiles.some(file => fileMatchesPart(file, part))) addReason(`affected-part:${part}`)
+    }
+    for (const [part, info] of prevCoordParts.entries()) {
+      if (info.refs.has(selfIdentity)) addReason(`coordination-ref:${part}`)
+      if (selfFiles.some(file => fileMatchesPart(file, part))) addReason(`affected-part:${part}`)
+    }
+    for (const handoffReason of handoffLinks.get(prevId) ?? []) addReason(handoffReason)
+
+    if (selfRelationRefs.has(prevId) || prevRelationRefs.has(selfIdentity)) {
+      const selfAfter = (Array.isArray(selfTicket?.after) ? selfTicket.after : []).some(dep => aliasIdentityOfKey(normalizeKey(dep), allowed) === prevId)
+      const prevAfter = (Array.isArray(prevTicket?.after) ? prevTicket.after : []).some(dep => aliasIdentityOfKey(normalizeKey(dep), allowed) === selfIdentity)
+      if (selfAfter || prevAfter) addReason('owner-sequence')
+
+      const selfShared = selfTicket?.sharedDelivery?.fromIssue && aliasIdentityOfKey(normalizeKey(selfTicket.sharedDelivery.fromIssue), allowed) === prevId
+      const prevShared = prevTicket?.sharedDelivery?.fromIssue && aliasIdentityOfKey(normalizeKey(prevTicket.sharedDelivery.fromIssue), allowed) === selfIdentity
+      if (selfShared || prevShared) addReason('shared-delivery')
+
+      if (!selfAfter && !prevAfter && !selfShared && !prevShared) addReason('prerequisite')
+    }
+
+    if (reasons.length > 0) {
+      related.push({
+        merge,
+        issueKey: prevKey,
+        overlap,
+        reasons,
+      })
+    }
+  }
+  return related
+}
+
+/** Collect required verified handoff commits that a receiving ticket's actual Git baseline must contain. */
+export function requiredHandoffCommitsForTicket({ ticketKey, allArrangements = [], repoKey = null, repoKeys = null } = {}) {
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  const canonicalSelf = canonicalTicketKeyOf({ key: ticketKey })
+  const requirements = []
+  const seen = new Set()
+  const push = item => {
+    if (!COMMIT_SHA_RE.test(item.commit ?? '')) return
+    const key = `${normalizeSharedPartKey(item.part)}::${item.commit}`
+    if (seen.has(key)) return
+    seen.add(key)
+    requirements.push(item)
+  }
+  for (const arrangement of Array.isArray(allArrangements) ? allArrangements : []) {
+    if (allowed.size > 0 && !allowed.has(canonicalRepoKey(arrangement?.repoKey))) continue
+    for (const ticket of Array.isArray(arrangement?.tickets) ? arrangement.tickets : []) {
+      if (!isActiveCoordinatedTicket(ticket)) continue
+      if (!sameIssueKeyInRepo(canonicalTicketKeyOf(ticket), canonicalSelf, allowed)) continue
+      for (const entry of Array.isArray(ticket.coordination) ? ticket.coordination : []) {
+        if (entry?.handoffCommit && COMMIT_SHA_RE.test(entry.handoffCommit)) {
+          push({
+            part: normalizeSharedPartKey(entry.part),
+            fromWriter: entry.handoffFrom ?? null,
+            commit: entry.handoffCommit,
+            contract: entry.contract ?? null,
+            source: 'coordination-entry',
+          })
+        }
+      }
+    }
+    const decisions = Array.isArray(arrangement?.decisions) ? arrangement.decisions : []
+    const seenDecisionParts = new Set()
+    for (let i = decisions.length - 1; i >= 0; i -= 1) {
+      const decision = decisions[i]
+      if (decision?.type !== 'shared-part-handoff' || !Array.isArray(decision.handoffs)) continue
+      for (const handoff of decision.handoffs) {
+        if (!handoff || !sameIssueKeyInRepo(handoff.toWriter, canonicalSelf, allowed)) continue
+        const normPart = normalizeSharedPartKey(handoff.part)
+        if (seenDecisionParts.has(normPart)) continue
+        const commit = COMMIT_SHA_RE.test(handoff.handoffCommit ?? '') ? handoff.handoffCommit : (COMMIT_SHA_RE.test(handoff.head ?? '') ? handoff.head : null)
+        if (!commit) continue
+        seenDecisionParts.add(normPart)
+        push({
+          part: normPart,
+          fromWriter: handoff.fromWriter ?? null,
+          commit,
+          contract: handoff.contract ?? null,
+          source: 'verified-handoff-decision',
+        })
+      }
+    }
+  }
+  return requirements
 }
 
 /** Pure overlap assessment comparing declared scopes, uncommitted changes, and coordination parts across same-root and cross-root tickets. */

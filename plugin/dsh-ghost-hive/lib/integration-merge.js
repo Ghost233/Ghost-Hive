@@ -11,6 +11,10 @@ import { recordMergeConflict, resubmissionGate } from './merge-conflict.js'
 import { reworkDeliveryGate } from './downstream-rework.js'
 import { testCommandDigest } from './review.js'
 import { runIsolatedReviewTest } from './review/isolated-rerun.js'
+import { checkTicketDiffOverlap, findRelatedMergedTickets } from './owner/arrangement.js'
+import { verifyHandoffBaseline } from './owner/arrangement-service.js'
+import { findSameRepoActiveIssues, resolveMatchSets } from './owner/repo-issues.js'
+import { planSyncWorkKey } from './work-record/plan.js'
 
 const execFileAsync = promisify(execFile)
 const mergeChains = new Map()
@@ -73,10 +77,11 @@ async function resolveVerificationCommand({ resolveTestCommand, review, test }) 
 }
 
 export class IntegrationMergeError extends Error {
-  constructor(code, message) {
+  constructor(code, message, details = null) {
     super(message)
     this.name = 'IntegrationMergeError'
     this.code = code
+    if (details && typeof details === 'object') this.details = details
   }
 }
 
@@ -388,6 +393,14 @@ export async function mergeExecutionPr({
   reworkStore = null,
   // Optional entry-proxy resolver for sha256:<64-hex> test command refs, called only when impact re-verification executes.
   resolveTestCommand = null,
+  // #333 optional coordination stores for diff overlap pause, commit-verified handoff baseline,
+  // and cross-requirement business tests from verified review records after trial merge.
+  arrangementStore = null,
+  intakeStore = null,
+  worktreeStore = null,
+  workRecordStore = null,
+  listSpaces = null,
+  runIsolatedTest = runIsolatedReviewTest,
 }) {
   if (!mergeStore || typeof mergeStore.register !== 'function') throw new IntegrationMergeError('MERGE_STORE_REQUIRED', '缺少受保护合并登记存储。')
   if (!iterationStore || typeof iterationStore.getById !== 'function') throw new IntegrationMergeError('ITERATION_STORE_REQUIRED', '缺少迭代集成分支登记存储。')
@@ -668,24 +681,195 @@ export async function mergeExecutionPr({
       throw new IntegrationMergeError('PROTECTION_CHECK_UNSATISFIED', `集成分支保护规则要求的检查未通过：${failedChecks.join(', ')}；不合。`)
     }
 
-    // IMPACT: re-run recorded verification only where earlier merged candidates touched this candidate's files.
+    // IMPACT + COORDINATION (#333): inspect real candidate diff against base before merging.
     const changed = await changedFiles({ exec, worktreePath: scene.path, baseCommit: execution.baseCommit, head: candidateCommit })
-    const round = review.rounds.at(-1)
-    if (!round || round.verdict !== 'pass' || !Array.isArray(round.tests) || round.tests.length === 0) {
-      throw new IntegrationMergeError('EVIDENCE_GAP', `审查登记 ${review.id} 最后一轮缺少通过的测试证据；证据不全不合。`)
+    let repoKeysForMerge = [intake.repoKey]
+    let allArrangementsForMerge = []
+    if (arrangementStore && typeof arrangementStore.list === 'function') {
+      const spaces = typeof listSpaces === 'function' ? (listSpaces({ includeArchived: true }) ?? []) : [space]
+      const worktrees = typeof worktreeStore?.list === 'function' ? (worktreeStore.list() ?? []) : []
+      const matchSets = resolveMatchSets({ repoKey: intake.repoKey, repoIdentity: iteration.repoIdentity, workspacePath: issueRepo.workspacePath ?? null, spaces, worktrees })
+      const repoKeys = [...matchSets.repoKeys]
+      const allArrangements = arrangementStore.list() ?? []
+      repoKeysForMerge = repoKeys
+      allArrangementsForMerge = allArrangements
+      const baselineCheck = await verifyHandoffBaseline({
+        ticketKey: issueKey,
+        allArrangements,
+        worktreePath: scene.path,
+        targetRef: candidateCommit,
+        repoKey: intake.repoKey,
+        repoKeys,
+        exec,
+      })
+      if (!baselineCheck.ok) {
+        throw new IntegrationMergeError(baselineCheck.code, baselineCheck.reason, {
+          issueKey,
+          issueUrl: intake.url ?? null,
+          candidateCommit,
+          missing: baselineCheck.missing,
+          preserved: true,
+        })
+      }
+      const syncHolds = typeof arrangementStore.listCoordinationSyncHolds === 'function' ? (arrangementStore.listCoordinationSyncHolds() ?? []) : []
+      const planRecord = typeof workRecordStore?.get === 'function' ? workRecordStore.get(issueKey, planSyncWorkKey(space.id, issueKey)) : null
+      const activeResult = intakeStore
+        ? await findSameRepoActiveIssues({
+          repoKey: intake.repoKey,
+          repoIdentity: iteration.repoIdentity,
+          workspacePath: issueRepo.workspacePath ?? null,
+          spaces,
+          excludeIssueKeys: [issueKey],
+          intakeStore,
+          arrangementStore,
+          executionStore,
+          worktreeStore,
+          workRecordStore,
+          reviewStore,
+          exec,
+        })
+        : { items: [] }
+      const overlapCheck = checkTicketDiffOverlap({
+        ticketKey: issueKey,
+        changedFiles: changed,
+        planRecord,
+        activeIssues: activeResult.items,
+        allArrangements,
+        syncHolds,
+        repoKey: intake.repoKey,
+        repoKeys,
+      })
+      if (overlapCheck.blocked) {
+        throw new IntegrationMergeError(overlapCheck.code, overlapCheck.reason, {
+          ...overlapCheck,
+          issueKey,
+          issueUrl: intake.url ?? null,
+          candidateCommit,
+          preserved: true,
+        })
+      }
+    }
+    const verifiedRoundForCandidate = (reviewRecord, targetCommit) => {
+      if (!reviewRecord || !Array.isArray(reviewRecord.rounds) || reviewRecord.rounds.length === 0) return null
+      for (let i = reviewRecord.rounds.length - 1; i >= 0; i -= 1) {
+        const item = reviewRecord.rounds[i]
+        if (item?.candidateCommit === targetCommit) return item
+      }
+      const last = reviewRecord.rounds.at(-1)
+      if (last && !last.candidateCommit && reviewRecord.currentCandidate?.commit === targetCommit) return last
+      return null
+    }
+    const round = verifiedRoundForCandidate(review, candidateCommit)
+    if (!round || round.verdict !== 'pass' || !Array.isArray(round.tests) || round.tests.length === 0 || round.tests.some(test => test?.exitCode !== 0)) {
+      throw new IntegrationMergeError('EVIDENCE_GAP', `审查登记 ${review.id} 缺少绑定候选 ${candidateCommit} 的通过测试证据；证据不全不合。`)
     }
     const mergedBefore = mergeStore.listByIteration(iteration.id).filter(item => item.status === 'merged')
     const affectedBy = mergedBefore.map(previous => ({
       merge: previous,
       overlap: overlapFiles(previous.checks?.affectedFiles ?? [], changed),
     })).filter(entry => entry.overlap.length > 0)
+    const relatedBy = findRelatedMergedTickets({
+      ticketKey: issueKey,
+      changedFiles: changed,
+      mergedBefore,
+      allArrangements: allArrangementsForMerge,
+      repoKey: intake.repoKey,
+      repoKeys: repoKeysForMerge,
+      intake,
+      intakeStore,
+    })
+
+    // Collect verified tests ONLY from review records bound to actual candidates.
+    // Never accept raw comments or tool-arg command injection; fail closed if any related
+    // prior merged ticket lacks verified candidate-bound passing test evidence.
+    const crossTests = []
+    for (const entry of relatedBy) {
+      const prevReview = typeof reviewStore?.getById === 'function'
+        ? reviewStore.getById(entry.merge.reviewId)
+        : (typeof reviewStore?.getByExecution === 'function' ? reviewStore.getByExecution(entry.merge.executionId) : null)
+      if (
+        !prevReview
+        || prevReview.spaceId !== entry.merge.spaceId
+        || prevReview.issueKey !== entry.merge.issueKey
+        || prevReview.executionId !== entry.merge.executionId
+        || prevReview.id !== entry.merge.reviewId
+      ) {
+        throw new IntegrationMergeError(
+          'EVIDENCE_GAP',
+          `关联已合入工单 ${entry.issueKey} 缺少匹配的独立审查登记（候选 ${entry.merge.candidateCommit}）；跨需求复验证据不全不合。`,
+          { issueKey, candidateCommit, relatedIssueKey: entry.issueKey, relatedCandidateCommit: entry.merge.candidateCommit, reasons: entry.reasons, preserved: true },
+        )
+      }
+      const prevRound = verifiedRoundForCandidate(prevReview, entry.merge.candidateCommit)
+      if (!prevRound || prevRound.verdict !== 'pass' || !Array.isArray(prevRound.tests) || prevRound.tests.length === 0 || prevRound.tests.some(test => test?.exitCode !== 0)) {
+        throw new IntegrationMergeError(
+          'EVIDENCE_GAP',
+          `关联已合入工单 ${entry.issueKey} 缺少绑定候选 ${entry.merge.candidateCommit} 的通过测试证据；跨需求复验证据不全不合。`,
+          { issueKey, candidateCommit, relatedIssueKey: entry.issueKey, relatedCandidateCommit: entry.merge.candidateCommit, reasons: entry.reasons, preserved: true },
+        )
+      }
+      const prevIntake = typeof intakeStore?.getTakeover === 'function' ? intakeStore.getTakeover({ repoKey: entry.merge.repoKey, number: entry.merge.number }) : null
+      for (const prevTest of prevRound.tests) {
+        crossTests.push({
+          test: prevTest,
+          issueKey: entry.merge.issueKey,
+          issueUrl: prevIntake?.url ?? null,
+          relatedCandidateCommit: entry.merge.candidateCommit,
+          reasons: entry.reasons,
+          review: prevReview,
+          kind: 'cross-requirement',
+        })
+      }
+    }
 
     let rerun = []
     let reused = []
-    if (affectedBy.length > 0) {
+    if (relatedBy.length > 0) {
       const verificationCommands = []
+      const seenByCommand = new Map()
+      const addVerification = (resolved, meta) => {
+        const key = resolved.isDigestRef ? resolved.command : resolved.execCommand
+        const existing = seenByCommand.get(key)
+        if (existing) {
+          if (!existing.sourceIssueKeys.includes(meta.sourceIssueKey)) existing.sourceIssueKeys.push(meta.sourceIssueKey)
+          if (meta.sourceIssueUrl && !existing.sourceIssueUrls.includes(meta.sourceIssueUrl)) existing.sourceIssueUrls.push(meta.sourceIssueUrl)
+          if (meta.kind === 'cross-requirement') existing.kind = 'cross-requirement'
+          if (meta.relatedCandidateCommit && !existing.relatedCandidateCommits.includes(meta.relatedCandidateCommit)) {
+            existing.relatedCandidateCommits.push(meta.relatedCandidateCommit)
+          }
+          return
+        }
+        const item = {
+          ...resolved,
+          kind: meta.kind,
+          sourceIssueKey: meta.sourceIssueKey,
+          sourceIssueUrl: meta.sourceIssueUrl,
+          sourceIssueKeys: [meta.sourceIssueKey],
+          sourceIssueUrls: meta.sourceIssueUrl ? [meta.sourceIssueUrl] : [],
+          relatedCandidateCommit: meta.relatedCandidateCommit ?? null,
+          relatedCandidateCommits: meta.relatedCandidateCommit ? [meta.relatedCandidateCommit] : [],
+        }
+        seenByCommand.set(key, item)
+        verificationCommands.push(item)
+      }
+      // Validate current ticket's verified tests first before related tickets so current-ticket
+      // digest/resolver diagnostics remain explicit and fail before trial/shell.
       for (const test of round.tests) {
-        verificationCommands.push(await resolveVerificationCommand({ resolveTestCommand, review, test }))
+        const resolved = await resolveVerificationCommand({ resolveTestCommand, review, test })
+        addVerification(resolved, {
+          kind: affectedBy.length > 0 ? 'impact-rerun' : 'cross-requirement',
+          sourceIssueKey: issueKey,
+          sourceIssueUrl: intake.url ?? null,
+        })
+      }
+      for (const cross of crossTests) {
+        const resolved = await resolveVerificationCommand({ resolveTestCommand, review: cross.review, test: cross.test })
+        addVerification(resolved, {
+          kind: cross.kind,
+          sourceIssueKey: cross.issueKey,
+          sourceIssueUrl: cross.issueUrl,
+          relatedCandidateCommit: cross.relatedCandidateCommit,
+        })
       }
       const trialDir = createPhysicalTempDir('ghost-hive-merge-trial-', 'TRIAL_FAILED')
       try {
@@ -697,21 +881,44 @@ export async function mergeExecutionPr({
               conflictedFiles,
               source: 'trial',
               attemptError: { code: 'CONFLICT_REFUSED', message: `候选 ${candidateCommit} 与实际集成分支 tip 存在冲突。` },
-              priorMerged: affectedBy.map(entry => entry.merge),
+              priorMerged: relatedBy.map(entry => entry.merge),
             })
           }
-          throw new IntegrationMergeError('CONFLICT_REFUSED', `候选 ${candidateCommit} 与实际集成分支 tip 存在冲突（重叠改动：${affectedBy.map(entry => `${entry.merge.issueKey}[${entry.overlap.join(', ')}]`).join('; ')}）；拒绝合入。`)
+          const detailLabel = relatedBy.map(entry => `${entry.issueKey}[${entry.overlap.length > 0 ? entry.overlap.join(', ') : entry.reasons.join(', ')}]`).join('; ')
+          throw new IntegrationMergeError('CONFLICT_REFUSED', `候选 ${candidateCommit} 与实际集成分支 tip 存在冲突（关联：${detailLabel}）；拒绝合入。`)
         }
         if (trial.tip !== tip.sha) {
           throw new IntegrationMergeError('ITERATION_TIP_DIVERGED', `试合并基准 ${trial.tip} 与远端 tip ${tip.sha} 不一致；停止合入等待核对。`)
         }
-        for (const { command, execCommand, isDigestRef } of verificationCommands) {
+        for (const item of verificationCommands) {
           try {
-            const run = await runIsolatedReviewTest(execCommand, { cwd: trialDir, signal })
-            rerun.push({ command, exitCode: typeof run?.code === 'number' ? run.code : 0, ranAt: new Date().toISOString(), trialTip: trial.tip })
+            const run = await runIsolatedTest(item.execCommand, { cwd: trialDir, signal })
+            rerun.push({
+              command: item.command,
+              exitCode: typeof run?.code === 'number' ? run.code : 0,
+              ranAt: new Date().toISOString(),
+              trialTip: trial.tip,
+              candidateCommit,
+              kind: item.kind,
+              sourceIssueKey: item.sourceIssueKey,
+              ...(item.sourceIssueUrl ? { sourceIssueUrl: item.sourceIssueUrl } : {}),
+              sourceIssueKeys: item.sourceIssueKeys,
+              ...(item.sourceIssueUrls.length > 0 ? { sourceIssueUrls: item.sourceIssueUrls } : {}),
+              ...(item.relatedCandidateCommit ? { relatedCandidateCommit: item.relatedCandidateCommit } : {}),
+            })
           } catch (error) {
-            const label = isDigestRef ? `\`${command}\`` : '已登记测试命令'
-            throw new IntegrationMergeError('CHECK_RERUN_FAILED', `按影响复验失败：${label} 在实际集成分支 tip ${trial.tip} 上${formatRerunFailure(error)}；拒绝合入。`)
+            const label = item.isDigestRef ? `\`${item.command}\`` : (item.kind === 'cross-requirement' ? '跨需求业务测试' : '已登记测试命令')
+            throw new IntegrationMergeError('CHECK_RERUN_FAILED', `试合并后${label}失败（${item.sourceIssueKey ?? issueKey}）：在实际集成分支 tip ${trial.tip} 上${formatRerunFailure(error)}；拒绝合入。`, {
+              issueKey,
+              issueUrl: intake.url ?? null,
+              candidateCommit,
+              trialTip: trial.tip,
+              sourceIssueKey: item.sourceIssueKey,
+              sourceIssueUrl: item.sourceIssueUrl,
+              sourceIssueKeys: item.sourceIssueKeys,
+              relatedCandidateCommit: item.relatedCandidateCommit,
+              kind: item.kind,
+            })
           }
         }
       } finally {
@@ -721,7 +928,7 @@ export async function mergeExecutionPr({
       reused = round.tests.map(test => ({
         command: String(test.command ?? ''),
         source: `review-${review.id}-round-${round.round}`,
-        reason: '与本轮已合入候选无文件重叠，审查测试证据原样复用，不重跑。',
+        reason: '与本轮已合入候选无文件重叠且无已登记协作关联，审查测试证据原样复用，不重跑。',
       }))
     }
 
@@ -748,6 +955,13 @@ export async function mergeExecutionPr({
       rerun,
       reused,
       affectedBy: affectedBy.map(entry => ({ mergeId: entry.merge.id, issueKey: entry.merge.issueKey, overlap: entry.overlap })),
+      relatedBy: relatedBy.map(entry => ({
+        mergeId: entry.merge.id,
+        issueKey: entry.issueKey,
+        candidateCommit: entry.merge.candidateCommit,
+        overlap: entry.overlap,
+        reasons: entry.reasons,
+      })),
       affectedFiles: changed,
     }
 
@@ -818,10 +1032,13 @@ export async function mergeExecutionPr({
       settled: true,
       reverify: {
         baseTipBefore: tip.sha,
+        candidateCommit,
         mergeCommit: receipt.sha,
+        issueUrl: intake.url ?? null,
         rerun,
         reused,
         affectedBy: expectedChecks.affectedBy,
+        relatedBy: expectedChecks.relatedBy,
       },
     }
   })

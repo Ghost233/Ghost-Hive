@@ -202,6 +202,7 @@ export async function readWorktreeSummary({ execution = null, worktree = null, e
       head: null,
       baseCommit,
       commitsCount: null,
+      committedFiles: null,
       uncommitted: null,
       uncommittedCount: null,
       truncated: false,
@@ -219,6 +220,7 @@ export async function readWorktreeSummary({ execution = null, worktree = null, e
         head: null,
         baseCommit,
         commitsCount: null,
+        committedFiles: null,
         uncommitted: null,
         uncommittedCount: null,
         truncated: false,
@@ -235,6 +237,7 @@ export async function readWorktreeSummary({ execution = null, worktree = null, e
         head: null,
         baseCommit,
         commitsCount: null,
+        committedFiles: null,
         uncommitted: null,
         uncommittedCount: null,
         truncated: false,
@@ -250,6 +253,7 @@ export async function readWorktreeSummary({ execution = null, worktree = null, e
       head: null,
       baseCommit,
       commitsCount: null,
+      committedFiles: null,
       uncommitted: null,
       uncommittedCount: null,
       truncated: false,
@@ -268,6 +272,7 @@ export async function readWorktreeSummary({ execution = null, worktree = null, e
       head: evidence.head,
       baseCommit: evidence.baseCommit,
       commitsCount: evidence.committedCount,
+      committedFiles: Array.isArray(evidence.committedFiles) ? evidence.committedFiles : [],
       uncommitted: evidence.uncommitted.slice(0, limit),
       uncommittedCount: evidence.uncommittedCount,
       truncated: evidence.uncommittedCount > limit,
@@ -283,6 +288,7 @@ export async function readWorktreeSummary({ execution = null, worktree = null, e
       head: null,
       baseCommit,
       commitsCount: null,
+      committedFiles: null,
       uncommitted: null,
       uncommittedCount: null,
       truncated: false,
@@ -400,6 +406,7 @@ export async function findSameRepoActiveIssues({
   executionStore = null,
   worktreeStore = null,
   workRecordStore = null,
+  reviewStore = null,
   exec = defaultExec,
   now = new Date(),
   maxFiles = DEFAULT_MAX_FILES,
@@ -501,6 +508,12 @@ export async function findSameRepoActiveIssues({
     const planRecord = pickBestPlanRecord(workRecords, record.spaceId, key, rawKey)
     const plan = extractPlanSummary(planRecord, rawKey)
     const changes = await readWorktreeSummary({ execution, worktree: wt, exec, now, maxFiles })
+    const review = execution && typeof reviewStore?.getByExecution === 'function' ? reviewStore.getByExecution(execution.id) : null
+    const latestRound = Array.isArray(review?.rounds) && review.rounds.length > 0 ? review.rounds.at(-1) : null
+    const candidateFiles = [...new Set([
+      ...(Array.isArray(review?.currentCandidate?.changedFiles) ? review.currentCandidate.changedFiles : []),
+      ...(Array.isArray(latestRound?.changedFiles) ? latestRound.changedFiles : []),
+    ].filter(nonEmpty).map(file => file.trim()))].sort()
     const reasons = []
     if (plan.needsVerification && plan.verificationReason) reasons.push(plan.verificationReason)
     if (changes.needsVerification && changes.reason) reasons.push(changes.reason)
@@ -527,6 +540,8 @@ export async function findSameRepoActiveIssues({
         head: changes.head,
         baseCommit: changes.baseCommit,
         commitsCount: changes.commitsCount,
+        committedFiles: changes.committedFiles ?? null,
+        candidateFiles,
         uncommitted: changes.uncommitted,
         uncommittedCount: changes.uncommittedCount,
         truncated: changes.truncated,

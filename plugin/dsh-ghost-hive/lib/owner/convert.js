@@ -153,6 +153,11 @@ export async function inspectWorktreeEvidence({ worktreePath, baseCommit = null,
     const tab = line.indexOf('\t')
     return tab > 0 ? { sha: line.slice(0, tab), subject: line.slice(tab + 1) } : { sha: line, subject: '' }
   }) : []
+  let committedFiles = []
+  if (resolvedBase && commits.length > 0) {
+    const diffText = (await run(['diff', '--name-only', `${resolvedBase}..HEAD`])).trim()
+    committedFiles = diffText ? [...new Set(diffText.split('\n').map(item => item.trim()).filter(Boolean))].sort() : []
+  }
   const statusText = await run(['status', '--porcelain=v1', '-uall'])
   const uncommitted = parsePorcelain(statusText)
   return {
@@ -163,6 +168,7 @@ export async function inspectWorktreeEvidence({ worktreePath, baseCommit = null,
     baseRef: baseRef ?? null,
     commits,
     committedCount: commits.length,
+    committedFiles,
     uncommitted,
     uncommittedCount: uncommitted.length,
     dirty: uncommitted.length > 0,

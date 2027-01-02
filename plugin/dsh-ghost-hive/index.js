@@ -5182,7 +5182,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     description: 'Bound owner only. Schedule existing children in parallel unless blocked. Use assignments for formal splits. No changes to scope, authority or ownership.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Owner-managed repo ticket full reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
-      tickets: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Optional direct array of already in-scope subordinate tickets to arrange: { reference, after?: [full references], priority?, hold?, kind?: child|rework, excluded?, sharedDelivery?: { mode: serial|parallel|independent, key?, fromIssue? }, coordination?: [{ part, mode: parallel|contract-parallel|single-writer|wait-step, writer?, waitFor?, waitStep?, independentWork?, doNotModify?, resumeWhen?, contract?, reason?, handoffFrom? }], releaseWriter?: boolean, note? }. Model-supplied paths and branches are forbidden. Omit to arrange all current plan children.' },
+      tickets: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Optional direct array of already in-scope subordinate tickets to arrange: { reference, after?: [full references], priority?, hold?, kind?: child|rework, excluded?, sharedDelivery?: { mode: serial|parallel|independent, key?, fromIssue? }, coordination?: [{ part, mode: parallel|contract-parallel|single-writer|wait-step, writer?, waitFor?, waitStep?, independentWork?, doNotModify?, resumeWhen?, contract?, reason?, handoffFrom?, handoffCommit? }], releaseWriter?: boolean, note? }. Model-supplied paths and branches are forbidden. Omit to arrange all current plan children.' },
       adjustments: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Optional direct array of adjustments to already arranged children using the same fields as tickets (including sharedDelivery, coordination and releaseWriter: true).' },
       policy: { type: 'object', additionalProperties: true, description: 'Optional { reworkBacklogThreshold, throttleNewOnBacklog } policy. Threshold counts open rework in the same space and repo; existing runs, explicit rework and compliant resumes are not held.' },
       note: { type: 'string', description: 'Optional audit note for owner adjustment.' },
@@ -5194,7 +5194,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       return executeOwnerArrange({
         listSpaces: () => store.listSpaces(), workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
-        intakeStore, executionStore, arrangementStore, reworkStore, worktreeStore, workRecordStore,
+        intakeStore, executionStore, arrangementStore, reworkStore, worktreeStore, workRecordStore, reviewStore,
         syncIssuePlan: planArgs => executeSyncIssuePlan({
           workingDirectory: svc('workingDirectory'),
           reference: planArgs.reference,
@@ -5701,6 +5701,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         evidenceGate: reviewEvidenceGate,
         actorSessionId: typeof exec.agent?.id === 'string' ? exec.agent.id : null,
         reworkStore,
+        arrangementStore,
+        intakeStore,
+        worktreeStore,
+        workRecordStore,
+        listSpaces: opts => store.listSpaces(opts),
         exec: execFileAsync,
         env: process.env,
         resolveTestCommand: resolveTestCommand(exec),
@@ -5810,6 +5815,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         prStore: executionPrStore, mergeStore, conflictStore, reworkStore,
         mergeAdapter: mergeAdapter(), evidenceGate: reviewEvidenceGate,
         resolveTestCommand: resolveTestCommand(exec),
+        arrangementStore, worktreeStore, workRecordStore,
+        listSpaces: opts => store.listSpaces(opts),
         exec: execFileAsync, env: process.env, signal: exec.signal,
       })
       return { report }
