@@ -13,6 +13,7 @@
 import { allSpaceRepos, repositoryKey } from './multi-repo.js'
 import { extractAcceptanceChecklist } from './acceptance-list.js'
 import { deriveIssueEvents } from './events.js'
+import { isMainIssueRoot, summarizeCoordinationSession } from './coordination/main-issue-session.js'
 import { HISTORY_RETENTION_MS, filterHistoryEvents } from './retention.js'
 
 const ROLE_PRIORITY = { manager: 0, execution: 1, participant: 2, 'native-child': 3, parent: 4, child: 5 }
@@ -620,6 +621,8 @@ export function buildTaskDetail({ spaces = [], record = null, intakes = [], exec
     collaborators: collaboratorsOf({ record, intakes, execution, sessionStates, nativeChildren, participation: participationSummary }),
     parent: parent ? relationOf(parent) : null,
     children: sameSpace.filter(item => item.parentKey === key).map(relationOf),
+    isMainIssueRoot: isMainIssueRoot(record),
+    coordinationSession: summarizeCoordinationSession(record, sameSpace),
     consult: consultOf(spaces, record),
   }
 }

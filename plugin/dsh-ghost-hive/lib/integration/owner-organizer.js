@@ -135,6 +135,7 @@ function mergeEntry({ item, result }) {
     repoKey: item.repoKey,
     number: item.number,
     title: item.title ?? null,
+    issueUrl: item.url ?? null,
     status: result.merged === true ? 'merged' : 'already-integrated',
     candidateCommit: record.candidateCommit,
     reviewId: record.reviewId,
@@ -157,8 +158,9 @@ function mergeEntry({ item, result }) {
       rerun: record.checks.rerun ?? [],
       reused: record.checks.reused ?? [],
       affectedBy: record.checks.affectedBy ?? [],
+      relatedBy: record.checks.relatedBy ?? [],
       affectedFiles: record.checks.affectedFiles ?? [],
-    } : { rerun: [], reused: [], affectedBy: [], affectedFiles: [] },
+    } : { rerun: [], reused: [], affectedBy: [], relatedBy: [], affectedFiles: [] },
   }
 }
 
@@ -186,6 +188,11 @@ export async function organizeOwnerIntegration({
   reworkStore = null,
   evidenceGate = null,
   resolveTestCommand = null,
+  arrangementStore = null,
+  worktreeStore = null,
+  workRecordStore = null,
+  listSpaces = null,
+  runIsolatedTest = undefined,
   exec,
   env = process.env,
   signal = undefined,
@@ -262,7 +269,10 @@ export async function organizeOwnerIntegration({
       const result = await mergeCandidate({
         space, intake, executionStore, reviewStore, iterationStore, prStore, mergeStore,
         mergeAdapter, conflictStore, actorSessionId: authority.ownerSessionId,
-        reworkStore, evidenceGate, resolveTestCommand, exec, env, signal,
+        reworkStore, evidenceGate, resolveTestCommand,
+        arrangementStore, intakeStore, worktreeStore, workRecordStore, listSpaces,
+        ...(runIsolatedTest ? { runIsolatedTest } : {}),
+        exec, env, signal,
       })
       if (!result || result.settled !== true || result.record?.status !== 'merged' || !COMMIT_RE.test(result.record?.merge?.commit ?? '')) {
         throw new IntegrationMergeError('MERGE_UNVERIFIED', '受保护合入未返回经读回核实的合并提交；保持待核实，不计入已合入。')
@@ -273,7 +283,7 @@ export async function organizeOwnerIntegration({
     } catch (error) {
       const code = error instanceof IntegrationMergeError || error instanceof OwnerIntegrationError ? error.code : (typeof error?.code === 'string' ? error.code : 'UNKNOWN')
       const message = clip(error?.message ?? error)
-      report.refused.push({ key: item.key, repoKey: item.repoKey, number: item.number, title: item.title ?? null, status: 'refused', code, message, merged: false })
+      report.refused.push({ key: item.key, repoKey: item.repoKey, number: item.number, title: item.title ?? null, status: 'refused', code, message, merged: false, ...(error?.details ? { details: error.details } : {}) })
       if (FATAL_MERGE_CODES.has(code)) {
         report.stopped = { key: item.key, code, message }
       }

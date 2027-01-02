@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { apply } from '../plugin/dsh-ghost-hive/index.js'
 
 // Boots the real plugin entry against a minimal host context so every tool is
@@ -31,6 +32,7 @@ function boot(include) {
     emit: noop,
     effect: noop,
     reflect: { provide: noop },
+    [Context.services]: { provide: noop },
     tools: stubs.tools,
     commands: stubs.commands,
     userQuestions: stubs.userQuestions,
@@ -52,9 +54,9 @@ test('role changes refresh defaults and optional groups replace each other', asy
   captured.forEach(catalog.register)
   catalog.install()
   const agent = { id: 'test' }
-  for (const [next, name] of Object.entries({ manager: 'plan_iteration', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
+  for (const [next, name] of Object.entries({ manager: 'plan_iteration', 'main-issue-session': 'read_issue_discussion', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
     role = next
-    const count = { manager: 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
+    const count = { manager: 6, 'main-issue-session': 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
     if (role === 'review') {
       const picker = source.get('hive_tools', agent)
       assert.match(picker.description, /Read work records: records/)
@@ -71,6 +73,13 @@ test('role changes refresh defaults and optional groups replace each other', asy
     }
     await picker.execute({ group: 'default' }, { agent })
     if (role === 'review') for (const other of ['start_issue_review', 'resubmit_review', 'submit_adjudication']) assert.equal(source.get('hive_' + other, agent), undefined)
+    if (role === 'main-issue-session') {
+      assert.equal(source.get('hive_adjust_inflight_scope', agent), undefined)
+      await picker.execute({ group: 'coordination' }, { agent })
+      assert.ok(source.get('hive_adjust_inflight_scope', agent))
+      assert.ok(source.getAll(agent).length <= 12, 'main-issue-session/coordination')
+      await picker.execute({ group: 'default' }, { agent })
+    }
     assert.ok(source.get('hive_' + name, agent))
   }
   assert.equal(source.get('hive_submit_review_round', agent), undefined)
@@ -144,6 +153,11 @@ test('records 分组不重复包含 recover_work_records，且 recovery 分组�
   const recoveryRes = await choose.execute({ group: 'recovery' }, { agent: manager })
   assert.ok(recoveryRes.tools.includes('hive_recover_work_records'), 'recovery 组须可发现 hive_recover_work_records')
   assert.ok(choose.description.includes('recovery'), 'hive_tools 描述须提示 recovery 组')
+  const discRes = await choose.execute({ group: 'discussion' }, { agent: manager })
+  for (const name of ['hive_list_repo_active_issues', 'hive_read_issue_discussion', 'hive_post_issue_discussion']) {
+    assert.ok(discRes.tools.includes(name), `discussion 组须可发现 ${name}`)
+  }
+  assert.ok(choose.description.includes('discussion'), 'hive_tools 描述须提示 discussion 组')
 })
 
 test('前置联验回执区分登记与重组，候选展示未解决缺口', () => {

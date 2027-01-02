@@ -931,6 +931,14 @@ window.__ModuleLoader__.load({
         consult: '咨询负责人',
         consultOpensSession: '打开负责人原生会话',
         consultDraftHint: '在仓库工作区打开新会话并预填 hive_consult_owner 指令，不会自动发送',
+        mainIssueSessionOpen: '打开主单会话',
+        mainIssueSessionOpening: '打开中…',
+        mainIssueSessionHint: '仅负责本主单及下属子单；空间主管保留跨单协调与最终验收职责',
+        mainIssueSessionFailed: '打开主单会话失败',
+        mainIssueSessionNoSession: '主单会话接口未返回有效会话 ID，未打开或新建会话。',
+        mainIssueSessionGuidancePending: '主单职责说明尚未注入成功；再次点击「打开主单会话」会在原会话安全补发，不会重复创建新会话。',
+        mainIssueSessionGuidanceRecovered: '已在原主单会话补发职责说明。',
+        mainIssueSessionArchivedHint: '不会自动另建会话；请先在会话列表取消归档，或确认更换新的主单会话。',
         ownerAsyncTitle: '批量维护与异步交办',
         'asyncOp_worktree-ignore': '初始化',
         'asyncOp_account-pin': '固定账号',
@@ -2109,6 +2117,14 @@ window.__ModuleLoader__.load({
         consult: 'Consult owner',
         consultOpensSession: 'Opens the owner native session',
         consultDraftHint: 'Opens a new session in the repository workspace with an unsent hive_consult_owner draft',
+        mainIssueSessionOpen: 'Open main issue session',
+        mainIssueSessionOpening: 'Opening…',
+        mainIssueSessionHint: 'Scoped to this main issue and its children; space manager retains cross-issue coordination and final acceptance',
+        mainIssueSessionFailed: 'Failed to open main issue session',
+        mainIssueSessionNoSession: 'The main issue session endpoint returned no valid session ID; no session was opened or created.',
+        mainIssueSessionGuidancePending: 'The main issue guidance notice is still pending; click Open main issue session again to retry on the existing session without creating a duplicate.',
+        mainIssueSessionGuidanceRecovered: 'Guidance notice delivered to the existing main issue session.',
+        mainIssueSessionArchivedHint: 'No replacement session was created automatically. Unarchive it in the session list or explicitly switch to a new main issue session.',
         ownerAsyncTitle: 'Batch maintenance & async handoffs',
         'asyncOp_worktree-ignore': 'Initialize',
         'asyncOp_account-pin': 'Pin account',
@@ -4820,8 +4836,13 @@ window.__ModuleLoader__.load({
       const [priorityDraft, setPriorityDraft] = useState('')
       const [priorityBusy, setPriorityBusy] = useState(false)
       const [priorityMessage, setPriorityMessage] = useState(null)
+      const [mainSessionBusy, setMainSessionBusy] = useState(false)
+      const [mainSessionError, setMainSessionError] = useState(null)
+      const [mainSessionNotice, setMainSessionNotice] = useState(null)
       const [refreshKey, setRefreshKey] = useState(0)
       const lastTargetRef = useRef(null)
+      const mainSessionReqRef = useRef(0)
+      const mainSessionBusyRef = useRef(false)
       // Native <dialog>: showModal gives focus trapping, Escape-to-cancel, backdrop
       // and automatic focus restore to the invoking row button; the 'close' event
       // (Escape or programmatic close) syncs React state.
@@ -4837,7 +4858,11 @@ window.__ModuleLoader__.load({
       // as native child sessions may have appeared since the last visit.
       useEffect(() => {
         const ref = detailRefOf(issueKey)
-        if (!ref || !open) return undefined
+        if (!ref || !open) {
+          mainSessionReqRef.current += 1
+          mainSessionBusyRef.current = false
+          return undefined
+        }
         let cancelled = false
         setDetail(null)
         setError(null)
@@ -4847,6 +4872,11 @@ window.__ModuleLoader__.load({
         if (lastTargetRef.current !== targetId) {
           lastTargetRef.current = targetId
           setPriorityMessage(null)
+          mainSessionReqRef.current += 1
+          mainSessionBusyRef.current = false
+          setMainSessionBusy(false)
+          setMainSessionError(null)
+          setMainSessionNotice(null)
         }
         callRemote('taskDetail', { repoKey: ref.repoKey, number: ref.number }).then(
           next => {
@@ -4869,6 +4899,55 @@ window.__ModuleLoader__.load({
             type: 'button', className: 'hive-btn',
             onClick: () => (consult.ownerSessionId ? openSession?.(consult.ownerSessionId) : startConsult?.(consult.workspaceId, consult.displayName)),
           }, t('consult'))
+        : null
+      const coordSession = detail?.coordinationSession ?? null
+      const mainSessionTargetKey = detail?.isMainIssueRoot === true ? issueKey : (coordSession?.rootKey && coordSession?.sessionId ? coordSession.rootKey : null)
+      const canOpenMainSession = Boolean(detail && mainSessionTargetKey)
+      const mainSessionGuidancePending = Boolean(mainSessionNotice?.tone === 'warn' || (mainSessionNotice === null && coordSession?.status === 'guidance-pending'))
+      const handleOpenMainSession = async () => {
+        if (mainSessionBusyRef.current) return
+        const ref = detailRefOf(mainSessionTargetKey)
+        if (!ref) return
+        const reqId = ++mainSessionReqRef.current
+        const isCurrent = () => mainSessionReqRef.current === reqId
+        mainSessionBusyRef.current = true
+        setMainSessionBusy(true)
+        setMainSessionError(null)
+        setMainSessionNotice(null)
+        try {
+          const result = await callRemote('mainIssueChat', { repoKey: ref.repoKey, number: ref.number })
+          if (!isCurrent()) return
+          const verifiedSessionId = typeof result?.sessionId === 'string' && result.sessionId.trim() ? result.sessionId.trim() : ''
+          if (!verifiedSessionId) {
+            setMainSessionError(t('mainIssueSessionNoSession'))
+            return
+          }
+          if (result.guidancePending === true) {
+            setMainSessionNotice({ tone: 'warn', text: t('mainIssueSessionGuidancePending') })
+          } else if (result.guidanceRetried === true) {
+            setMainSessionNotice({ tone: 'ok', text: t('mainIssueSessionGuidanceRecovered') })
+          }
+          if (result.created === true || result.guidanceRetried === true || verifiedSessionId !== coordSession?.sessionId) {
+            setRefreshKey(previous => previous + 1)
+            onChanged?.()
+          }
+          await openSession?.(verifiedSessionId)
+        } catch (err) {
+          if (!isCurrent()) return
+          const base = err?.message ?? String(err)
+          setMainSessionError(err?.code === 'hive/main-issue-session-archived' ? `${base} ${t('mainIssueSessionArchivedHint')}` : base)
+        } finally {
+          if (isCurrent()) {
+            mainSessionBusyRef.current = false
+            setMainSessionBusy(false)
+          }
+        }
+      }
+      const mainSessionAction = canOpenMainSession
+        ? h('button', {
+            type: 'button', className: 'hive-btn', disabled: mainSessionBusy,
+            onClick: handleOpenMainSession,
+          }, mainSessionBusy ? t('mainIssueSessionOpening') : t('mainIssueSessionOpen'))
         : null
       const applyPriority = async () => {
         const ref = detailRefOf(issueKey)
@@ -5126,7 +5205,11 @@ window.__ModuleLoader__.load({
               originalPlanUrl ? h('a', { className: 'hive-btn', href: originalPlanUrl, target: '_blank', rel: 'noreferrer' }, t('openOriginalPlan')) : null,
               execPrUrl ? h('a', { className: 'hive-btn', href: execPrUrl, target: '_blank', rel: 'noreferrer' }, `PR #${detail.deliveryEvidence?.executionPr?.number ?? ''}`) : null,
               finalPrUrl ? h('a', { className: 'hive-btn', href: finalPrUrl, target: '_blank', rel: 'noreferrer' }, `${t('finalPrLabel')} #${finalPrEvidence?.number ?? ''}`) : null,
+              mainSessionAction,
               consultAction),
+            mainSessionError ? h('p', { className: 'hive-error', role: 'alert' }, `${t('mainIssueSessionFailed')}：${mainSessionError}`) : null,
+            mainSessionNotice ? h('p', { className: mainSessionNotice.tone === 'warn' ? 'hive-hint' : 'hive-cell-text', role: 'status' }, mainSessionNotice.text) : (mainSessionGuidancePending ? h('p', { className: 'hive-hint', role: 'status' }, t('mainIssueSessionGuidancePending')) : null),
+            canOpenMainSession ? h('span', { className: 'hive-hint' }, coordSession?.sessionId ? `${t('mainIssueSessionHint')}（${coordSession.sessionId.slice(0, 8)}）` : t('mainIssueSessionHint')) : null,
             consult && consultAction ? h('span', { className: 'hive-hint' }, consult.ownerSessionId ? t('consultOpensSession') : t('consultDraftHint')) : null),
           h('div', { className: 'hive-drawer-body' },
             !detail && !error ? h('div', { className: 'hive-panel hive-empty', role: 'status' }, '…') : null,

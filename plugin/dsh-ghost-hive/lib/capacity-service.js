@@ -14,7 +14,8 @@ import { listedDirectory, dispatchIssueExecution, executionGate, syncExecution, 
 import { prepareRepairReuse } from './reuse/executor-reuse.js'
 import { preparationFailure } from './events.js'
 import { openCapacityBackfill, pendingFirstPrompt, recordHasUnknownDelivery, releasesSeat } from './scheduler.js'
-import { evaluateOwnerArrangement, arrangementHoldOfEntry } from './owner/arrangement.js'
+import { evaluateOwnerArrangement, arrangementHoldOfEntry, findConflictingSharedPartWriters, findMatchingCoordinationSyncHold } from './owner/arrangement.js'
+import { resolveMatchSets } from './owner/repo-issues.js'
 import { isSummaryIntake } from './owner/convert.js'
 import { isNoWorktreeMode, WorktreePreparationError } from './worktree.js'
 import { openCapacitySettings } from './capacity-settings.js'
@@ -245,6 +246,9 @@ export function createCapacityService(ctx, deps, config = {}) {
   const capacityGate = settings ? createCapacityGate({ settings, executionStore, participationsOf, isSessionWaiting, isExcludedSession, isParticipantHeld }) : null
   const offlineStore = config.offlineStore ?? deps.offlineStore ?? null
   const arrangementStore = config.capacityArrangementStore ?? deps.arrangementStore ?? deps.ownerArrangementStore ?? null
+  const workRecordStore = deps.workRecordStore ?? null
+  const issueCoordination = deps.issueCoordination ?? null
+  const listSpaces = typeof deps.listSpaces === 'function' ? deps.listSpaces : null
 
   function arrangedSharedDeliveryOf(intake, spaceId, execution = null) {
     const noWorktree = isNoWorktreeMode(intake)
@@ -1153,6 +1157,14 @@ export function createCapacityService(ctx, deps, config = {}) {
         }
         if (freshPlan) evidence = { ...evidence, issuePlan: freshPlan, ...(activeParticipation ? { participation: activeParticipation } : {}) }
       }
+      if (typeof issueCoordination?.recheckBeforeAction === 'function') {
+        const expectedDigest = entry?.resumePlan?.planDigest ?? record?.planContinuation?.planDigest ?? null
+        const coordCheck = issueCoordination.recheckBeforeAction({ spaceId: space.id, issueKey: record.issueKey, expectedPlanDigest: expectedDigest })
+        if (coordCheck.missedCount > 0) issueCoordination.retry?.().catch?.(() => {})
+        if (coordCheck.stale === true) {
+          throw skipResume('plan-changed', '协同重查发现分工或计划已更新，请先按链接只读重读最新计划后再续做：' + (coordCheck.latestCommentUrl ?? coordCheck.issueKey))
+        }
+      }
       // The prompt, stable key and fingerprint all come from the FRESH decision.
       const currentIntake = intakeStore.listTakeovers().find(item => item.spaceId === intake.spaceId
         && item.repoKey === intake.repoKey && item.number === intake.number)
@@ -1420,6 +1432,11 @@ export function createCapacityService(ctx, deps, config = {}) {
       artifactRoots: deps.artifactRoots ?? null,
       verifySignature: deps.verifyCandidateSignature ?? null,
       verifiedArtifactReceipts: deps.verifiedArtifactReceipts ?? null,
+      workRecordStore,
+      arrangementStore,
+      issueCoordination,
+      listSpaces,
+      expectedPlanDigest: entry?.resumePlan?.planDigest ?? priorExecution?.planContinuation?.planDigest ?? null,
       deliveryId, instruction: instruction ?? '', env: process.env,
       sharedDelivery: arranged.sharedDelivery,
       noWorktree: arranged.noWorktree ? true : null,
@@ -1644,6 +1661,31 @@ export function createCapacityService(ctx, deps, config = {}) {
       : ({ entry, record, execution }) => {
           if (!arrangementStore) return null
           try {
+            const spaces = typeof deps.store?.listSpaces === 'function' ? (deps.store.listSpaces({ includeArchived: true }) ?? []) : []
+            const worktrees = typeof deps.worktreeStore?.list === 'function' ? (deps.worktreeStore.list() ?? []) : []
+            const matchSets = resolveMatchSets({ repoKey: record.repoKey, spaces, worktrees })
+            const repoKeys = [...matchSets.repoKeys]
+            if (typeof arrangementStore.listCoordinationSyncHolds === 'function') {
+              const syncHold = findMatchingCoordinationSyncHold(arrangementStore.listCoordinationSyncHolds(), { repoKey: record.repoKey, repoKeys, ticketKey: entry.key })
+              if (syncHold) {
+                return {
+                  reason: 'coordination-sync-incomplete',
+                  code: 'COORDINATION_SYNC_INCOMPLETE',
+                  detail: `共享部分（${(syncHold.parts ?? []).join('、') || '未知'}）多单计划同步部分成功（失败：${syncHold.failedTicket ?? '未知'}），重查完成前禁止按矛盾分工发放写权。`,
+                }
+              }
+            }
+            if (typeof arrangementStore.list === 'function') {
+              const conflicts = findConflictingSharedPartWriters(arrangementStore.list(), { repoKey: record.repoKey, repoKeys, ticketKey: entry.key })
+              if (conflicts.length > 0) {
+                const first = conflicts[0]
+                return {
+                  reason: 'shared-part-writer-conflict',
+                  code: 'SHARED_PART_WRITER_CONFLICT',
+                  detail: `共享部分 ${first.part} 存在冲突的多个修改方（${first.writers.join('、')}），暂不派发（失败关闭）。`,
+                }
+              }
+            }
             const arrangement = typeof arrangementStore.findByTicket === 'function' ? arrangementStore.findByTicket(entry.key) : null
             if (!arrangement) return null
             if (arrangement.spaceId !== record.spaceId) return { reason: 'arrangement-unverified', code: 'ARRANGEMENT_ADMISSION_FAILED', detail: '负责人安排与工单所属空间不一致，暂不派发（失败关闭）。' }

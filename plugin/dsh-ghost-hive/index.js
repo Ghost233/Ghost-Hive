@@ -20,6 +20,8 @@ import { executeTakeoverBatch, managerOrderPassed, executeProgressQuery, analyze
 import { renderOwnerSplitTrace } from './lib/owner/split.js'
 import { openOwnerArrangementStore } from './lib/owner/arrangement-store.js'
 import { executeOwnerArrange, executeOwnerReviewAdvice, executeExecutorSuggestAdjustment, executeManagerSummaryResults, ownerArrangementSummaryForProgress, renderOwnerArrangementResult } from './lib/owner/arrangement-service.js'
+import { executeOwnerQueryRepoIssues, renderSameRepoActiveIssues } from './lib/owner/repo-issues.js'
+import { createIssueCoordinationService, executeReadIssueDiscussion, executePostIssueDiscussion, renderIssueDiscussionRead, renderIssueDiscussionResult } from './lib/coordination/issue-discussion.js'
 import { continueManagedIssue } from './lib/board-control.js'
 import { analyzeManagerContinueIntent, summarizeExecutionGate, renderExecutionGateSummary } from './lib/manager-control.js'
 import { openModelSettings, readModelCatalog, validateRoleSelection, normalizeSelection, formatSelection, resolveServiceSelection, ROLES } from './lib/model-settings.js'
@@ -121,7 +123,7 @@ import { executeResearchDelivery, verifiedReportReceipt } from './lib/research-d
 import { isNoWorktreeExecution, resolveNoWorktreeWorkspace, verificationKindLabel } from './lib/no-worktree.js'
 import { reuseSummaryLine } from './lib/verification-reuse.js'
 import { originalDeliveryOriginal, parseDeliveryRequirements, combinedDeliveryLevel } from './lib/delivery-requirements.js'
-import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, isRecoverableRecord, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore, executeReadIssuePlan, executeSyncIssuePlan, renderIssuePlanResult, readIssuePlan, executeExecutorSplitIssue, renderExecutorSplitResult, executeReplaceSplitIssue, renderReplaceSplitResult } from './lib/work-record/index.js'
+import { executeRecordWork, readWorkRecords, recoverWorkRecords, recoverWorkRecordsAutomatically, isRecoverableRecord, createWorkRecordRecoveryService, recordActionReceipt, deriveActionReceipt, renderWorkRecordResult, openWorkRecordStore, executeReadIssuePlan, executeSyncIssuePlan, renderIssuePlanResult, readIssuePlan, executeExecutorSplitIssue, renderExecutorSplitResult, executeReplaceSplitIssue, renderReplaceSplitResult, checkWorkRecordProhibition } from './lib/work-record/index.js'
 import { openParticipationStore, assignPlanParticipants, reportParticipantResult, managePlanParticipant, inspectPlanParticipation, reconcileConfirmedParticipantReports, renderParticipationResult } from './lib/participation.js'
 import { openExclusiveResourceStore, hasParticipantResourceHold, normalizeResourceId, normalizeResourceIds, redactExclusiveResourceResult } from './lib/exclusive-resources.js'
 import { evaluatePreMergeReadiness, evaluatePlanSyncReadiness, evaluateReceiptReadiness, evaluateStageReadiness, outstandingReceiptTargets, buildDeliveryReadiness, renderDeliveryReadiness } from './lib/work-record/delivery-readiness.js'
@@ -1336,9 +1338,16 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const integrationHandoff = createIntegrationHandoff({
     store, intakeStore, executionStore, reviewStore, executionPrStore, workRecordStore, coalesce,
     authorizeManager: record => authorizeQueueAdjustment({ sessionId: record.mainSessionId, record }) === 'manager',
+    workspaceRegistry: () => svc('workspaceRegistry'),
+    managerHandoverStore,
   })
   const afterWorkRecords = async result => {
     for (const row of result.results ?? [result]) {
+      if (row?.coordinationChange?.divisionChanged === true) {
+        try { await issueCoordination.notifyLocalPlanChange(row.coordinationChange) } catch (error) {
+          svc('logger')?.warn?.('Hive issue coordination: ' + String(error?.code ?? 'unavailable'))
+        }
+      }
       try { await integrationHandoff.afterVerified(row, Array.isArray(result.results)) } catch (error) {
         // A failed handoff must not roll back a verified comment or trigger a duplicate write.
         svc('logger')?.warn?.('Hive review handoff: ' + String(error?.code ?? 'unavailable'))
@@ -2007,6 +2016,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   ctx.on('session/event', reminders.onWaitEvent)
   ctx.effect(() => () => ctx.off?.('session/event', reminders.onWaitEvent), 'ghost-hive: release native wait listener')
   const eventNotifications = createEventNotificationService({ ctx, stateDir, pollStore, store, intakeStore, executionStore, managerHandoverStore, ownerHandoverStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
+  const issueCoordination = createIssueCoordinationService({ ctx, stateDir, pollStore, store, intakeStore, executionStore, workRecordStore, managerHandoverStore, ownerHandoverStore, logger: svc('logger'), canDeliver: () => lifecycle.canAct() })
 
   // M3 关键事件汇报（#173）：只把关键阻塞、契约分歧、联验就绪、最终交付结论送当前主管。
   // 投递复用 reminders 的非唤醒 Agent.inject 通道；普通工具过程/日志/中间失败留在执行现场。
@@ -2374,7 +2384,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   // grants start/approval/requirement-change authority from external text.
   let prFollowup = null
   const managedPoll = createManagedPollService({
-    store, intakeStore, pollStore, workRecordStore,
+    store, intakeStore, pollStore, workRecordStore, executionStore,
     mainSettleStore, integrationSettleStore: settleStore, integrationMergeStore: mergeStore,
     prFollowup: () => prFollowup,
     exec: execFileAsync, env: process.env, logger: svc('logger'),
@@ -2384,6 +2394,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       if (!automationStartup) eventTimers.notify('automation', 'poll-events')
       eventNotificationScheduler.notify('poll-events')
       ciFollowUpScheduler.notify('poll-events')
+      issueCoordination.consumeEvents(result).catch(() => {})
       return eventNotifications.consumeEvents(result)
     },
   })
@@ -2704,6 +2715,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const startupScan = setTimeout(() => {
     if (!lifecycle.canAct()) return
     eventNotifications.retry().catch(() => {})
+    issueCoordination.retry().catch(() => {})
     reminders.scan()
     void reminders.checkWaits()
     resumePendingAdjudications()
@@ -2711,7 +2723,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   }, 1500)
   startupScan.unref?.()
   // 注销插件时取消合并后的回调与定时器（提醒的重试定时器由 dispose 统一清理）。
-  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(retentionTimer); if (repoCheckTimer !== null) clearInterval(repoCheckTimer); if (diagnosisRecoveryTimer !== null) clearInterval(diagnosisRecoveryTimer); eventTimers.disposeAll(); repoDescriptions.dispose(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
+  ctx.effect?.(() => () => { clearTimeout(startupScan); clearInterval(retentionTimer); if (repoCheckTimer !== null) clearInterval(repoCheckTimer); if (diagnosisRecoveryTimer !== null) clearInterval(diagnosisRecoveryTimer); eventTimers.disposeAll(); repoDescriptions.dispose(); discovery.dispose(); managedPoll.dispose(); automation.dispose(); executorFollowUps.dispose(); workRecordRecovery.dispose(); eventNotifications.dispose(); issueCoordination.dispose(); reminders.dispose(); supervision.dispose() }, 'ghost-hive: reminder, periodic report, repo check, discovery, retention, diagnosis recovery and supervision timers')
 
   const connectCapacity = scope => {
     Object.assign(capacity, createCapacityService(scope, {
@@ -2738,6 +2750,9 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       iterationStore,
       offlineStore,
       arrangementStore,
+      workRecordStore,
+      issueCoordination,
+      listSpaces: opts => store.listSpaces(opts),
       reworkStore,
       readIssuePlan: readIssuePlanForManaged,
       modelForRole,
@@ -2848,11 +2863,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (executionStore.hasSession?.(id)) return 'execution'
     const role = store.toolRole(id)
     if (role) return role
+    if (intakeStore.hasActiveCoordinationSession?.(id)) return 'main-issue-session'
     if (participationStore.hasSession(id)) return 'participation'
   }
   const catalogTools = createHiveCatalog(svc('tools'), toolRole)
   installManagedTimelineIsolation(ctx, id => Boolean(toolRole(id))
     || executionStore.hasSession(id, { includeHistory: true })
+    || Boolean(intakeStore.hasActiveCoordinationSession?.(id, { includeHistory: true }))
     || participationStore.hasSession(id, { includeDispatching: true })
     || supervisionSessions.store.hasSession(id))
   for (const spec of createSuggestionToolSpecs({ suggestions })) catalogTools.register(defineTool(spec))
@@ -4706,6 +4723,10 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         artifactRoots,
         verifySignature: verifyCandidateSignature,
         verifiedArtifactReceipts,
+        workRecordStore,
+        arrangementStore,
+        issueCoordination,
+        listSpaces: opts => store.listSpaces(opts),
         liveSessions: svc('sessions'),
         permissionPresets: svc('permissionPresets'),
         resolveSpace: spaceFor,
@@ -5137,12 +5158,36 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     },
   }))
   catalogTools.register(defineTool({
+    name: 'hive_list_repo_active_issues',
+    description: 'Bound repo owner only (read-only). List other active in-flight issues in the same actual repository across different coordination main issues and standalone tickets, returning only goal, declared scope, branch, actual change summary, and explicit unknown/needs-verification status.',
+    parameters: {
+      reference: { type: 'string', description: 'Optional target issue reference (owner/repo#N) to identify the repo and exclude self.' },
+      repository: { type: 'string', description: 'Optional repository selector (owner/repo or workspaceId) when the owner session covers multiple repos.' },
+      excludeSelf: { type: 'boolean', description: 'Whether to exclude the issue named in reference (default true).' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { repoKey: { type: 'string' }, items: { type: 'array', required: true }, summary: { type: 'object', additionalProperties: true, required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderSameRepoActiveIssues(value) }],
+    },
+    async execute(args, exec) {
+      return executeOwnerQueryRepoIssues({
+        listSpaces: opts => store.listSpaces(opts),
+        workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
+        intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore, reviewStore,
+        exec: execFileAsync, agent: exec.agent,
+        reference: args?.reference ?? null,
+        repository: args?.repository ?? null,
+        excludeSelf: args?.excludeSelf !== false,
+      })
+    },
+  }))
+  catalogTools.register(defineTool({
     name: 'hive_owner_arrange_tasks',
     description: 'Bound owner only. Schedule existing children in parallel unless blocked. Use assignments for formal splits. No changes to scope, authority or ownership.',
     parameters: {
       reference: { type: 'string', required: true, description: 'Owner-managed repo ticket full reference: owner/repo#N or https://github.com/owner/repo/issues/N' },
-      tickets: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Optional direct array of already in-scope subordinate tickets to arrange: { reference, after?: [full references], priority?, hold?, kind?: child|rework, excluded?, sharedDelivery?: { mode: serial|parallel|independent, key?, fromIssue? }, releaseWriter?: boolean, note? }. Model-supplied paths and branches are forbidden. Omit to arrange all current plan children.' },
-      adjustments: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Optional direct array of adjustments to already arranged children using the same fields as tickets (including sharedDelivery and releaseWriter: true).' },
+      tickets: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Optional direct array of already in-scope subordinate tickets to arrange: { reference, after?: [full references], priority?, hold?, kind?: child|rework, excluded?, sharedDelivery?: { mode: serial|parallel|independent, key?, fromIssue? }, coordination?: [{ part, mode: parallel|contract-parallel|single-writer|wait-step, writer?, waitFor?, waitStep?, independentWork?, doNotModify?, resumeWhen?, contract?, reason?, handoffFrom?, handoffCommit? }], releaseWriter?: boolean, note? }. Model-supplied paths and branches are forbidden. Omit to arrange all current plan children.' },
+      adjustments: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Optional direct array of adjustments to already arranged children using the same fields as tickets (including sharedDelivery, coordination and releaseWriter: true).' },
       policy: { type: 'object', additionalProperties: true, description: 'Optional { reworkBacklogThreshold, throttleNewOnBacklog } policy. Threshold counts open rework in the same space and repo; existing runs, explicit rework and compliant resumes are not held.' },
       note: { type: 'string', description: 'Optional audit note for owner adjustment.' },
     },
@@ -5153,7 +5198,28 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     async execute(args, exec) {
       return executeOwnerArrange({
         listSpaces: () => store.listSpaces(), workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
-        intakeStore, executionStore, arrangementStore, reworkStore, worktreeStore,
+        intakeStore, executionStore, arrangementStore, reworkStore, worktreeStore, workRecordStore, reviewStore,
+        syncIssuePlan: planArgs => executeSyncIssuePlan({
+          workingDirectory: svc('workingDirectory'),
+          reference: planArgs.reference,
+          action: planArgs.action,
+          expectedCommentDigest: planArgs.expectedCommentDigest,
+          basePlan: planArgs.basePlan,
+          plan: planArgs.plan,
+          record: planArgs.record,
+          listSpaces: () => store.listSpaces({ includeArchived: true }),
+          workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
+          intakeStore, executionStore, reviewStore, adjudicateStore: adjudicationStore, workStore: workRecordStore, intakeLookup: lookupIntakeByKey,
+          participationStore,
+          reconcileParticipants: reconcileConfirmedParticipantReports,
+          onParticipationConfirmed: handleParticipationConfirmed,
+          logger: svc('logger'),
+          policy: config?.workRecordPolicy,
+          workRecordUnavailableAfterMs: config?.workRecordUnavailableAfterMs,
+          exec: execFileAsync, env: process.env,
+          agent: planArgs.agent ?? exec?.agent,
+        }).then(afterWorkRecords),
+        sessionController: svc('sessionController') ?? null,
         canAct: canActInSpace, exec: execFileAsync, agent: exec.agent,
         reference: args.reference, tickets: args.tickets, adjustments: args.adjustments ?? [], policy: args.policy, note: args.note ?? null,
       })
@@ -5640,6 +5706,11 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         evidenceGate: reviewEvidenceGate,
         actorSessionId: typeof exec.agent?.id === 'string' ? exec.agent.id : null,
         reworkStore,
+        arrangementStore,
+        intakeStore,
+        worktreeStore,
+        workRecordStore,
+        listSpaces: opts => store.listSpaces(opts),
         exec: execFileAsync,
         env: process.env,
         resolveTestCommand: resolveTestCommand(exec),
@@ -5749,6 +5820,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         prStore: executionPrStore, mergeStore, conflictStore, reworkStore,
         mergeAdapter: mergeAdapter(), evidenceGate: reviewEvidenceGate,
         resolveTestCommand: resolveTestCommand(exec),
+        arrangementStore, worktreeStore, workRecordStore,
+        listSpaces: opts => store.listSpaces(opts),
         exec: execFileAsync, env: process.env, signal: exec.signal,
       })
       return { report }
@@ -7425,6 +7498,63 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
         exec: execFileAsync, env: process.env,
         agent: exec?.agent,
       }).then(afterWorkRecords)
+    },
+  }))
+  // #332: public read/write entries for same-repo Issue discussion without private chat.
+  // Reuses existing GitHub auth routing, space lifecycle, workRecordPolicy, and coordination dedupe.
+  catalogTools.register(defineTool({
+    name: 'hive_read_issue_discussion',
+    description: 'Read comments and structured discussion/plan anchors on one managed GitHub issue (read-only). Allowed for manager, owner, own executor, or same-repo active peer executor. Reading comments never grants permission, changes requirements, or yields write ownership.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Full target issue reference managed by this Hive space: owner/repo#N or https://github.com/owner/repo/issues/N' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { issue: { type: 'object', required: true, additionalProperties: true }, comments: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } }, effects: { type: 'object', required: true, additionalProperties: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderIssueDiscussionRead(value) }],
+    },
+    async execute(args, exec) {
+      return executeReadIssueDiscussion({
+        reference: args.reference,
+        listSpaces: () => store.listSpaces({ includeArchived: true }),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, executionStore,
+        exec: execFileAsync, env: process.env,
+        agent: exec?.agent,
+      })
+    },
+  }))
+  catalogTools.register(defineTool({
+    name: 'hive_post_issue_discussion',
+    description: 'Post a sanitized question or reply directly to a same-repo active managed GitHub issue. Enforces host space lifecycle, start/hold/manual-gate authorization, repository account verification, and workRecordPolicy prohibitions; never treats comments as authorization or requirement changes. Verified local posts notify the target once via pointer-only reminder and are deduplicated against polling echoes.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'Full thread issue reference managed by this Hive space: owner/repo#N or https://github.com/owner/repo/issues/N' },
+      kind: { type: 'string', enum: ['question', 'reply'], required: true, description: 'Discussion entry type: question or reply' },
+      toTicket: { type: 'string', description: 'Target same-repo active issue reference (owner/repo#N or URL); defaults to reference when a peer executor comments on another ticket' },
+      replyTo: { type: 'string', description: 'Optional numeric GitHub comment ID being replied to' },
+      body: { type: 'string', required: true, description: 'Sanitized discussion question or reply body (never credentials or raw logs)' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true, properties: { status: { type: 'string', required: true }, wrote: { type: 'boolean', required: true }, verified: { type: 'boolean', required: true }, blocked: { type: 'boolean', required: true }, effective: { type: 'boolean', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: renderIssueDiscussionResult(value) }],
+    },
+    async execute(args, exec) {
+      const input = {
+        reference: args.reference,
+        kind: args.kind,
+        toTicket: args.toTicket,
+        replyTo: args.replyTo,
+        body: args.body,
+      }
+      return executePostIssueDiscussion({
+        ...input,
+        listSpaces: () => store.listSpaces({ includeArchived: true }),
+        workspaceRegistry: svc('workspaceRegistry'),
+        intakeStore, executionStore, issueCoordination,
+        policy: config?.workRecordPolicy,
+        checkProhibition: checkWorkRecordProhibition,
+        exec: execFileAsync, env: process.env,
+        agent: exec?.agent,
+      })
     },
   }))
   // #258: public entries for step-scoped participant assignment, reporting and reconciliation.

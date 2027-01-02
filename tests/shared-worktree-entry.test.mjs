@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { Context } from '@deepseek-ai/cordis'
 import { apply } from '../plugin/dsh-ghost-hive/index.js'
 import { parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
 import { openHiveStore } from '../plugin/dsh-ghost-hive/lib/store.js'
@@ -238,6 +239,7 @@ async function setupRealApplyFixture(t) {
     emit: noop,
     effect: noop,
     reflect: { provide: noop },
+    [Context.services]: { provide: noop },
     tools: stubs.tools,
     commands: stubs.commands,
     userQuestions: stubs.userQuestions,

@@ -13,6 +13,7 @@ import { collectReadyQueue, partitionReadyQueue } from './ready-queue.js'
 import { recordHasObservedDelivery, recordHasUnknownDelivery, releasesSeat, hasRejectedDelivery } from './scheduler.js'
 import { heldFromExecutions } from './capacity.js'
 import { hasParticipantResourceHold, RESOURCE_WAIT_KIND } from './exclusive-resources.js'
+import { summarizeCoordinationSession } from './coordination/main-issue-session.js'
 import { classifyHivePendingRow } from './inbox/user-pending.js'
 import { COUNT_BASIS, checklistSummaryOf, summarizeParticipation, workRecordsForIssue, nextStepsOf, safeHttpUrl } from './task-detail.js'
 
@@ -573,6 +574,7 @@ export function buildBoardSnapshot({ spaces = [], intakes = [], executions = [],
       // T43b hand-off target: the space manager session claimed at takeover, or
       // null when no trusted target exists. Derived from persisted evidence only.
       manager,
+      coordinationSession: summarizeCoordinationSession(record, intakes),
       // T43c board controls (停止/继续) act on the native session only; the row
       // exposes these evidence fields so the UI can render the two controls.
       // Still read-only: nothing here is written by the board itself.

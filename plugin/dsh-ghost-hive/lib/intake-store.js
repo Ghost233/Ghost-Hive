@@ -5,6 +5,7 @@ import { baselineFromIssue, receiptHasEvidence, sameBaselineContent } from './ex
 import { HISTORY_RETENTION_MS, isHistoryExpired } from './retention.js'
 import { isLegacyManagerStandaloneCandidate, validateStandaloneMetadata, validateStandaloneOwnerHandoff } from './standalone/model.js'
 import { repositoryKey } from './multi-repo.js'
+import { validateCoordinationSession, isMainIssueRoot, activeCoordinationSessionId } from './coordination/main-issue-session.js'
 
 // Activity ids are the stable part of an event id (`repoKey#number/activity/<id>`).
 // Legacy entries were addressed by array index, so the first cleanup persists that
@@ -133,6 +134,7 @@ function validateDocument(document) {
     if (record.plan !== undefined && (!record.plan || record.plan.version !== 1 || !Array.isArray(record.plan.items))) {
       throw new Error('dsh-ghost-hive: invalid intake plan')
     }
+    if (record.coordinationSession !== undefined) validateCoordinationSession(record.coordinationSession)
     if (record.standalone !== undefined) validateStandaloneMetadata(record.standalone, { repoKey: record.repoKey })
     if (record.dependencyVerifications !== undefined && !Array.isArray(record.dependencyVerifications)) {
       throw new Error('dsh-ghost-hive: invalid intake dependency verifications')
@@ -1866,10 +1868,11 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       if (root.spaceId !== space.id) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${rootRef.key} 属于空间「${root.spaceName}」，不能从空间「${space.name}」调整。`)
       if (!root.plan) throw new IntakeStoreError('ITERATION_PLAN_MISSING', `工单 ${rootRef.key} 没有执行计划，无法调整在途范围。`)
       const recordedMain = next.intakes.find(record => record.spaceId === space.id && record.mainSessionId)?.mainSessionId
-      if (recordedMain && recordedMain !== sessionId) {
+      const isBoundCoordSession = activeCoordinationSessionId(root) === sessionId
+      if (recordedMain && recordedMain !== sessionId && !isBoundCoordSession) {
         throw new IntakeStoreError('MAIN_SESSION_MISMATCH', `空间「${space.name}」的总管主会话已记录为 ${recordedMain}，请在该主会话中操作，避免从另一普通会话改认主会话。`)
       }
-      if (!recordedMain) {
+      if (!recordedMain && !isBoundCoordSession) {
         if (!claimMainSession) throw new IntakeStoreError('MAIN_SESSION_REQUIRED', '请在该迭代的总管主会话中调整在途范围。')
         root.mainSessionId = sessionId
       }
@@ -2198,6 +2201,86 @@ export function openIntakeStore(filePath, { beforeWrite } = {}) {
       }
       if (changed) commit(next)
       return { changed, fromSessionId, toSessionId }
+    },
+    /** Bind or CAS-replace the scoped native coordination session for one root main issue (#334). Never mutates mainSessionId. */
+    setCoordinationSession({ ref, spaceId, sessionId, workspaceId, expectedSessionId = '', reason = 'opened', status = 'active' }) {
+      if (!ref || typeof spaceId !== 'string' || !spaceId.trim() || typeof sessionId !== 'string' || !sessionId.trim() || typeof workspaceId !== 'string' || !workspaceId.trim()) {
+        throw new IntakeStoreError('COORDINATION_SESSION_INVALID', '主单会话绑定参数无效。')
+      }
+      if (!['active', 'guidance-pending'].includes(status)) {
+        throw new IntakeStoreError('COORDINATION_SESSION_INVALID', '主单会话状态无效。')
+      }
+      const cleanSession = sessionId.trim()
+      const cleanExpected = typeof expectedSessionId === 'string' ? expectedSessionId.trim() : ''
+      const next = structuredClone(document)
+      const root = findIn(next, ref)
+      if (!root) throw new IntakeStoreError('ITERATION_NOT_FOUND', `工单 ${ref.owner}/${ref.repo}#${ref.number} 尚未被 Hive 接管，无法绑定主单会话。`)
+      if (root.spaceId !== spaceId) throw new IntakeStoreError('SPACE_OWNERSHIP_CONFLICT', `工单 ${ref.key} 不属于空间 ${spaceId}。`)
+      if (!isMainIssueRoot(root)) throw new IntakeStoreError('MAIN_ISSUE_REQUIRED', `工单 ${ref.key} 不是协调主单，不能绑定主单会话。`)
+      const conflict = next.intakes.find(item => item.spaceId === spaceId && item.id !== root.id && activeCoordinationSessionId(item) === cleanSession)
+      if (conflict) {
+        throw new IntakeStoreError('COORDINATION_SESSION_CONFLICT', `会话 ${cleanSession} 已绑定到主单 ${conflict.repoKey}#${conflict.number}，不能重复绑定。`)
+      }
+      const current = root.coordinationSession ?? null
+      const currentSession = activeCoordinationSessionId(root) ?? ''
+      if (currentSession === cleanSession) {
+        return { record: structuredClone(root), changed: false, reused: true }
+      }
+      if (currentSession !== cleanExpected) {
+        throw new IntakeStoreError('COORDINATION_SESSION_CHANGED', `主单 ${ref.key} 的绑定会话已变化（当前：${currentSession || '未绑定'}），请刷新后重试。`)
+      }
+      const now = new Date().toISOString()
+      const history = Array.isArray(current?.history) ? [...current.history] : []
+      if (current && current.sessionId) {
+        history.push({ sessionId: current.sessionId, generation: current.generation, replacedAt: now, reason: reason ?? 'switched' })
+      }
+      const generation = (current?.generation ?? 0) + 1
+      root.coordinationSession = {
+        version: 1,
+        sessionId: cleanSession,
+        workspaceId: workspaceId.trim(),
+        generation,
+        status,
+        openedAt: current?.openedAt ?? now,
+        updatedAt: now,
+        history,
+      }
+      appendActivity(root, {
+        type: current ? 'coordination-session-switched' : 'coordination-session-opened',
+        at: now,
+        sessionId: cleanSession,
+        fromSessionId: current?.sessionId ?? null,
+        generation,
+        reason: reason ?? (current ? 'switched' : 'opened'),
+      })
+      root.updatedAt = now
+      commit(next)
+      return { record: structuredClone(root), changed: true, reused: false }
+    },
+    /** Update guidance delivery status only while the expected active session still holds this root. */
+    updateCoordinationSessionStatus({ ref, spaceId, sessionId, status }) {
+      if (!['active', 'guidance-pending'].includes(status)) return false
+      const next = structuredClone(document)
+      const root = findIn(next, ref)
+      if (!root || root.spaceId !== spaceId || activeCoordinationSessionId(root) !== sessionId) return false
+      if (root.coordinationSession.status === status) return true
+      const now = new Date().toISOString()
+      root.coordinationSession.status = status
+      root.coordinationSession.updatedAt = now
+      root.updatedAt = now
+      commit(next)
+      return true
+    },
+    /** True when sessionId is currently bound (or historically bound when includeHistory) to a coordination main issue. */
+    hasActiveCoordinationSession(sessionId, { includeHistory = false } = {}) {
+      if (typeof sessionId !== 'string' || !sessionId.trim()) return false
+      const target = sessionId.trim()
+      return document.intakes.some(item => {
+        if (!isMainIssueRoot(item)) return false
+        if (activeCoordinationSessionId(item) === target) return true
+        if (!includeHistory) return false
+        return Array.isArray(item.coordinationSession?.history) && item.coordinationSession.history.some(entry => entry?.sessionId === target)
+      })
     },
   }
 }
