@@ -1001,6 +1001,10 @@ test('resolves sha256 test command only on overlap, verifies digest, and persist
     return result
   }
   const merged2 = await mergeExecutionPr(mergeArgs({ ...scene, intake: second.intake }, {
+    intakeStore: {
+      getTakeover: ({ repoKey, number }) => [scene.intake, second.intake]
+        .find(item => item.repoKey === repoKey && item.number === number) ?? null,
+    },
     mergeAdapter: adapter2,
     exec: tracked.exec,
     env: { ...scene.env, HOST_SECRET_MERGE92: 'LEAKED_ENV_VALUE' },
