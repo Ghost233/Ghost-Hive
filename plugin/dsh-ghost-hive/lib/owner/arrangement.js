@@ -5,14 +5,22 @@ import { randomUUID } from 'node:crypto'
 import { parseIssueReference } from '../github-issue.js'
 import { isSummaryIntake } from './convert.js'
 import { isNoWorktreeMode, SHARED_DELIVERY_ALLOWED_KEYS, SHARED_DELIVERY_KEY_RE } from '../worktree.js'
+import { canonicalRepoKey } from './repo-issues.js'
 
 export const OWNER_ARRANGEMENT_SCHEMA_VERSION = 1
 export const DEFAULT_REWORK_BACKLOG_THRESHOLD = 2
 export const EXECUTOR_ADVICE_KINDS = Object.freeze(['defer', 'resume', 'hold', 'priority', 'after', 'rework', 'note'])
+export const SHARED_PART_MODES = Object.freeze(['parallel', 'contract-parallel', 'single-writer', 'wait-step'])
+const COORDINATION_FORBIDDEN_FIELDS = new Set(['worktreePath', 'branch', 'path', 'baseCommit', 'repoPath', 'sessionId', 'ownerSessionId', 'spaceId'])
 const TERMINAL_REWORK_STATUSES = new Set(['repaired', 'delivered', 'new-issue-recorded', 'completed', 'closed', 'done', 'resolved', 'cancelled', 'canceled', 'skipped'])
 
 export class ArrangementError extends Error {
-  constructor(code, message) { super(message); this.name = 'ArrangementError'; this.code = code }
+  constructor(code, message, details = null) {
+    super(message)
+    this.name = 'ArrangementError'
+    this.code = code
+    if (details && typeof details === 'object') Object.assign(this, details)
+  }
 }
 
 function nonEmpty(value) { return typeof value === 'string' && value.trim() !== '' }
@@ -51,6 +59,463 @@ function normalizeAdviceAfter(raw) {
   })
   if (new Set(keys).size !== keys.length) throw new ArrangementError('ADVICE_PAYLOAD_INVALID', '顺序建议 after 不应包含重复工单引用。')
   return keys
+}
+
+export function normalizeSharedPartKey(part) {
+  if (!nonEmpty(part)) return ''
+  return part.trim().replace(/^\.\//, '').replace(/\/{2,}/g, '/')
+}
+
+function normalizeCoordinationRef(raw, { repoKey = null, repoKeys = null, field = 'writer' } = {}) {
+  if (!nonEmpty(raw)) throw new ArrangementError('COORDINATION_INVALID', `coordination.${field} 必须是同仓完整工单引用 owner/repo#N。`)
+  const normalized = normalizeKey(raw)
+  const parsed = parseKey(normalized)
+  if (!parsed || !Number.isSafeInteger(parsed.number) || parsed.number < 1) {
+    throw new ArrangementError('COORDINATION_INVALID', `coordination.${field} 引用无效：${String(raw)}`)
+  }
+  const canonicalTargetRepo = canonicalRepoKey(parsed.repoKey)
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  if (allowed.size > 0 && canonicalTargetRepo && !allowed.has(canonicalTargetRepo)) {
+    throw new ArrangementError('OWNER_ARRANGE_CROSS_REPO_FORBIDDEN', `coordination.${field} 只能引用同一仓库工单。`)
+  }
+  return `${canonicalTargetRepo ?? parsed.repoKey}#${parsed.number}`
+}
+
+export function normalizeCoordinationEntry(raw, { repoKey = null, ticketKey = null, now = new Date().toISOString(), actorSessionId = null } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ArrangementError('COORDINATION_INVALID', 'coordination 每项必须是对象。')
+  }
+  for (const field of Object.keys(raw)) {
+    if (COORDINATION_FORBIDDEN_FIELDS.has(field)) {
+      throw new ArrangementError('COORDINATION_FORBIDDEN_FIELD', `coordination 不允许指定字段 ${field}（禁止模型指定路径、分支或身份字段）。`)
+    }
+  }
+  const part = normalizeSharedPartKey(raw.part)
+  if (!part || part.length > 160) {
+    throw new ArrangementError('COORDINATION_INVALID', 'coordination.part 必须是非空共享部分标识（1–160 字符）。')
+  }
+  const mode = typeof raw.mode === 'string' ? raw.mode.trim() : ''
+  if (!SHARED_PART_MODES.includes(mode)) {
+    throw new ArrangementError('COORDINATION_INVALID', `不支持的共享部分协调方式：${String(raw.mode ?? '')}`)
+  }
+  const selfParsed = parseKey(ticketKey)
+  const selfKey = selfParsed ? `${canonicalRepoKey(selfParsed.repoKey) ?? selfParsed.repoKey}#${selfParsed.number}` : null
+  const writer = raw.writer !== undefined && raw.writer !== null && String(raw.writer).trim() !== ''
+    ? normalizeCoordinationRef(raw.writer, { repoKey, field: 'writer' })
+    : (mode === 'single-writer' ? (() => { throw new ArrangementError('COORDINATION_INVALID', `single-writer 协调（${part}）必须显式指定 writer 工单引用。`) })() : null)
+  const waitFor = raw.waitFor !== undefined && raw.waitFor !== null && String(raw.waitFor).trim() !== ''
+    ? normalizeCoordinationRef(raw.waitFor, { repoKey, field: 'waitFor' })
+    : (mode === 'wait-step' ? (() => { throw new ArrangementError('COORDINATION_INVALID', `wait-step 协调（${part}）必须显式指定 waitFor 工单引用。`) })() : null)
+  if (mode === 'wait-step' && selfKey && waitFor === selfKey) {
+    throw new ArrangementError('COORDINATION_INVALID', `wait-step（${part}）的 waitFor 不能指向工单自身。`)
+  }
+  const handoffFrom = raw.handoffFrom !== undefined && raw.handoffFrom !== null && String(raw.handoffFrom).trim() !== ''
+    ? normalizeCoordinationRef(raw.handoffFrom, { repoKey, field: 'handoffFrom' })
+    : null
+  const doNotModify = uniqueStrings(raw.doNotModify)
+  const entry = {
+    part,
+    mode,
+    ...(writer ? { writer } : {}),
+    ...(waitFor ? { waitFor } : {}),
+    ...(nonEmpty(raw.waitStep) ? { waitStep: raw.waitStep.trim() } : {}),
+    ...(nonEmpty(raw.independentWork) ? { independentWork: raw.independentWork.trim() } : {}),
+    ...(doNotModify.length > 0 ? { doNotModify } : {}),
+    ...(nonEmpty(raw.resumeWhen) ? { resumeWhen: raw.resumeWhen.trim() } : {}),
+    ...(nonEmpty(raw.contract) ? { contract: raw.contract.trim() } : {}),
+    ...(nonEmpty(raw.reason) ? { reason: raw.reason.trim() } : {}),
+    ...(handoffFrom ? { handoffFrom } : {}),
+    verified: raw.verified !== false,
+    updatedAt: nonEmpty(raw.updatedAt) ? raw.updatedAt : now,
+    ...(nonEmpty(actorSessionId ?? raw.decidedBy) ? { decidedBy: actorSessionId ?? raw.decidedBy } : {}),
+  }
+  return entry
+}
+
+export function normalizeTicketCoordination(raw, ctx = {}) {
+  if (raw === undefined || raw === null) return undefined
+  if (!Array.isArray(raw)) {
+    throw new ArrangementError('COORDINATION_INVALID', 'coordination 必须是协调项数组。')
+  }
+  const entries = []
+  const seenParts = new Set()
+  for (const item of raw) {
+    const entry = normalizeCoordinationEntry(item, ctx)
+    if (seenParts.has(entry.part)) {
+      throw new ArrangementError('COORDINATION_PART_DUPLICATE', `同一工单重复声明共享部分协调：${entry.part}`)
+    }
+    seenParts.add(entry.part)
+    entries.push(entry)
+  }
+  return entries
+}
+
+export function isActiveCoordinatedTicket(ticket) {
+  return Boolean(ticket && ticket.executable !== false && ticket.summary !== true && ticket.role !== 'summary' && ticket.included !== false && ticket.cancelled !== true)
+}
+
+function repoKeysSetOf({ repoKey = null, repoKeys = null } = {}) {
+  const set = new Set()
+  const primary = canonicalRepoKey(repoKey)
+  if (primary) set.add(primary)
+  for (const candidate of Array.isArray(repoKeys) ? repoKeys : []) {
+    const normalized = canonicalRepoKey(candidate)
+    if (normalized) set.add(normalized)
+  }
+  return set
+}
+
+function canonicalTicketKeyOf(ticket) {
+  const parsed = parseKey(ticket?.key)
+  if (!parsed) return ticket?.key ?? null
+  return `${canonicalRepoKey(parsed.repoKey) ?? parsed.repoKey}#${parsed.number}`
+}
+
+function aliasIdentityOfKey(key, allowed) {
+  const parsed = parseKey(key)
+  if (!parsed) return String(key ?? '')
+  const repo = canonicalRepoKey(parsed.repoKey) ?? parsed.repoKey
+  if (allowed && allowed.size > 0 && allowed.has(repo)) return `__repo__#${parsed.number}`
+  return `${repo}#${parsed.number}`
+}
+
+export function sameIssueKeyInRepo(left, right, repoKeys = null) {
+  const allowed = repoKeys instanceof Set ? repoKeys : repoKeysSetOf({ repoKeys })
+  const a = parseKey(left)
+  const b = parseKey(right)
+  if (!a || !b) return String(left ?? '') === String(right ?? '')
+  const repoA = canonicalRepoKey(a.repoKey) ?? a.repoKey
+  const repoB = canonicalRepoKey(b.repoKey) ?? b.repoKey
+  if (repoA === repoB && a.number === b.number) return true
+  return a.number === b.number && allowed.size > 0 && allowed.has(repoA) && allowed.has(repoB)
+}
+
+function collectActiveSingleWriterMap(arrangements, { repoKey = null, repoKeys = null } = {}) {
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  const byPart = new Map()
+  for (const arrangement of Array.isArray(arrangements) ? arrangements : []) {
+    if (!arrangement || typeof arrangement !== 'object') continue
+    if (allowed.size > 0 && !allowed.has(canonicalRepoKey(arrangement.repoKey))) continue
+    for (const ticket of Array.isArray(arrangement.tickets) ? arrangement.tickets : []) {
+      if (!isActiveCoordinatedTicket(ticket)) continue
+      const ticketKey = canonicalTicketKeyOf(ticket)
+      for (const entry of Array.isArray(ticket.coordination) ? ticket.coordination : []) {
+        if (!entry || entry.mode !== 'single-writer' || !entry.writer) continue
+        const part = normalizeSharedPartKey(entry.part)
+        const writerKey = normalizeCoordinationRef(entry.writer, { repoKey: arrangement.repoKey, repoKeys: [...allowed], field: 'writer' })
+        const writerIdentity = aliasIdentityOfKey(writerKey, allowed)
+        if (!byPart.has(part)) byPart.set(part, [])
+        byPart.get(part).push({
+          part,
+          writerKey,
+          writerIdentity,
+          ticketKey,
+          ticketIdentity: aliasIdentityOfKey(ticketKey, allowed),
+          rootKey: arrangement.rootKey,
+          arrangementId: arrangement.id,
+          revision: arrangement.revision,
+          spaceId: arrangement.spaceId,
+          handoffFrom: entry.handoffFrom ?? null,
+          handoffFromIdentity: entry.handoffFrom ? aliasIdentityOfKey(entry.handoffFrom, allowed) : null,
+          entry,
+        })
+      }
+    }
+  }
+  return byPart
+}
+
+function distinctWriters(claims) {
+  const byId = new Map()
+  for (const claim of claims) {
+    if (!byId.has(claim.writerIdentity)) byId.set(claim.writerIdentity, claim.writerKey)
+  }
+  return byId
+}
+
+/** Validate repo-wide (same-root, cross-root, and alias) single-writer invariants and detect handoffs/releases. */
+export function validateRepoCoordination({ candidateArrangement, allArrangements = [], repoKeys = null } = {}) {
+  if (!candidateArrangement) return { handoffs: [], releases: [] }
+  const allowed = repoKeysSetOf({ repoKey: candidateArrangement.repoKey, repoKeys })
+  const listAll = Array.isArray(allArrangements) ? allArrangements : []
+  const existingSelf = listAll.filter(item => item && item.rootKey === candidateArrangement.rootKey)
+  const existingOthers = listAll.filter(item => item && item.rootKey !== candidateArrangement.rootKey)
+  const previousMap = collectActiveSingleWriterMap(listAll, { repoKey: candidateArrangement.repoKey, repoKeys: [...allowed] })
+  const previousSelfMap = collectActiveSingleWriterMap(existingSelf, { repoKey: candidateArrangement.repoKey, repoKeys: [...allowed] })
+  const candidateMap = collectActiveSingleWriterMap([candidateArrangement], { repoKey: candidateArrangement.repoKey, repoKeys: [...allowed] })
+  const otherMap = collectActiveSingleWriterMap(existingOthers, { repoKey: candidateArrangement.repoKey, repoKeys: [...allowed] })
+
+  const handoffs = []
+  const releases = []
+  const seenHandoffKeys = new Set()
+  const seenReleaseKeys = new Set()
+
+  for (const [part, candidateClaims] of candidateMap.entries()) {
+    const candidateByWriter = distinctWriters(candidateClaims)
+    const candidateWriters = [...candidateByWriter.values()]
+    if (candidateByWriter.size > 1) {
+      throw new ArrangementError(
+        'SHARED_PART_WRITER_CONFLICT',
+        `共享部分 ${part} 在本安排内存在多个指定修改方：${candidateWriters.join('、')}；请改为单一修改方、约定接口后并行或仅等待重叠步骤。`,
+        { part, writers: candidateWriters, rootKeys: [candidateArrangement.rootKey] },
+      )
+    }
+    const requestedWriterId = [...candidateByWriter.keys()][0]
+    const requestedWriter = candidateWriters[0]
+    const otherClaims = otherMap.get(part) ?? []
+    const otherByWriter = distinctWriters(otherClaims)
+    const otherWriters = [...otherByWriter.values()]
+    const priorAllClaims = previousMap.get(part) ?? []
+    const priorByWriter = distinctWriters(priorAllClaims)
+    const priorWriters = [...priorByWriter.values()]
+    const handoffClaim = candidateClaims.find(claim => nonEmpty(claim.handoffFrom)) ?? null
+    const normalizedHandoffFrom = handoffClaim ? handoffClaim.handoffFrom : null
+    const normalizedHandoffFromId = handoffClaim ? handoffClaim.handoffFromIdentity : null
+
+    if (otherByWriter.size > 0 && !otherByWriter.has(requestedWriterId)) {
+      if (otherByWriter.size === 1 && normalizedHandoffFromId && otherByWriter.has(normalizedHandoffFromId)) {
+        const fromWriter = otherByWriter.get(normalizedHandoffFromId)
+        const key = `${part}::${normalizedHandoffFromId}->${requestedWriterId}`
+        if (!seenHandoffKeys.has(key)) {
+          seenHandoffKeys.add(key)
+          handoffs.push({
+            part,
+            fromWriter,
+            toWriter: requestedWriter,
+            affectedOtherRoots: [...new Set(otherClaims.map(claim => claim.rootKey))],
+            affectedTicketKeys: [...new Set(otherClaims.map(claim => claim.ticketKey))],
+          })
+        }
+        continue
+      }
+      if (normalizedHandoffFromId && !otherByWriter.has(normalizedHandoffFromId)) {
+        throw new ArrangementError(
+          'SHARED_PART_HANDOFF_MISMATCH',
+          `共享部分 ${part} 声明从 ${normalizedHandoffFrom} 交接，但当前实际修改方为 ${otherWriters.join('、')}。`,
+          { part, holder: otherWriters[0], handoffFrom: normalizedHandoffFrom, requestedWriter },
+        )
+      }
+      throw new ArrangementError(
+        'SHARED_PART_WRITER_CONFLICT',
+        `共享部分 ${part} 当前由 ${otherWriters.join('、')} 负责修改（${[...new Set(otherClaims.map(c => c.rootKey))].join('、')}）；${requestedWriter} 不能同时设为修改方。请引用原单结论继续独立步骤，或在原执行者停改并核对差异后显式交接（handoffFrom）。`,
+        {
+          part,
+          holder: otherWriters[0],
+          holders: otherWriters,
+          requestedWriter,
+          rootKeys: [...new Set(otherClaims.map(c => c.rootKey))],
+        },
+      )
+    }
+
+    // Same-root writer switch with explicit handoffFrom requires quiescence/diff verification too.
+    if (otherByWriter.size === 0 && priorByWriter.size === 1 && !priorByWriter.has(requestedWriterId)) {
+      const priorWriterId = [...priorByWriter.keys()][0]
+      const priorWriter = priorWriters[0]
+      if (normalizedHandoffFromId === priorWriterId) {
+        const key = `${part}::${priorWriterId}->${requestedWriterId}`
+        if (!seenHandoffKeys.has(key)) {
+          seenHandoffKeys.add(key)
+          handoffs.push({
+            part,
+            fromWriter: priorWriter,
+            toWriter: requestedWriter,
+            affectedOtherRoots: [],
+            affectedTicketKeys: [...new Set(priorAllClaims.map(claim => claim.ticketKey))],
+          })
+        }
+      } else {
+        throw new ArrangementError(
+          'SHARED_PART_WRITER_CONFLICT',
+          `共享部分 ${part} 原先由 ${priorWriter} 负责修改；变更修改方必须先确认原执行者停改并核对差异，再显式传 handoffFrom。`,
+          { part, holder: priorWriter, requestedWriter, rootKeys: [candidateArrangement.rootKey] },
+        )
+      }
+    }
+  }
+
+  // Detect writer withdrawal / clearing / downgrade / ticket exclusion that would silently drop single-writer protection.
+  for (const [part, priorSelfClaims] of previousSelfMap.entries()) {
+    if (candidateMap.has(part)) continue
+    const otherClaims = otherMap.get(part) ?? []
+    const ownsWriter = priorSelfClaims.some(claim => claim.ticketIdentity === claim.writerIdentity)
+    if (!ownsWriter && otherClaims.length > 0) continue
+    const priorByWriter = distinctWriters(priorSelfClaims)
+    for (const [writerId, writerKey] of priorByWriter.entries()) {
+      const key = `${part}::${writerId}`
+      if (seenReleaseKeys.has(key)) continue
+      seenReleaseKeys.add(key)
+      releases.push({
+        part,
+        fromWriter: writerKey,
+        affectedOtherRoots: [...new Set(otherClaims.map(claim => claim.rootKey))],
+        affectedTicketKeys: [...new Set(priorSelfClaims.map(claim => claim.ticketKey))],
+      })
+    }
+  }
+
+  return { handoffs, releases }
+}
+
+/** Detect any active dual single-writer conflicts already present in the arrangement store (including repo aliases). */
+export function findConflictingSharedPartWriters(allArrangements = [], { repoKey = null, repoKeys = null, ticketKey = null } = {}) {
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  const map = collectActiveSingleWriterMap(allArrangements, { repoKey, repoKeys: [...allowed] })
+  const conflicts = []
+  for (const [part, claims] of map.entries()) {
+    const byWriter = distinctWriters(claims)
+    if (byWriter.size <= 1) continue
+    if (ticketKey) {
+      const involved = claims.some(claim => sameIssueKeyInRepo(claim.ticketKey, ticketKey, allowed) || sameIssueKeyInRepo(claim.writerKey, ticketKey, allowed))
+      if (!involved) continue
+    }
+    conflicts.push({
+      part,
+      writers: [...byWriter.values()],
+      tickets: [...new Set(claims.map(claim => claim.ticketKey))],
+      rootKeys: [...new Set(claims.map(claim => claim.rootKey))],
+    })
+  }
+  return conflicts
+}
+
+/** Return the first active partial-sync hold overlapping the given repo alias set and ticket/parts. */
+export function findMatchingCoordinationSyncHold(holds = [], { repoKey = null, repoKeys = null, ticketKey = null, parts = null } = {}) {
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  const partSet = Array.isArray(parts) && parts.length > 0 ? new Set(parts.map(normalizeSharedPartKey)) : null
+  for (const hold of Array.isArray(holds) ? holds : []) {
+    if (!hold || typeof hold !== 'object') continue
+    const holdRepos = repoKeysSetOf({ repoKey: hold.repoKey, repoKeys: hold.repoKeys })
+    const repoOverlap = allowed.size === 0 || [...allowed].some(key => holdRepos.has(key))
+    if (!repoOverlap) continue
+    const ticketMatch = ticketKey
+      ? (Array.isArray(hold.tickets) && hold.tickets.some(item => sameIssueKeyInRepo(item, ticketKey, new Set([...allowed, ...holdRepos]))))
+      : false
+    const partMatch = partSet
+      ? (Array.isArray(hold.parts) && hold.parts.some(item => partSet.has(normalizeSharedPartKey(item))))
+      : false
+    if (ticketMatch || partMatch) return hold
+  }
+  return null
+}
+
+function tokensOfTargetTicket(ticket, activeByKey) {
+  const tokens = new Set()
+  const active = activeByKey.get(canonicalTicketKeyOf(ticket))
+  for (const p of active?.scope?.declared ?? []) {
+    const norm = normalizeSharedPartKey(p)
+    if (norm) tokens.add(norm)
+  }
+  for (const entry of active?.changes?.uncommitted ?? []) {
+    const norm = normalizeSharedPartKey(entry?.path)
+    if (norm) tokens.add(norm)
+  }
+  for (const coord of Array.isArray(ticket?.coordination) ? ticket.coordination : []) {
+    const norm = normalizeSharedPartKey(coord?.part)
+    if (norm) tokens.add(norm)
+  }
+  return tokens
+}
+
+function tokensOfPeerIssue(peer, arrangedTicket) {
+  const tokens = new Set()
+  for (const p of peer?.scope?.declared ?? []) {
+    const norm = normalizeSharedPartKey(p)
+    if (norm) tokens.add(norm)
+  }
+  for (const entry of peer?.changes?.uncommitted ?? []) {
+    const norm = normalizeSharedPartKey(entry?.path)
+    if (norm) tokens.add(norm)
+  }
+  const coords = arrangedTicket?.coordination ?? peer?.arrangement?.coordination ?? []
+  for (const coord of Array.isArray(coords) ? coords : []) {
+    const norm = normalizeSharedPartKey(coord?.part)
+    if (norm) tokens.add(norm)
+  }
+  return tokens
+}
+
+/** Pure overlap assessment comparing declared scopes, uncommitted changes, and coordination parts across same-root and cross-root tickets. */
+export function assessSharedPartCoordination({ targetTickets = [], activeIssues = [], allArrangements = [], repoKey = null, repoKeys = null } = {}) {
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  const activeByKey = new Map()
+  for (const item of Array.isArray(activeIssues) ? activeIssues : []) {
+    const parsed = parseKey(item?.issueKey)
+    if (!parsed) continue
+    activeByKey.set(aliasIdentityOfKey(`${canonicalRepoKey(parsed.repoKey) ?? parsed.repoKey}#${parsed.number}`, allowed), item)
+  }
+  const arrangedByKey = new Map()
+  for (const arrangement of Array.isArray(allArrangements) ? allArrangements : []) {
+    if (allowed.size > 0 && !allowed.has(canonicalRepoKey(arrangement?.repoKey))) continue
+    for (const ticket of Array.isArray(arrangement?.tickets) ? arrangement.tickets : []) {
+      if (!isActiveCoordinatedTicket(ticket)) continue
+      arrangedByKey.set(aliasIdentityOfKey(canonicalTicketKeyOf(ticket), allowed), ticket)
+    }
+  }
+  const items = []
+  const seenPairs = new Set()
+  for (const target of Array.isArray(targetTickets) ? targetTickets : []) {
+    if (!isActiveCoordinatedTicket(target)) continue
+    const targetKey = canonicalTicketKeyOf(target)
+    const targetId = aliasIdentityOfKey(targetKey, allowed)
+    const targetTokens = tokensOfTargetTicket({ ...target, key: targetId }, activeByKey)
+    const targetCoords = new Map((Array.isArray(target.coordination) ? target.coordination : []).map(c => [normalizeSharedPartKey(c.part), c]))
+
+    for (const [peerId, peer] of activeByKey.entries()) {
+      if (peerId === targetId) continue
+      const peerKey = peer.issueKey
+      const pairKey = `${targetKey}<->${peerKey}`
+      if (seenPairs.has(pairKey)) continue
+      const peerTicket = arrangedByKey.get(peerId) ?? null
+      const peerTokens = tokensOfPeerIssue(peer, peerTicket)
+      const overlappingParts = [...targetTokens].filter(token => peerTokens.has(token)).sort()
+      const unknownPeer = peer?.verification?.needsVerification === true
+      if (overlappingParts.length === 0 && !unknownPeer) continue
+      seenPairs.add(pairKey)
+      const uncovered = overlappingParts.filter(part => {
+        const tc = targetCoords.get(part)
+        if (!tc) return true
+        return tc.verified === false
+      })
+      const coordinated = overlappingParts.length > 0 && uncovered.length === 0
+      items.push({
+        ticketKey: targetKey,
+        peerIssueKey: peer.issueKey,
+        peerOwnership: peer.ownership?.kind ?? 'unknown',
+        peerParentKey: peer.ownership?.parentKey ?? null,
+        status: coordinated ? 'coordinated' : 'needs-verification',
+        overlappingParts,
+        uncoveredParts: uncovered,
+        peerUnknown: unknownPeer,
+        autoWholeTicketDependency: false,
+        suggestedModes: coordinated ? [] : [...SHARED_PART_MODES],
+        decisions: overlappingParts.map(part => targetCoords.get(part)).filter(Boolean).map(c => ({
+          part: c.part,
+          mode: c.mode,
+          ...(c.writer ? { writer: c.writer } : {}),
+          ...(c.waitFor ? { waitFor: c.waitFor } : {}),
+          ...(c.waitStep ? { waitStep: c.waitStep } : {}),
+          ...(c.doNotModify?.length ? { doNotModify: c.doNotModify } : {}),
+          ...(c.resumeWhen ? { resumeWhen: c.resumeWhen } : {}),
+        })),
+        note: coordinated
+          ? '已登记共享部分分工，未自动写成整单依赖。'
+          : (overlappingParts.length > 0
+            ? '检测到疑似重叠（同文件不同逻辑可并行，不同文件也可能共用同一规则），请负责人核实并明确协调方式；不自动写成整单依赖。'
+            : '对方计划或工作树状态未知，须核实后再推定无冲突。'),
+      })
+    }
+  }
+  return {
+    items,
+    summary: {
+      total: items.length,
+      coordinatedCount: items.filter(item => item.status === 'coordinated').length,
+      needsVerificationCount: items.filter(item => item.status === 'needs-verification').length,
+      unknownPeerCount: items.filter(item => item.peerUnknown).length,
+      autoWholeTicketDependency: false,
+    },
+  }
 }
 
 export function normalizeSharedDeliveryOption(raw, { repoKey = null, ticketKey = null } = {}) {
@@ -153,6 +618,7 @@ export function normalizeArrangementTicket(input, { rootKey = null, repoKey = nu
   if (sharedDelivery && noWorktree) {
     throw new ArrangementError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', `${parsed.key} 处于 noWorktree 模式，与共享工作树互斥。`)
   }
+  const coordination = normalizeTicketCoordination(input?.coordination, { repoKey: ticketRepo, ticketKey: parsed.key, now })
   return {
     key: parsed.key,
     repoKey: ticketRepo,
@@ -180,6 +646,7 @@ export function normalizeArrangementTicket(input, { rootKey = null, repoKey = nu
     executableScope: input?.executableScope ?? null,
     ...(noWorktree ? { noWorktree: true } : {}),
     ...(sharedDelivery ? { sharedDelivery } : {}),
+    ...(coordination !== undefined ? { coordination } : {}),
     plannedAt: input?.plannedAt ?? now,
     updatedAt: input?.updatedAt ?? now,
     note: input?.note ?? null,
@@ -272,7 +739,10 @@ export function updateOwnerArrangement({ arrangement, actorSessionId = null, not
     const ticket = byKey.get(ref)
     if (!ticket) throw new ArrangementError('ARRANGEMENT_TICKET_NOT_FOUND', `${ref || '未知工单'} 不在本次负责人安排内，不能调整。`)
     if (ticket.key === next.rootKey) throw new ArrangementError('SUMMARY_NOT_EXECUTABLE', '主管分配的原单承担汇总，不进入执行安排；请调整其下级任务。')
-    const before = { after: [...ticket.after], priority: ticket.priority, hold: ticket.hold, kind: ticket.kind, included: ticket.included, cancelled: ticket.cancelled === true, sharedDelivery: ticket.sharedDelivery ?? null, noWorktree: ticket.noWorktree === true, note: ticket.note }
+    const coordComparable = list => Array.isArray(list) && list.length > 0
+      ? [...list].sort((a, b) => a.part.localeCompare(b.part)).map(({ updatedAt: _u, decidedBy: _d, ...rest }) => rest)
+      : null
+    const before = { after: [...ticket.after], priority: ticket.priority, hold: ticket.hold, kind: ticket.kind, included: ticket.included, cancelled: ticket.cancelled === true, sharedDelivery: ticket.sharedDelivery ?? null, coordination: coordComparable(ticket.coordination), noWorktree: ticket.noWorktree === true, note: ticket.note }
     if (adjustment.after !== undefined) ticket.after = uniqueStrings(adjustment.after).map(normalizeKey)
     if (adjustment.priority !== undefined) {
       if (!Number.isFinite(adjustment.priority)) throw new ArrangementError('ARRANGEMENT_PRIORITY_INVALID', '人工优先级必须是有限数字。')
@@ -297,11 +767,16 @@ export function updateOwnerArrangement({ arrangement, actorSessionId = null, not
       if (normalizedShared) ticket.sharedDelivery = normalizedShared
       else delete ticket.sharedDelivery
     }
+    if (adjustment.coordination !== undefined) {
+      const normalizedCoord = normalizeTicketCoordination(adjustment.coordination, { repoKey: ticket.repoKey, ticketKey: ticket.key, now, actorSessionId })
+      if (normalizedCoord && normalizedCoord.length > 0) ticket.coordination = normalizedCoord
+      else delete ticket.coordination
+    }
     if (ticket.sharedDelivery && ticket.noWorktree === true) {
       throw new ArrangementError('SHARED_WORKTREE_NOWORKTREE_CONFLICT', `${ticket.key} 处于 noWorktree 模式，与共享工作树互斥。`)
     }
     ticket.updatedAt = now
-    const after = { after: ticket.after, priority: ticket.priority, hold: ticket.hold, kind: ticket.kind, included: ticket.included, cancelled: ticket.cancelled === true, sharedDelivery: ticket.sharedDelivery ?? null, noWorktree: ticket.noWorktree === true, note: ticket.note }
+    const after = { after: ticket.after, priority: ticket.priority, hold: ticket.hold, kind: ticket.kind, included: ticket.included, cancelled: ticket.cancelled === true, sharedDelivery: ticket.sharedDelivery ?? null, coordination: coordComparable(ticket.coordination), noWorktree: ticket.noWorktree === true, note: ticket.note }
     if (JSON.stringify(before) !== JSON.stringify(after)) changes.push({ ticketKey: ticket.key, before, after })
   }
   if (policy !== null && policy !== undefined) {
@@ -546,6 +1021,7 @@ export function buildOwnerSummaryReport({ arrangement, evaluation = null, intake
       gate: { allowed: ticket.allowed, code: ticket.code, reason: ticket.reason }, waitingFor: ticket.waitingFor ?? [],
       execution: ticket.execution ?? null, result: ticket.state === 'result-ready' ? result : null,
       ...(ticket.sharedDelivery ? { sharedDelivery: ticket.sharedDelivery } : {}),
+      ...(Array.isArray(ticket.coordination) && ticket.coordination.length > 0 ? { coordination: structuredClone(ticket.coordination) } : {}),
       ...(ticket.noWorktree === true ? { noWorktree: true } : {}),
       advice: (evaluated.advice ?? []).filter(item => item.ticketKey === ticket.key).map(item => ({ id: item.id, kind: item.kind, status: item.status, note: item.note, authorSessionId: item.authorSessionId })),
     })

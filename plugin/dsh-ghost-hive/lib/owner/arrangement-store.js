@@ -8,6 +8,9 @@ function validateDocument(document) {
   if (!document || document.version !== 1 || !Array.isArray(document.arrangements)) {
     throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '负责人安排存储损坏或版本不受支持。')
   }
+  if (document.coordinationSyncHolds !== undefined && !Array.isArray(document.coordinationSyncHolds)) {
+    throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '负责人安排存储的同步阻断记录格式无效。')
+  }
   for (const record of document.arrangements) {
     if (!record || typeof record !== 'object' || typeof record.rootKey !== 'string' || !Array.isArray(record.tickets)) {
       throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '负责人安排记录缺少原单或任务列表。')
@@ -41,7 +44,7 @@ export function openOwnerArrangementStore(filePath) {
       const record = matches.sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))[0]
       return record ? structuredClone(record) : null
     },
-    put(record, { expectedRevision = null } = {}) {
+    put(record, { expectedRevision = null, beforeCommit = null } = {}) {
       if (!record || record.schemaVersion !== OWNER_ARRANGEMENT_SCHEMA_VERSION) throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '负责人安排记录版本不受支持。')
       const byId = record.id ? document.arrangements.find(item => item.id === record.id) ?? null : null
       const byRoot = findRoot(record.rootKey)
@@ -54,8 +57,36 @@ export function openOwnerArrangementStore(filePath) {
       const saved = structuredClone(record)
       if (existing) next.arrangements = next.arrangements.map(item => item.id === existing.id ? saved : item)
       else next.arrangements.push(saved)
+      if (typeof beforeCommit === 'function') beforeCommit(structuredClone(next.arrangements))
       commit(next)
       return structuredClone(saved)
+    },
+    listCoordinationSyncHolds() {
+      return structuredClone(Array.isArray(document.coordinationSyncHolds) ? document.coordinationSyncHolds : [])
+    },
+    recordCoordinationSyncHold(hold) {
+      if (!hold || typeof hold !== 'object' || typeof hold.id !== 'string' || !hold.id) {
+        throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '同步阻断记录缺少有效标识。')
+      }
+      const next = structuredClone(document)
+      const list = Array.isArray(next.coordinationSyncHolds) ? next.coordinationSyncHolds : []
+      const idx = list.findIndex(item => item.id === hold.id)
+      if (idx >= 0) list[idx] = structuredClone(hold)
+      else list.push(structuredClone(hold))
+      next.coordinationSyncHolds = list
+      commit(next)
+      return structuredClone(hold)
+    },
+    clearCoordinationSyncHolds(predicate) {
+      const list = Array.isArray(document.coordinationSyncHolds) ? document.coordinationSyncHolds : []
+      if (list.length === 0) return 0
+      const kept = typeof predicate === 'function' ? list.filter(item => !predicate(item)) : []
+      if (kept.length === list.length) return 0
+      const next = structuredClone(document)
+      if (kept.length > 0) next.coordinationSyncHolds = kept
+      else delete next.coordinationSyncHolds
+      commit(next)
+      return list.length - kept.length
     },
     /** Explicit human-confirmed clear (/hive-clear-data): reset memory and disk atomically. */
     clearAll() {
