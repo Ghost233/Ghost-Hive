@@ -21,6 +21,9 @@ import { ensureIterationBranch, prepareIssueWorktree } from '../plugin/dsh-ghost
 import { apply } from '../plugin/dsh-ghost-hive/index.js'
 import { getHostEntry } from '../plugin/dsh-ghost-hive/lib/host-registry.js'
 import { parseIssueReference } from '../plugin/dsh-ghost-hive/lib/github-issue.js'
+import { openHiveStore } from '../plugin/dsh-ghost-hive/lib/store.js'
+import { openOwnerArrangementStore } from '../plugin/dsh-ghost-hive/lib/owner/arrangement-store.js'
+import { createOwnerArrangement } from '../plugin/dsh-ghost-hive/lib/owner/arrangement.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -1015,9 +1018,38 @@ test('resolves sha256 test command only on overlap, verifies digest, and persist
   })
   assert.equal(tracked.shellCalls.length, 0)
   assert.equal(calls2.trialMerge, 1)
-  assert.equal(merged2.reverify.rerun.length, 1)
-  assert.equal(merged2.reverify.rerun[0].command, digestRef)
-  assert.equal(merged2.reverify.rerun[0].exitCode, 0)
+  assert.equal(merged2.reverify.rerun.length, 2)
+  assert.deepEqual(
+    merged2.reverify.rerun.map(item => ({
+      command: item.command,
+      exitCode: item.exitCode,
+      kind: item.kind,
+      sourceIssueKey: item.sourceIssueKey,
+      sourceIssueKeys: item.sourceIssueKeys,
+      sourceIssueUrl: item.sourceIssueUrl ?? null,
+      relatedCandidateCommit: item.relatedCandidateCommit ?? null,
+    })),
+    [
+      {
+        command: digestRef,
+        exitCode: 0,
+        kind: 'impact-rerun',
+        sourceIssueKey: 'github.com/acme-org/service#22',
+        sourceIssueKeys: ['github.com/acme-org/service#22'],
+        sourceIssueUrl: second.intake.url ?? null,
+        relatedCandidateCommit: null,
+      },
+      {
+        command: 'node --version',
+        exitCode: 0,
+        kind: 'cross-requirement',
+        sourceIssueKey: 'github.com/acme-org/service#21',
+        sourceIssueKeys: ['github.com/acme-org/service#21'],
+        sourceIssueUrl: scene.intake.url ?? null,
+        relatedCandidateCommit: scene.candidateCommit,
+      },
+    ],
+  )
   assert.equal(merged2.reverify.reused.length, 0)
   const stored = scene.mergeStore.list().find(item => item.id === merged2.record.id)
   assert.ok(stored)
@@ -1311,7 +1343,7 @@ test('owner organization forwards resolveTestCommand for sha256 impact rerun and
   }
 })
 
-async function setupRealOwnerIntegrationEntry(t, { withNativeTestEvent = true, secretScript }) {
+async function setupRealOwnerIntegrationEntry(t, { withNativeTestEvent = true, secretScript, coordinated = true }) {
   const fixture = await initFixture()
   const stateDir = path.join(fixture.root, 'state')
   fs.mkdirSync(stateDir, { recursive: true })
@@ -1394,9 +1426,32 @@ async function setupRealOwnerIntegrationEntry(t, { withNativeTestEvent = true, s
     for (const d of disposers.reverse()) { try { d() } catch {} }
     fs.rmSync(fixture.root, { recursive: true, force: true })
   })
+  const preSpaceStore = openHiveStore(path.join(stateDir, 'spaces.json'))
+  const preSpace = preSpaceStore.createSpace({ name: 'Owner91 Real Entry' })
+  if (coordinated) {
+    const preArrangementStore = openOwnerArrangementStore(path.join(stateDir, 'owner-arrangements.json'))
+    preArrangementStore.put(createOwnerArrangement({
+      spaceId: preSpace.id,
+      repoKey,
+      rootKey: `${repoKey}#20`,
+      rootTitle: '业务汇总单',
+      ownerSessionId,
+      managerSessionId,
+      tickets: [
+        {
+          reference: 'acme-org/service#21',
+          coordination: [{ part: 'shared.js', mode: 'parallel', verified: true, reason: '双方已协调并行改动 shared.js' }],
+        },
+        {
+          reference: 'acme-org/service#22',
+          coordination: [{ part: 'shared.js', mode: 'parallel', verified: true, reason: '双方已协调并行改动 shared.js' }],
+        },
+      ],
+    }), { expectedRevision: null })
+  }
   apply(ctx, { stateDir, settleAdapters: { merge: mergeAdapterProxy }, capacityDispatchOverride: async () => ({}) })
   const host = getHostEntry('dsh-ghost-hive')
-  let space = host.store.createSpace({ name: 'Owner91 Real Entry' })
+  let space = host.store.getSpace(preSpace.id)
   host.store.bindWorkspace({
     spaceId: space.id,
     workspace: { id: 'ws-main', title: 'checkout', path: fixture.checkout },
@@ -1524,7 +1579,7 @@ async function setupRealOwnerIntegrationEntry(t, { withNativeTestEvent = true, s
     { adapter: firstAdapter.adapter, prNumber: first.prRecord.pr.number, candidateCommit: first.candidateCommit },
     { adapter: secondAdapter.adapter, prNumber: second.prRecord.pr.number, candidateCommit: second.candidateCommit },
   ])
-  return { fixture, host, registeredTools, eventsSeenSignals, ownerSessionId, iteration, firstAdapter, secondAdapter, digestRef, localGit }
+  return { fixture, host, registeredTools, eventsSeenSignals, ownerSessionId, iteration, first, firstAdapter, secondAdapter, digestRef, localGit }
 }
 
 test('real hive_organize_owner_integration resolves sha256 test command via shared resolver, forwards exec.signal, and ignores tool-arg resolvers', async t => {
@@ -1550,9 +1605,37 @@ test('real hive_organize_owner_integration resolves sha256 test command via shar
       { summary: 'acme-org/service#20', resolveTestCommand: 'echo EVIL_TOOL_ARG' },
       { agent: { id: h.ownerSessionId, session: { id: h.ownerSessionId, header: {} } }, signal: controller.signal },
     )
-    assert.deepEqual(report.integrated.map(item => item.key), ['github.com/acme-org/service#21', 'github.com/acme-org/service#22'])
+    assert.deepEqual(report.integrated.map(item => item.key), ['github.com/acme-org/service#21', 'github.com/acme-org/service#22'], JSON.stringify(report.refused, null, 2))
     assert.equal(report.refused.length, 0)
-    assert.equal(report.integrated[1].checks.rerun[0].command, h.digestRef)
+    assert.equal(report.integrated[1].checks.rerun.length, 2)
+    assert.deepEqual(
+      report.integrated[1].checks.rerun.map(item => ({
+        command: item.command,
+        exitCode: item.exitCode,
+        kind: item.kind,
+        sourceIssueKey: item.sourceIssueKey,
+        sourceIssueKeys: item.sourceIssueKeys,
+        relatedCandidateCommit: item.relatedCandidateCommit ?? null,
+      })),
+      [
+        {
+          command: h.digestRef,
+          exitCode: 0,
+          kind: 'impact-rerun',
+          sourceIssueKey: 'github.com/acme-org/service#22',
+          sourceIssueKeys: ['github.com/acme-org/service#22'],
+          relatedCandidateCommit: null,
+        },
+        {
+          command: 'node --version',
+          exitCode: 0,
+          kind: 'cross-requirement',
+          sourceIssueKey: 'github.com/acme-org/service#21',
+          sourceIssueKeys: ['github.com/acme-org/service#21'],
+          relatedCandidateCommit: h.first.candidateCommit,
+        },
+      ],
+    )
     assert.equal(h.eventsSeenSignals.some(entry => entry.sessionId === 'session-executor-22' && entry.signal === controller.signal), true)
     const serialized = JSON.stringify({ report, merges: h.host.mergeStore.list() })
     assert.equal(serialized.includes(h.digestRef), true)
@@ -1580,5 +1663,28 @@ test('real hive_organize_owner_integration resolves sha256 test command via shar
     assert.equal(h.secondAdapter.calls.trialMerge, 0)
     assert.equal(h.secondAdapter.calls.merge, 0)
     assert.equal(JSON.stringify(report).includes('SECRET_OWNER91_ENTRY'), false)
+  }
+
+  // Negative: uncoordinated overlap on shared.js MUST refuse both candidates before trial/merge.
+  {
+    const h = await setupRealOwnerIntegrationEntry(t, { withNativeTestEvent: true, secretScript, coordinated: false })
+    const tool = h.registeredTools.get('hive_organize_owner_integration')
+    const controller = new AbortController()
+    const { report } = await tool.execute(
+      { summary: 'acme-org/service#20' },
+      { agent: { id: h.ownerSessionId, session: { id: h.ownerSessionId, header: {} } }, signal: controller.signal },
+    )
+    assert.deepEqual(report.integrated, [])
+    assert.deepEqual(
+      report.refused.map(item => ({ key: item.key, code: item.code, merged: item.merged })),
+      [
+        { key: 'github.com/acme-org/service#21', code: 'SHARED_PART_OVERLAP_PAUSED', merged: false },
+        { key: 'github.com/acme-org/service#22', code: 'SHARED_PART_OVERLAP_PAUSED', merged: false },
+      ],
+    )
+    assert.equal(h.firstAdapter.calls.trialMerge, 0)
+    assert.equal(h.firstAdapter.calls.merge, 0)
+    assert.equal(h.secondAdapter.calls.trialMerge, 0)
+    assert.equal(h.secondAdapter.calls.merge, 0)
   }
 })
