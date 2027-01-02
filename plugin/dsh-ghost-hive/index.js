@@ -5169,7 +5169,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return executeOwnerQueryRepoIssues({
         listSpaces: opts => store.listSpaces(opts),
         workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
-        intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore,
+        intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore, reviewStore,
         exec: execFileAsync, agent: exec.agent,
         reference: args?.reference ?? null,
         repository: args?.repository ?? null,
