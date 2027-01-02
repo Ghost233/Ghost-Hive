@@ -13,6 +13,7 @@ import { isNoWorktreeMode, releaseIssueWorktreeWriter } from '../worktree.js'
 import { hasReliablePlanBaseline, planSyncWorkKey } from '../work-record/plan.js'
 import { evaluateExecutionQuiescence } from './convert.js'
 import {
+  COMMIT_SHA_RE,
   ArrangementError,
   createOwnerArrangement,
   updateOwnerArrangement,
@@ -312,6 +313,13 @@ async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, e
     const gitRun = typeof exec === 'function' ? exec : defaultGitExec
     const requestedCommit = typeof handoff.handoffCommit === 'string' && handoff.handoffCommit ? handoff.handoffCommit : null
     if (requestedCommit) {
+      if (!COMMIT_SHA_RE.test(requestedCommit)) {
+        throw new ArrangementError(
+          'SHARED_PART_HANDOFF_COMMIT_UNVERIFIED',
+          `声明的交接提交必须是完整 40–64 位小写十六进制 SHA：${requestedCommit}`,
+          { part: handoff.part, fromWriter: handoff.fromWriter, toWriter: handoff.toWriter, handoffCommit: requestedCommit },
+        )
+      }
       const wtPath = oldWt?.path ?? oldExecution?.worktreePath ?? null
       if (!wtPath) {
         throw new ArrangementError(
@@ -321,6 +329,7 @@ async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, e
         )
       }
       try {
+        await gitRun('git', ['-C', wtPath, 'cat-file', '-e', `${requestedCommit}^{commit}`], { encoding: 'utf8', timeout: 15_000 })
         await gitRun('git', ['-C', wtPath, 'merge-base', '--is-ancestor', requestedCommit, 'HEAD'], { encoding: 'utf8', timeout: 15_000 })
       } catch {
         throw new ArrangementError(
@@ -330,7 +339,8 @@ async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, e
         )
       }
     }
-    const verifiedCommit = requestedCommit ?? wtSummary.head ?? null
+    const verifiedHead = typeof wtSummary.head === 'string' && COMMIT_SHA_RE.test(wtSummary.head) ? wtSummary.head : null
+    const verifiedCommit = requestedCommit ?? verifiedHead
     verified.push({
       part: handoff.part,
       fromWriter: handoff.fromWriter,
@@ -423,7 +433,26 @@ function findPlanRecordForIssue(workRecordStore, spaceId, issueKey) {
   return candidates.sort((a, b) => ((b.spaceId === spaceId ? 1 : 0) - (a.spaceId === spaceId ? 1 : 0)) || String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))[0]
 }
 
-function buildCoordinationStep(entry, targetKey, existingStep = null) {
+function verifiedCommitKeysFromDecisions(decisions = [], verifiedHandoffs = []) {
+  const verified = new Set()
+  const add = handoff => {
+    if (!handoff || handoff.settled !== true) return
+    const part = normalizeSharedPartKey(handoff.part)
+    if (!part) return
+    const commit = COMMIT_SHA_RE.test(handoff.handoffCommit ?? '')
+      ? handoff.handoffCommit
+      : (COMMIT_SHA_RE.test(handoff.head ?? '') ? handoff.head : null)
+    if (commit) verified.add(`${part}::${commit}`)
+  }
+  for (const decision of Array.isArray(decisions) ? decisions : []) {
+    if (decision?.type !== 'shared-part-handoff' || !Array.isArray(decision.handoffs)) continue
+    for (const handoff of decision.handoffs) add(handoff)
+  }
+  for (const handoff of Array.isArray(verifiedHandoffs) ? verifiedHandoffs : []) add(handoff)
+  return verified
+}
+
+function buildCoordinationStep(entry, targetKey, existingStep = null, { verifiedCommits = null } = {}) {
   const part = normalizeSharedPartKey(entry.part)
   const stepId = coordinationPlanStepId(part)
   const modeLabel = MODE_LABELS[entry.mode] ?? entry.mode
@@ -435,7 +464,9 @@ function buildCoordinationStep(entry, targetKey, existingStep = null) {
   const doNotText = entry.doNotModify?.length ? ` · 暂不改：${entry.doNotModify.join(', ')}` : ''
   const resumeText = entry.resumeWhen ? ` · 何时接续：${entry.resumeWhen}` : ''
   const contractText = entry.contract ? ` · 接口约定：${entry.contract}` : ''
-  const handoffText = entry.handoffCommit ? ` · 基线提交：${entry.handoffCommit}` : ''
+  const rawCommit = typeof entry.handoffCommit === 'string' && COMMIT_SHA_RE.test(entry.handoffCommit) ? entry.handoffCommit : null
+  const verifiedCommit = rawCommit && verifiedCommits instanceof Set && verifiedCommits.has(`${part}::${rawCommit}`) ? rawCommit : null
+  const handoffText = verifiedCommit ? ` · 基线提交：${verifiedCommit.slice(0, 12)}` : ''
   const nextStepText = entry.independentWork ? ` · 下一步：${entry.independentWork}` : ''
 
   if (isWriter) {
@@ -468,7 +499,7 @@ function buildCoordinationStep(entry, targetKey, existingStep = null) {
   }
 }
 
-function buildCoordinationPlanUpdate({ targetKey, ticketTitle, spaceId, workRecordStore, entries, removedEntries = [], isChange = false, changeReason = null }) {
+function buildCoordinationPlanUpdate({ targetKey, ticketTitle, spaceId, workRecordStore, entries, removedEntries = [], isChange = false, changeReason = null, verifiedCommits = null }) {
   const existingRecord = findPlanRecordForIssue(workRecordStore, spaceId, targetKey)
   const hasBaseline = existingRecord ? hasReliablePlanBaseline(existingRecord) : false
   const basePlan = hasBaseline ? existingRecord.baseline.plan : null
@@ -496,7 +527,7 @@ function buildCoordinationPlanUpdate({ targetKey, ticketTitle, spaceId, workReco
   }
   for (const entry of entries) {
     const stepId = coordinationPlanStepId(entry.part)
-    const built = buildCoordinationStep(entry, targetKey, byId.get(stepId) ?? null)
+    const built = buildCoordinationStep(entry, targetKey, byId.get(stepId) ?? null, { verifiedCommits })
     const idx = nextSteps.findIndex(step => step.id === stepId)
     if (idx >= 0) nextSteps[idx] = built
     else nextSteps.push(built)
@@ -559,7 +590,7 @@ function collectChangedPlanSyncItems({ beforeArrangement, afterArrangement, othe
   const items = []
   const seenKeys = new Set()
 
-  const pushIfChanged = (ticket, beforeTicket, isHandoffAffected = false) => {
+  const pushIfChanged = (ticket, beforeTicket, isHandoffAffected = false, verifiedCommits = null) => {
     const entries = isActiveCoordinatedTicket(ticket) && Array.isArray(ticket?.coordination) ? ticket.coordination : []
     const beforeEntries = Array.isArray(beforeTicket?.coordination) ? beforeTicket.coordination : []
     if (entries.length === 0 && beforeEntries.length === 0) return
@@ -580,16 +611,19 @@ function collectChangedPlanSyncItems({ beforeArrangement, afterArrangement, othe
       isWriter,
       isChange: isHandoffAffected || hadPrior || verifiedHandoffs.length > 0 || verifiedReleases.length > 0,
       changeReason: note || entries.find(e => e.reason)?.reason || (removedEntries.length > 0 ? '负责人撤销或清空共享部分分工' : (isHandoffAffected ? '共享部分修改权交接' : null)),
+      verifiedCommits,
     })
   }
 
+  const afterVerifiedCommits = verifiedCommitKeysFromDecisions(afterArrangement?.decisions, verifiedHandoffs)
   for (const ticket of afterArrangement?.tickets ?? []) {
     if (ticket.key === afterArrangement.rootKey) continue
-    pushIfChanged(ticket, beforeByKey.get(ticket.key) ?? null, false)
+    pushIfChanged(ticket, beforeByKey.get(ticket.key) ?? null, false, afterVerifiedCommits)
   }
   for (const other of otherUpdates) {
+    const otherVerifiedCommits = verifiedCommitKeysFromDecisions(other.next?.decisions, verifiedHandoffs)
     for (const ticket of other.updatedTickets) {
-      pushIfChanged(ticket, other.beforeByKey.get(ticket.key) ?? null, true)
+      pushIfChanged(ticket, other.beforeByKey.get(ticket.key) ?? null, true, otherVerifiedCommits)
     }
   }
 
@@ -653,6 +687,7 @@ async function syncAffectedCoordinationPlans({ syncItems, spaceId, workRecordSto
       removedEntries: item.removedEntries ?? [],
       isChange: item.isChange,
       changeReason: item.changeReason,
+      verifiedCommits: item.verifiedCommits ?? null,
     })
     if (!payload) continue
     let result

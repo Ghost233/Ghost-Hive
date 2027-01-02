@@ -29,6 +29,7 @@ import {
 } from '../../plugin/dsh-ghost-hive/lib/owner/arrangement-service.js'
 import { executeSyncIssuePlan } from '../../plugin/dsh-ghost-hive/lib/work-record/index.js'
 import { prepareIssuePlan } from '../../plugin/dsh-ghost-hive/lib/work-record/plan.js'
+import { sanitizeRecordText, sanitizeReadbackBody } from '../../plugin/dsh-ghost-hive/lib/work-record/sanitize.js'
 import { dispatchIssueExecution } from '../../plugin/dsh-ghost-hive/lib/execution.js'
 import { mergeExecutionPr, IntegrationMergeError } from '../../plugin/dsh-ghost-hive/lib/integration-merge.js'
 import { organizeOwnerIntegration } from '../../plugin/dsh-ghost-hive/lib/integration/owner-organizer.js'
@@ -1302,23 +1303,530 @@ test('real executeSyncIssuePlan persists handoffCommit and contract on single is
   assert.equal(saved102Coord.handoffCommit, commit101, 'receiver coordination must retain full verified handoff SHA even when omitted manually')
   const comments101 = gh.issues.get(`${fx.repo.repoKey}#101`)?.comments ?? []
   const planComments101 = comments101.filter(c => c.body.includes('ghost-hive-issue-plan v1'))
+  const shortSha = commit101.slice(0, 12)
   assert.equal(planComments101.length, 1, 'should maintain single plan comment on #101')
-  assert.ok(planComments101[0].body.includes(commit101), 'plan comment on #101 must contain full SHA')
+  assert.ok(planComments101[0].body.includes(shortSha), 'plan comment on #101 must show verified short SHA')
+  assert.ok(!planComments101[0].body.includes(commit101), 'plan comment on #101 must not bypass redaction with full SHA')
   const comments102 = gh.issues.get(`${fx.repo.repoKey}#102`)?.comments ?? []
   const planComments102 = comments102.filter(c => c.body.includes('ghost-hive-issue-plan v1'))
   assert.equal(planComments102.length, 1, 'should maintain single plan comment on #102')
-  assert.ok(planComments102[0].body.includes(commit101), 'plan comment on #102 must contain full SHA (not truncated 12 chars)')
-  assert.ok(!planComments101[0].body.includes('[redacted-hex]'), 'baseline SHA must not be redacted on #101')
-  assert.ok(!planComments102[0].body.includes('[redacted-hex]'), 'baseline SHA must not be redacted on #102')
+  assert.ok(planComments102[0].body.includes(shortSha), 'plan comment on #102 must show verified short SHA')
+  assert.ok(!planComments102[0].body.includes(commit101), 'plan comment on #102 must not bypass redaction with full SHA')
+  assert.ok(!planComments101[0].body.includes('[redacted-hex]'), 'short SHA must not be redacted on #101')
+  assert.ok(!planComments102[0].body.includes('[redacted-hex]'), 'short SHA must not be redacted on #102')
   assert.match(planComments102[0].body, /createSession\(id\)/)
-  // Unlabeled 40-char hex blobs must remain redacted by prepareIssuePlan.
+  // Both unlabeled and labeled 40-char hex blobs in free text must be redacted (no label exemption).
   const unlabeledHex = 'a'.repeat(40)
+  const labeledSecretHex = 'b'.repeat(40)
   const scrubbedPlan = prepareIssuePlan(parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#102`), {
     goal: 'test',
-    steps: [{ id: 's1', title: `check ${unlabeledHex}`, status: 'pending' }],
+    steps: [
+      { id: 's1', title: `check ${unlabeledHex}`, status: 'pending' },
+      { id: 's2', title: `基线提交：${labeledSecretHex}`, status: 'pending' },
+    ],
   })
   assert.ok(!scrubbedPlan.markdown.includes(unlabeledHex), 'unlabeled 40-hex secret must stay redacted')
+  assert.ok(!scrubbedPlan.markdown.includes(labeledSecretHex), 'labeled 40-hex text must also be redacted')
   assert.ok(scrubbedPlan.markdown.includes('[redacted-hex]'))
+  assert.equal(sanitizeRecordText(`基线提交：${labeledSecretHex}`).text, '基线提交：[redacted-hex]')
+  assert.equal(sanitizeReadbackBody(`基线提交：${labeledSecretHex}`).text, '基线提交：[redacted-hex]')
+})
+
+test('H1: unverified self-filled handoffCommit cannot masquerade as handoff evidence', async t => {
+  const fx = createUserModuleFixture(t)
+  const fakeSha = 'deadbeef'.repeat(5)
+  const gh = makeGitHub({ viewer: 'fixture-bot' })
+  gh.addRepo(`${fx.repo.owner}/${fx.repo.repo}`)
+  gh.addIssue(parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#101`), { title: 'login', body: 'login' })
+  gh.addIssue(parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#102`), { title: 'reset password', body: 'reset' })
+  const syncIssuePlan = async input => executeSyncIssuePlan({
+    reference: input.reference,
+    action: input.action,
+    expectedCommentDigest: input.expectedCommentDigest,
+    basePlan: input.basePlan,
+    plan: input.plan,
+    record: input.record,
+    agent: input.agent,
+    listSpaces: () => [fx.space],
+    workspaceRegistry: fx.workspaceRegistry,
+    workRecordStore: fx.workRecordStore,
+    intakeStore: fx.intakeStore,
+    exec: gh.exec,
+  })
+  fx.takeoverMainPlan({
+    mainNumber: 100,
+    mainTitle: 'login root',
+    children: [
+      { number: 101, title: 'login' },
+      { number: 102, title: 'reset password' },
+    ],
+  })
+  const wt101 = fx.createTicketWorktree({
+    number: 101,
+    branch: 'hive/101-h1',
+    commitFiles: { 'src/auth/session.js': 'export const ok = true\n' },
+  })
+  const exec101 = fx.registerRunningExecution({
+    number: 101,
+    sessionId: 'session-h1-101',
+    worktreePath: wt101.wtPath,
+    branch: 'hive/101-h1',
+    worktreeId: wt101.wtRecord.record.id,
+    status: 'settled',
+  })
+  fx.executionStore.update(exec101.id, next => {
+    next.status = 'settled'
+    next.deliveries = [{ id: 'd-h1-101', sessionId: 'session-h1-101', requestedAt: '2027-01-02T01:00:00.000Z', acceptedAt: '2027-01-02T01:00:01.000Z', userSeq: 1, turn: 1, endSeq: 2, endKind: 'completed', endError: null, status: 'observed', error: null }]
+  })
+  if (fx.executionStore.getById(exec101.id)?.seats?.at(-1)?.status === 'held') {
+    fx.executionStore.releaseSeat(exec101.id, { reason: 'settled' })
+  }
+
+  // 1) Self-filled handoffCommit without handoffFrom transition -> rejected
+  await assert.rejects(
+    () => executeOwnerArrange({
+      listSpaces: () => [fx.space],
+      workspaceRegistry: fx.workspaceRegistry,
+      intakeStore: fx.intakeStore,
+      executionStore: fx.executionStore,
+      arrangementStore: fx.arrangementStore,
+      worktreeStore: fx.worktreeStore,
+      workRecordStore: fx.workRecordStore,
+      syncIssuePlan,
+      exec: execFileAsync,
+      agent: fx.ownerAgent(),
+      reference: `${fx.repo.owner}/${fx.repo.repo}#100`,
+      tickets: [{
+        reference: `${fx.repo.owner}/${fx.repo.repo}#101`,
+        coordination: [{ part: 'src/auth/session.js', mode: 'single-writer', writer: `${fx.repo.owner}/${fx.repo.repo}#101`, handoffCommit: fakeSha }],
+      }],
+    }),
+    err => err?.code === 'SHARED_PART_HANDOFF_COMMIT_UNVERIFIED',
+  )
+
+  // 2) Self-filled handoffCommit on non-single-writer mode -> rejected
+  await assert.rejects(
+    () => executeOwnerArrange({
+      listSpaces: () => [fx.space],
+      workspaceRegistry: fx.workspaceRegistry,
+      intakeStore: fx.intakeStore,
+      executionStore: fx.executionStore,
+      arrangementStore: fx.arrangementStore,
+      worktreeStore: fx.worktreeStore,
+      workRecordStore: fx.workRecordStore,
+      syncIssuePlan,
+      exec: execFileAsync,
+      agent: fx.ownerAgent(),
+      reference: `${fx.repo.owner}/${fx.repo.repo}#100`,
+      tickets: [{
+        reference: `${fx.repo.owner}/${fx.repo.repo}#101`,
+        coordination: [{ part: 'src/auth/session.js', mode: 'contract-parallel', contract: 'fn()', handoffCommit: fakeSha }],
+      }],
+    }),
+    err => err?.code === 'SHARED_PART_HANDOFF_COMMIT_UNVERIFIED',
+  )
+
+  // Seed legitimate #101 ownership
+  await executeOwnerArrange({
+    listSpaces: () => [fx.space],
+    workspaceRegistry: fx.workspaceRegistry,
+    intakeStore: fx.intakeStore,
+    executionStore: fx.executionStore,
+    arrangementStore: fx.arrangementStore,
+    worktreeStore: fx.worktreeStore,
+    workRecordStore: fx.workRecordStore,
+    syncIssuePlan,
+    exec: execFileAsync,
+    agent: fx.ownerAgent(),
+    reference: `${fx.repo.owner}/${fx.repo.repo}#100`,
+    tickets: [{
+      reference: `${fx.repo.owner}/${fx.repo.repo}#101`,
+      coordination: [{ part: 'src/auth/session.js', mode: 'single-writer', writer: `${fx.repo.owner}/${fx.repo.repo}#101` }],
+    }],
+  })
+
+  // 3) Spoofed handoffCommit placed on former writer while receiver only supplies handoffFrom -> rejected
+  await assert.rejects(
+    () => executeOwnerArrange({
+      listSpaces: () => [fx.space],
+      workspaceRegistry: fx.workspaceRegistry,
+      intakeStore: fx.intakeStore,
+      executionStore: fx.executionStore,
+      arrangementStore: fx.arrangementStore,
+      worktreeStore: fx.worktreeStore,
+      workRecordStore: fx.workRecordStore,
+      syncIssuePlan,
+      exec: execFileAsync,
+      agent: fx.ownerAgent(),
+      reference: `${fx.repo.owner}/${fx.repo.repo}#100`,
+      tickets: [
+        {
+          reference: `${fx.repo.owner}/${fx.repo.repo}#101`,
+          coordination: [{ part: 'src/auth/session.js', mode: 'single-writer', writer: `${fx.repo.owner}/${fx.repo.repo}#102`, handoffCommit: fakeSha }],
+        },
+        {
+          reference: `${fx.repo.owner}/${fx.repo.repo}#102`,
+          coordination: [{ part: 'src/auth/session.js', mode: 'single-writer', writer: `${fx.repo.owner}/${fx.repo.repo}#102`, handoffFrom: `${fx.repo.owner}/${fx.repo.repo}#101` }],
+        },
+      ],
+    }),
+    err => err?.code === 'SHARED_PART_HANDOFF_COMMIT_UNVERIFIED',
+  )
+
+  // 4) Unverified entry.handoffCommit stored directly without settled decision cannot become a requirement
+  const tamperedArr = {
+    repoKey: fx.repo.repoKey,
+    rootKey: `${fx.repo.repoKey}#100`,
+    tickets: [{
+      key: `${fx.repo.repoKey}#102`,
+      coordination: [{ part: 'src/auth/session.js', mode: 'single-writer', writer: `${fx.repo.repoKey}#102`, handoffCommit: fakeSha }],
+    }],
+    decisions: [],
+  }
+  assert.deepEqual(
+    requiredHandoffCommitsForTicket({
+      ticketKey: `${fx.repo.repoKey}#102`,
+      allArrangements: [tamperedArr],
+      repoKey: fx.repo.repoKey,
+    }),
+    [],
+  )
+  const check = await verifyHandoffBaseline({
+    ticketKey: `${fx.repo.repoKey}#102`,
+    allArrangements: [tamperedArr],
+    worktreePath: wt101.wtPath,
+    repoKey: fx.repo.repoKey,
+    exec: execFileAsync,
+  })
+  assert.equal(check.ok, true)
+  assert.equal(check.checked.length, 0)
+})
+
+test('H4: dispatchIssueExecution resolves repo aliases via resolveMatchSets during handoff baseline verification', async t => {
+  const fx = createUserModuleFixture(t)
+  const wt101 = fx.createTicketWorktree({
+    number: 101,
+    branch: 'hive/101-alias-login',
+    commitFiles: { 'src/auth/session.js': 'export const aliasHandoff = 1\n' },
+  })
+  const commit101 = (await gitAsync(wt101.wtPath, ['rev-parse', 'HEAD'])).stdout.trim()
+  const wt102 = fx.createTicketWorktree({
+    number: 102,
+    branch: 'hive/102-alias-reset',
+    commitFiles: { 'src/auth/reset.js': 'export const reset = 1\n' },
+  })
+  fx.takeoverMainPlan({
+    mainNumber: 100,
+    mainTitle: 'alias root',
+    children: [
+      { number: 101, title: 'login' },
+      { number: 102, title: 'reset' },
+    ],
+  })
+  // Record verified handoff decision under an ALIAS repoKey that shares the same workspacePath!
+  const aliasRepoKey = `github.com/alias-org/${fx.repo.repo}`
+  const aliasSpace = {
+    id: 'space-alias-h4',
+    name: 'Alias Space',
+    status: 'active',
+    multiRepoMode: false,
+    repo: {
+      workspaceId: 'ws-alias-h4',
+      workspacePath: fx.repoPath,
+      remote: { host: 'github.com', owner: 'alias-org', repo: fx.repo.repo },
+    },
+  }
+  fx.arrangementStore.put({
+    schemaVersion: 1,
+    id: 'arr-alias-100',
+    spaceId: aliasSpace.id,
+    repoKey: aliasRepoKey,
+    rootKey: `${aliasRepoKey}#100`,
+    revision: 1,
+    updatedAt: '2027-01-02T08:00:00.000Z',
+    tickets: [{
+      key: `${aliasRepoKey}#102`,
+      coordination: [{
+        part: 'src/auth/session.js',
+        mode: 'single-writer',
+        writer: `${aliasRepoKey}#102`,
+        handoffFrom: `${aliasRepoKey}#101`,
+        handoffCommit: commit101,
+      }],
+    }],
+    decisions: [{
+      id: 'dec-alias-1',
+      type: 'shared-part-handoff',
+      at: '2027-01-02T08:00:00.000Z',
+      handoffs: [{
+        part: 'src/auth/session.js',
+        fromWriter: `${aliasRepoKey}#101`,
+        toWriter: `${aliasRepoKey}#102`,
+        handoffCommit: commit101,
+        head: commit101,
+        settled: true,
+        verifiedAt: '2027-01-02T08:00:00.000Z',
+      }],
+    }],
+  }, { expectedRevision: null })
+
+  const intake102 = fx.intakeStore.getTakeover(parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#102`))
+  const ws102 = { id: 'ws-wt-h4-102', path: wt102.wtPath, title: 'wt-h4-102', sessionIds: ['session-h4-102'] }
+  const dispatchRegistry = {
+    get: id => (id === ws102.id ? ws102 : fx.workspaceRegistry.get(id)),
+    list: () => [fx.workspace, ws102],
+    create: async opts => { ws102.path = opts.path; return ws102 },
+    addSession: async () => ws102,
+  }
+  let promptCalled = false
+  await assert.rejects(
+    () => dispatchIssueExecution({
+      space: fx.space,
+      intake: intake102,
+      slot: { status: 'granted', slotId: 'slot-h4-102', spaceId: fx.space.id, issueKey: `${fx.repo.repoKey}#102` },
+      intakeStore: fx.intakeStore,
+      worktreeStore: fx.worktreeStore,
+      executionStore: fx.executionStore,
+      arrangementStore: fx.arrangementStore,
+      workRecordStore: fx.workRecordStore,
+      listSpaces: () => [fx.space, aliasSpace],
+      workspaceRegistry: dispatchRegistry,
+      sessionController: {
+        create: async () => ({ sessionId: 'session-h4-102', header: { id: 'session-h4-102', cwd: wt102.wtPath } }),
+        createSession: async () => ({ sessionId: 'session-h4-102' }),
+        prompt: async () => { promptCalled = true; return { ok: true } },
+        readEvents: async () => [],
+      },
+      agents: { get: () => ({ status: 'idle', session: { id: 'session-h4-102', header: { id: 'session-h4-102', cwd: wt102.wtPath } } }) },
+      originalSessionId: null,
+      deliveryId: 'd-h4-102-check',
+      instruction: 'continue reset password',
+      prepareWorktree: async () => ({ record: wt102.wtRecord.record, reused: true }),
+    }),
+    err => err?.code === 'HANDOFF_BASELINE_MISSING_COMMIT' && err.message.includes(commit101),
+  )
+  assert.equal(promptCalled, false, 'dispatch under primary repoKey must block when alias handoff commit is missing')
+})
+
+test('M3: assessSharedPartCoordination handles bidirectional directory/file containment without matching similar directories', () => {
+  const repoKey = 'github.com/acme/user-app'
+  const peerFile = {
+    issueKey: `${repoKey}#101`,
+    scope: { declared: ['src/auth/session.js'] },
+    changes: { uncommitted: [], committedFiles: [], candidateFiles: [] },
+    ownership: { kind: 'child', parentKey: `${repoKey}#100` },
+    verification: { needsVerification: false },
+  }
+  const peerDir = {
+    issueKey: `${repoKey}#101`,
+    scope: { declared: ['src/auth'] },
+    changes: { uncommitted: [], committedFiles: [], candidateFiles: [] },
+    ownership: { kind: 'child', parentKey: `${repoKey}#100` },
+    verification: { needsVerification: false },
+  }
+  const peerDirSlash = {
+    ...peerDir,
+    scope: { declared: ['src/auth/'] },
+  }
+  const peerSimilar = {
+    issueKey: `${repoKey}#101`,
+    scope: { declared: ['src/auth2/session.js', 'src/auth-helper.js'] },
+    changes: { uncommitted: [], committedFiles: [], candidateFiles: [] },
+    ownership: { kind: 'child', parentKey: `${repoKey}#100` },
+    verification: { needsVerification: false },
+  }
+
+  // target file inside peer dir (with and without trailing slash)
+  const r1 = assessSharedPartCoordination({
+    targetTickets: [{ key: `${repoKey}#201`, coordination: [{ part: 'src/auth/session.js', mode: 'parallel', verified: true }] }],
+    activeIssues: [peerDir],
+    repoKey,
+  })
+  assert.equal(r1.items.length, 1)
+  assert.equal(r1.items[0].status, 'coordinated')
+  assert.deepEqual(r1.items[0].overlappingParts, ['src/auth/session.js'])
+
+  const r1Slash = assessSharedPartCoordination({
+    targetTickets: [{ key: `${repoKey}#201`, coordination: [{ part: 'src/auth/session.js', mode: 'parallel', verified: true }] }],
+    activeIssues: [peerDirSlash],
+    repoKey,
+  })
+  assert.equal(r1Slash.items.length, 1)
+  assert.equal(r1Slash.items[0].status, 'coordinated')
+
+  // target dir containing peer file (uncovered vs covered by dir coordination vs covered by sibling file only)
+  const r2Uncovered = assessSharedPartCoordination({
+    targetTickets: [{ key: `${repoKey}#201`, coordination: [{ part: 'src/auth', mode: 'parallel', verified: false }] }],
+    activeIssues: [peerFile],
+    repoKey,
+  })
+  assert.equal(r2Uncovered.items.length, 1)
+  assert.equal(r2Uncovered.items[0].status, 'needs-verification')
+  assert.deepEqual(r2Uncovered.items[0].overlappingParts, ['src/auth/session.js'])
+
+  const r2CoveredByDir = assessSharedPartCoordination({
+    targetTickets: [{ key: `${repoKey}#201`, coordination: [{ part: 'src/auth', mode: 'single-writer', writer: `${repoKey}#201`, verified: true }] }],
+    activeIssues: [peerFile],
+    repoKey,
+  })
+  assert.equal(r2CoveredByDir.items.length, 1)
+  assert.equal(r2CoveredByDir.items[0].status, 'coordinated')
+  assert.deepEqual(r2CoveredByDir.items[0].uncoveredParts, [])
+
+  const target201Dir = {
+    issueKey: `${repoKey}#201`,
+    scope: { declared: ['src/auth'] },
+    changes: { uncommitted: [], committedFiles: [], candidateFiles: [] },
+    ownership: { kind: 'child', parentKey: `${repoKey}#200` },
+    verification: { needsVerification: false },
+  }
+  const r2SiblingOnly = assessSharedPartCoordination({
+    targetTickets: [{ key: `${repoKey}#201`, coordination: [{ part: 'src/auth/other.js', mode: 'parallel', verified: true }] }],
+    activeIssues: [peerFile, target201Dir],
+    repoKey,
+  })
+  assert.equal(r2SiblingOnly.items.length, 1)
+  assert.equal(r2SiblingOnly.items[0].status, 'needs-verification')
+
+  // Similar directories must NOT trigger overlap
+  const r3Similar = assessSharedPartCoordination({
+    targetTickets: [{ key: `${repoKey}#201`, coordination: [{ part: 'src/auth', mode: 'parallel', verified: true }] }],
+    activeIssues: [peerSimilar],
+    repoKey,
+  })
+  assert.equal(r3Similar.items.length, 0, 'src/auth must not match src/auth2/session.js or src/auth-helper.js')
+})
+
+test('M4: releasing a handoff clears old commit requirement without affecting other parts or tickets (including cross-root)', async () => {
+  const repoKey = 'github.com/acme/user-app'
+  const commitA = '1'.repeat(40)
+  const commitB = '2'.repeat(40)
+  const commitC = '3'.repeat(40)
+  const t1 = '2027-01-02T08:00:00.000Z'
+  const t2 = '2027-01-02T08:00:00.000Z' // frozen clock edge case!
+  const t3 = '2027-01-02T08:05:00.000Z'
+
+  const root100 = {
+    repoKey,
+    rootKey: `${repoKey}#100`,
+    revision: 2,
+    tickets: [
+      { key: `${repoKey}#101`, coordination: [] },
+      { key: `${repoKey}#103`, coordination: [{ part: 'src/billing/ledger.js', mode: 'single-writer', writer: `${repoKey}#103`, handoffCommit: commitC }] },
+    ],
+    decisions: [
+      {
+        id: 'd-cross-handoff-a',
+        type: 'shared-part-handoff',
+        at: t1,
+        handoffs: [{
+          part: 'src/auth/session.js',
+          fromWriter: `${repoKey}#101`,
+          toWriter: `${repoKey}#102`,
+          handoffCommit: commitA,
+          head: commitA,
+          settled: true,
+          verifiedAt: t1,
+        }],
+      },
+      {
+        id: 'd-other-ticket-c',
+        type: 'shared-part-handoff',
+        at: t1,
+        handoffs: [{
+          part: 'src/billing/ledger.js',
+          fromWriter: `${repoKey}#104`,
+          toWriter: `${repoKey}#103`,
+          handoffCommit: commitC,
+          head: commitC,
+          settled: true,
+          verifiedAt: t1,
+        }],
+      },
+    ],
+  }
+  const root200 = {
+    repoKey,
+    rootKey: `${repoKey}#200`,
+    revision: 3,
+    tickets: [
+      { key: `${repoKey}#102`, coordination: [{ part: 'src/auth/token.js', mode: 'single-writer', writer: `${repoKey}#102`, handoffCommit: commitB }] },
+    ],
+    decisions: [
+      {
+        id: 'd-handoff-a',
+        type: 'shared-part-handoff',
+        at: t1,
+        handoffs: [{
+          part: 'src/auth/session.js',
+          fromWriter: `${repoKey}#101`,
+          toWriter: `${repoKey}#102`,
+          handoffCommit: commitA,
+          head: commitA,
+          settled: true,
+          verifiedAt: t1,
+        }],
+      },
+      {
+        id: 'd-handoff-b',
+        type: 'shared-part-handoff',
+        at: t1,
+        handoffs: [{
+          part: 'src/auth/token.js',
+          fromWriter: `${repoKey}#101`,
+          toWriter: `${repoKey}#102`,
+          handoffCommit: commitB,
+          head: commitB,
+          settled: true,
+          verifiedAt: t1,
+        }],
+      },
+      {
+        id: 'd-release-a',
+        type: 'shared-part-release',
+        at: t2,
+        releases: [{
+          part: 'src/auth/session.js',
+          fromWriter: `${repoKey}#102`,
+          settled: true,
+          verifiedAt: t2,
+        }],
+      },
+    ],
+  }
+
+  // #102 released session.js (even with frozen clock and cross-root copy in root100) -> only token.js@commitB remains
+  const req102 = requiredHandoffCommitsForTicket({ ticketKey: `${repoKey}#102`, allArrangements: [root100, root200], repoKey })
+  assert.deepEqual(req102.map(r => r.commit), [commitB])
+
+  // #103 is completely unaffected -> still requires commitC
+  const req103 = requiredHandoffCommitsForTicket({ ticketKey: `${repoKey}#103`, allArrangements: [root100, root200], repoKey })
+  assert.deepEqual(req103.map(r => r.commit), [commitC])
+
+  // Re-handoff AFTER release requires only the new commit
+  const commitD = '4'.repeat(40)
+  const root200Rehandoff = {
+    ...root200,
+    decisions: [
+      ...root200.decisions,
+      {
+        id: 'd-rehandoff-a',
+        type: 'shared-part-handoff',
+        at: t3,
+        handoffs: [{
+          part: 'src/auth/session.js',
+          fromWriter: `${repoKey}#104`,
+          toWriter: `${repoKey}#102`,
+          handoffCommit: commitD,
+          head: commitD,
+          settled: true,
+          verifiedAt: t3,
+        }],
+      },
+    ],
+  }
+  const req102After = requiredHandoffCommitsForTicket({ ticketKey: `${repoKey}#102`, allArrangements: [root100, root200Rehandoff], repoKey })
+  assert.deepEqual(req102After.map(r => r.commit).sort(), [commitB, commitD])
 })
 
 test('production library contains no hardcoded login/reset/email business logic', async () => {

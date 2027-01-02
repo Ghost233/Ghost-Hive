@@ -7,7 +7,7 @@ import { isSummaryIntake } from './convert.js'
 import { isNoWorktreeMode, SHARED_DELIVERY_ALLOWED_KEYS, SHARED_DELIVERY_KEY_RE } from '../worktree.js'
 import { canonicalRepoKey, extractPlanSummary } from './repo-issues.js'
 
-const COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/
+export const COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/
 
 export const OWNER_ARRANGEMENT_SCHEMA_VERSION = 1
 export const DEFAULT_REWORK_BACKLOG_THRESHOLD = 2
@@ -368,6 +368,44 @@ export function validateRepoCoordination({ candidateArrangement, allArrangements
     }
   }
 
+  const decisionEvents = collectRepoDecisionEvents(listAll, allowed)
+  const verifiedHistory = new Set(decisionEvents.filter(e => e.type === 'handoff').map(e => `${e.part}::${e.commit}`))
+  const currentHandoffCommits = new Set(
+    handoffs
+      .filter(h => COMMIT_SHA_RE.test(h.handoffCommit ?? ''))
+      .map(h => `${normalizeSharedPartKey(h.part)}::${h.handoffCommit}`),
+  )
+  const priorSelfEntriesByTicket = new Map()
+  for (const priorArr of existingSelf) {
+    for (const priorTicket of Array.isArray(priorArr?.tickets) ? priorArr.tickets : []) {
+      const priorId = aliasIdentityOfKey(canonicalTicketKeyOf(priorTicket), allowed)
+      const set = priorSelfEntriesByTicket.get(priorId) ?? new Set()
+      for (const priorEntry of Array.isArray(priorTicket?.coordination) ? priorTicket.coordination : []) {
+        if (priorEntry?.handoffCommit && priorEntry?.mode === 'single-writer') {
+          set.add(`${normalizeSharedPartKey(priorEntry.part)}::${priorEntry.handoffCommit}`)
+        }
+      }
+      priorSelfEntriesByTicket.set(priorId, set)
+    }
+  }
+  for (const ticket of Array.isArray(candidateArrangement.tickets) ? candidateArrangement.tickets : []) {
+    if (!isActiveCoordinatedTicket(ticket)) continue
+    const ticketId = aliasIdentityOfKey(canonicalTicketKeyOf(ticket), allowed)
+    const priorSet = priorSelfEntriesByTicket.get(ticketId) ?? null
+    for (const entry of Array.isArray(ticket.coordination) ? ticket.coordination : []) {
+      if (!entry?.handoffCommit) continue
+      const k = `${normalizeSharedPartKey(entry.part)}::${entry.handoffCommit}`
+      const verifiedByCurrentHandoff = entry.mode === 'single-writer' && currentHandoffCommits.has(k)
+      const preservedVerifiedCommit = entry.mode === 'single-writer' && Boolean(priorSet?.has(k)) && verifiedHistory.has(k)
+      if (verifiedByCurrentHandoff || preservedVerifiedCommit) continue
+      throw new ArrangementError(
+        'SHARED_PART_HANDOFF_COMMIT_UNVERIFIED',
+        `共享部分 ${entry.part} 声明的交接提交 ${entry.handoffCommit} 未经 Git 交接核验，不能作为交接证据。`,
+        { part: entry.part, ticketKey: ticket.key, handoffCommit: entry.handoffCommit },
+      )
+    }
+  }
+
   return { handoffs, releases }
 }
 
@@ -458,8 +496,11 @@ function fileMatchesPart(file, part) {
   const normPart = normalizeSharedPartKey(part)
   if (!normFile || !normPart) return false
   if (normFile === normPart) return true
-  const prefix = normPart.endsWith('/') ? normPart : normPart + '/'
-  return normFile.startsWith(prefix)
+  const cleanFile = normFile.replace(/\/+$/, '')
+  const cleanPart = normPart.replace(/\/+$/, '')
+  if (!cleanFile || !cleanPart) return false
+  if (cleanFile === cleanPart) return true
+  return cleanFile.startsWith(cleanPart + '/')
 }
 
 /**
@@ -789,57 +830,111 @@ export function findRelatedMergedTickets({
   return related
 }
 
-/** Collect required verified handoff commits that a receiving ticket's actual Git baseline must contain. */
-export function requiredHandoffCommitsForTicket({ ticketKey, allArrangements = [], repoKey = null, repoKeys = null } = {}) {
-  const allowed = repoKeysSetOf({ repoKey, repoKeys })
-  const canonicalSelf = canonicalTicketKeyOf({ key: ticketKey })
-  const requirements = []
-  const seen = new Set()
-  const push = item => {
-    if (!COMMIT_SHA_RE.test(item.commit ?? '')) return
-    const key = `${normalizeSharedPartKey(item.part)}::${item.commit}`
-    if (seen.has(key)) return
-    seen.add(key)
-    requirements.push(item)
-  }
-  for (const arrangement of Array.isArray(allArrangements) ? allArrangements : []) {
-    if (allowed.size > 0 && !allowed.has(canonicalRepoKey(arrangement?.repoKey))) continue
-    for (const ticket of Array.isArray(arrangement?.tickets) ? arrangement.tickets : []) {
-      if (!isActiveCoordinatedTicket(ticket)) continue
-      if (!sameIssueKeyInRepo(canonicalTicketKeyOf(ticket), canonicalSelf, allowed)) continue
-      for (const entry of Array.isArray(ticket.coordination) ? ticket.coordination : []) {
-        if (entry?.handoffCommit && COMMIT_SHA_RE.test(entry.handoffCommit)) {
-          push({
-            part: normalizeSharedPartKey(entry.part),
-            fromWriter: entry.handoffFrom ?? null,
-            commit: entry.handoffCommit,
-            contract: entry.contract ?? null,
-            source: 'coordination-entry',
+function collectRepoDecisionEvents(allArrangements, allowed) {
+  const events = []
+  const list = Array.isArray(allArrangements) ? allArrangements : []
+  for (let arrIdx = 0; arrIdx < list.length; arrIdx += 1) {
+    const arrangement = list[arrIdx]
+    if (!arrangement || typeof arrangement !== 'object') continue
+    if (allowed.size > 0 && !allowed.has(canonicalRepoKey(arrangement.repoKey))) continue
+    const decisions = Array.isArray(arrangement.decisions) ? arrangement.decisions : []
+    for (let decIdx = 0; decIdx < decisions.length; decIdx += 1) {
+      const decision = decisions[decIdx]
+      if (!decision || typeof decision !== 'object') continue
+      if (decision.type === 'shared-part-handoff' && Array.isArray(decision.handoffs)) {
+        for (const handoff of decision.handoffs) {
+          if (!handoff || handoff.settled !== true) continue
+          const part = normalizeSharedPartKey(handoff.part)
+          if (!part) continue
+          const commit = COMMIT_SHA_RE.test(handoff.handoffCommit ?? '')
+            ? handoff.handoffCommit
+            : (COMMIT_SHA_RE.test(handoff.head ?? '') ? handoff.head : null)
+          if (!commit) continue
+          const at = nonEmpty(handoff.verifiedAt) ? handoff.verifiedAt : (nonEmpty(decision.at) ? decision.at : '')
+          const fromId = handoff.fromWriter ? aliasIdentityOfKey(normalizeKey(handoff.fromWriter), allowed) : null
+          const toId = handoff.toWriter ? aliasIdentityOfKey(normalizeKey(handoff.toWriter), allowed) : null
+          if (!toId) continue
+          events.push({
+            type: 'handoff',
+            arrIdx,
+            decIdx,
+            at,
+            part,
+            fromWriter: handoff.fromWriter ?? null,
+            fromId,
+            toWriter: handoff.toWriter,
+            toId,
+            commit,
+            contract: handoff.contract ?? null,
+            eventKey: `${part}::${fromId ?? ''}::${toId}::${commit}::${at}`,
+          })
+        }
+      } else if (decision.type === 'shared-part-release' && Array.isArray(decision.releases)) {
+        for (const rel of decision.releases) {
+          if (!rel || rel.settled !== true) continue
+          const part = normalizeSharedPartKey(rel.part)
+          if (!part) continue
+          const fromId = rel.fromWriter ? aliasIdentityOfKey(normalizeKey(rel.fromWriter), allowed) : null
+          if (!fromId) continue
+          const at = nonEmpty(rel.verifiedAt) ? rel.verifiedAt : (nonEmpty(decision.at) ? decision.at : '')
+          events.push({
+            type: 'release',
+            arrIdx,
+            decIdx,
+            at,
+            part,
+            fromId,
           })
         }
       }
     }
-    const decisions = Array.isArray(arrangement?.decisions) ? arrangement.decisions : []
-    const seenDecisionParts = new Set()
-    for (let i = decisions.length - 1; i >= 0; i -= 1) {
-      const decision = decisions[i]
-      if (decision?.type !== 'shared-part-handoff' || !Array.isArray(decision.handoffs)) continue
-      for (const handoff of decision.handoffs) {
-        if (!handoff || !sameIssueKeyInRepo(handoff.toWriter, canonicalSelf, allowed)) continue
-        const normPart = normalizeSharedPartKey(handoff.part)
-        if (seenDecisionParts.has(normPart)) continue
-        const commit = COMMIT_SHA_RE.test(handoff.handoffCommit ?? '') ? handoff.handoffCommit : (COMMIT_SHA_RE.test(handoff.head ?? '') ? handoff.head : null)
-        if (!commit) continue
-        seenDecisionParts.add(normPart)
-        push({
-          part: normPart,
-          fromWriter: handoff.fromWriter ?? null,
-          commit,
-          contract: handoff.contract ?? null,
-          source: 'verified-handoff-decision',
-        })
-      }
-    }
+  }
+  return events
+}
+
+function isEventAfter(candidate, target, allEventsByKey) {
+  if (candidate.at && target.at && candidate.at > target.at) return true
+  if (candidate.arrIdx === target.arrIdx && candidate.decIdx > target.decIdx) return true
+  const copies = allEventsByKey.get(target.eventKey) ?? []
+  return copies.some(copy => copy.arrIdx === candidate.arrIdx && candidate.decIdx > copy.decIdx)
+}
+
+/** Collect required verified, unreleased handoff commits that a receiving ticket's actual Git baseline must contain. */
+export function requiredHandoffCommitsForTicket({ ticketKey, allArrangements = [], repoKey = null, repoKeys = null } = {}) {
+  const allowed = repoKeysSetOf({ repoKey, repoKeys })
+  const canonicalSelf = canonicalTicketKeyOf({ key: ticketKey })
+  const selfId = aliasIdentityOfKey(canonicalSelf, allowed)
+  const events = collectRepoDecisionEvents(allArrangements, allowed)
+  const handoffsByKey = new Map()
+  for (const event of events) {
+    if (event.type !== 'handoff') continue
+    const list = handoffsByKey.get(event.eventKey) ?? []
+    list.push(event)
+    handoffsByKey.set(event.eventKey, list)
+  }
+  const requirements = []
+  const seen = new Set()
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]
+    if (event.type !== 'handoff' || event.toId !== selfId) continue
+    const superseded = events.some(other => {
+      if (other.part !== event.part) return false
+      const clearsSelf = (other.type === 'release' && other.fromId === selfId)
+        || (other.type === 'handoff' && other.fromId === selfId)
+        || (other.type === 'handoff' && other.toId === selfId && other.eventKey !== event.eventKey)
+      return clearsSelf && isEventAfter(other, event, handoffsByKey)
+    })
+    if (superseded) continue
+    const key = `${event.part}::${event.commit}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    requirements.push({
+      part: event.part,
+      fromWriter: event.fromWriter,
+      commit: event.commit,
+      contract: event.contract,
+      source: 'verified-handoff-decision',
+    })
   }
   return requirements
 }
@@ -868,7 +963,7 @@ export function assessSharedPartCoordination({ targetTickets = [], activeIssues 
     const targetKey = canonicalTicketKeyOf(target)
     const targetId = aliasIdentityOfKey(targetKey, allowed)
     const targetTokens = tokensOfTargetTicket({ ...target, key: targetId }, activeByKey)
-    const targetCoords = new Map((Array.isArray(target.coordination) ? target.coordination : []).map(c => [normalizeSharedPartKey(c.part), c]))
+    const targetCoordList = Array.isArray(target.coordination) ? target.coordination : []
 
     for (const [peerId, peer] of activeByKey.entries()) {
       if (peerId === targetId) continue
@@ -877,16 +972,31 @@ export function assessSharedPartCoordination({ targetTickets = [], activeIssues 
       if (seenPairs.has(pairKey)) continue
       const peerTicket = arrangedByKey.get(peerId) ?? null
       const peerTokens = tokensOfPeerIssue(peer, peerTicket)
-      const overlappingParts = [...targetTokens].filter(token => peerTokens.has(token)).sort()
+      const overlapSet = new Set()
+      for (const targetToken of targetTokens) {
+        for (const peerToken of peerTokens) {
+          if (fileMatchesPart(targetToken, peerToken) || fileMatchesPart(peerToken, targetToken)) {
+            overlapSet.add(fileMatchesPart(peerToken, targetToken) ? peerToken : targetToken)
+          }
+        }
+      }
+      const overlappingParts = [...overlapSet].sort()
       const unknownPeer = peer?.verification?.needsVerification === true
       if (overlappingParts.length === 0 && !unknownPeer) continue
       seenPairs.add(pairKey)
-      const uncovered = overlappingParts.filter(part => {
-        const tc = targetCoords.get(part)
-        if (!tc) return true
-        return tc.verified === false
-      })
+      const uncovered = overlappingParts.filter(part => !targetCoordList.some(tc => tc?.verified !== false && fileMatchesPart(part, tc.part)))
       const coordinated = overlappingParts.length > 0 && uncovered.length === 0
+      const matchedDecisions = []
+      const seenDecisionParts = new Set()
+      for (const part of overlappingParts) {
+        const covering = targetCoordList.find(tc => tc?.verified !== false && fileMatchesPart(part, tc.part))
+          ?? targetCoordList.find(tc => fileMatchesPart(part, tc.part))
+        if (!covering) continue
+        const key = normalizeSharedPartKey(covering.part)
+        if (seenDecisionParts.has(key)) continue
+        seenDecisionParts.add(key)
+        matchedDecisions.push(covering)
+      }
       items.push({
         ticketKey: targetKey,
         peerIssueKey: peer.issueKey,
@@ -898,7 +1008,7 @@ export function assessSharedPartCoordination({ targetTickets = [], activeIssues 
         peerUnknown: unknownPeer,
         autoWholeTicketDependency: false,
         suggestedModes: coordinated ? [] : [...SHARED_PART_MODES],
-        decisions: overlappingParts.map(part => targetCoords.get(part)).filter(Boolean).map(c => ({
+        decisions: matchedDecisions.map(c => ({
           part: c.part,
           mode: c.mode,
           ...(c.writer ? { writer: c.writer } : {}),
