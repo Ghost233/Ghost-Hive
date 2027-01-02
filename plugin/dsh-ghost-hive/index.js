@@ -5215,6 +5215,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           exec: execFileAsync, env: process.env,
           agent: planArgs.agent ?? exec?.agent,
         }).then(afterWorkRecords),
+        sessionController: svc('sessionController') ?? null,
         canAct: canActInSpace, exec: execFileAsync, agent: exec.agent,
         reference: args.reference, tickets: args.tickets, adjustments: args.adjustments ?? [], policy: args.policy, note: args.note ?? null,
       })

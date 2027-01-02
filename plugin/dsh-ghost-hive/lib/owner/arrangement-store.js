@@ -30,8 +30,13 @@ export function openOwnerArrangementStore(filePath) {
   else { document = { version: 1, arrangements: [] }; persist(document) }
   function persist(next) {
     const temp = `${filePath}.${process.pid}.tmp`
-    fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
-    fs.renameSync(temp, filePath)
+    try {
+      fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
+      fs.renameSync(temp, filePath)
+    } catch (error) {
+      try { if (fs.existsSync(temp)) fs.unlinkSync(temp) } catch { /* best-effort temp cleanup */ }
+      throw error
+    }
   }
   function commit(next) { validateDocument(next); persist(next); document = next }
   function findRoot(rootKey) { return document.arrangements.find(record => record.rootKey === rootKey) ?? null }
@@ -44,22 +49,49 @@ export function openOwnerArrangementStore(filePath) {
       const record = matches.sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))[0]
       return record ? structuredClone(record) : null
     },
-    put(record, { expectedRevision = null, beforeCommit = null } = {}) {
-      if (!record || record.schemaVersion !== OWNER_ARRANGEMENT_SCHEMA_VERSION) throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '负责人安排记录版本不受支持。')
-      const byId = record.id ? document.arrangements.find(item => item.id === record.id) ?? null : null
-      const byRoot = findRoot(record.rootKey)
-      if (byId && byRoot && byId.id !== byRoot.id) throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '同一原单已有另一份安排。')
-      const existing = byId ?? byRoot
-      if (expectedRevision !== null) {
-        if (!existing || existing.revision !== expectedRevision) throw new ArrangementError('ARRANGEMENT_REVISION_CONFLICT', '负责人安排已被另一操作更新，请重新读取后再调整。')
-      } else if (existing) throw new ArrangementError('ARRANGEMENT_ALREADY_EXISTS', '该原单已有负责人安排。')
+    putMany(entries, { beforeCommit = null } = {}) {
+      if (!Array.isArray(entries) || entries.length === 0) {
+        throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '批量提交需要至少一条负责人安排记录。')
+      }
       const next = structuredClone(document)
-      const saved = structuredClone(record)
-      if (existing) next.arrangements = next.arrangements.map(item => item.id === existing.id ? saved : item)
-      else next.arrangements.push(saved)
+      const seenIds = new Set()
+      const seenRoots = new Set()
+      const savedList = []
+      for (const entry of entries) {
+        const record = entry?.record
+        const expectedRevision = entry?.expectedRevision ?? null
+        if (!record || typeof record !== 'object' || record.schemaVersion !== OWNER_ARRANGEMENT_SCHEMA_VERSION) {
+          throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '负责人安排记录版本不受支持。')
+        }
+        if (typeof record.rootKey !== 'string' || !Array.isArray(record.tickets)) {
+          throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '负责人安排记录缺少原单或任务列表。')
+        }
+        if (record.id && seenIds.has(record.id)) {
+          throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '批量提交包含重复安排 ID。')
+        }
+        if (seenRoots.has(record.rootKey)) {
+          throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '批量提交包含重复原单安排。')
+        }
+        const byId = record.id ? document.arrangements.find(item => item.id === record.id) ?? null : null
+        const byRoot = findRoot(record.rootKey)
+        if (byId && byRoot && byId.id !== byRoot.id) throw new ArrangementError('ARRANGEMENT_STORE_INVALID', '同一原单已有另一份安排。')
+        const existing = byId ?? byRoot
+        if (expectedRevision !== null) {
+          if (!existing || existing.revision !== expectedRevision) throw new ArrangementError('ARRANGEMENT_REVISION_CONFLICT', '负责人安排已被另一操作更新，请重新读取后再调整。')
+        } else if (existing) throw new ArrangementError('ARRANGEMENT_ALREADY_EXISTS', '该原单已有负责人安排。')
+        if (record.id) seenIds.add(record.id)
+        seenRoots.add(record.rootKey)
+        const saved = structuredClone(record)
+        if (existing) next.arrangements = next.arrangements.map(item => item.id === existing.id ? saved : item)
+        else next.arrangements.push(saved)
+        savedList.push(saved)
+      }
       if (typeof beforeCommit === 'function') beforeCommit(structuredClone(next.arrangements))
       commit(next)
-      return structuredClone(saved)
+      return savedList.map(item => structuredClone(item))
+    },
+    put(record, { expectedRevision = null, beforeCommit = null } = {}) {
+      return this.putMany([{ record, expectedRevision }], { beforeCommit })[0]
     },
     listCoordinationSyncHolds() {
       return structuredClone(Array.isArray(document.coordinationSyncHolds) ? document.coordinationSyncHolds : [])
