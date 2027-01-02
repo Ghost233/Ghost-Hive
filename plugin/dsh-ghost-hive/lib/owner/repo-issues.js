@@ -37,6 +37,244 @@ function canonicalPath(dir) {
   try { return fs.realpathSync(dir) } catch { return path.resolve(dir) }
 }
 
+function timestampMs(record) {
+  for (const field of ['updatedAt', 'verifiedAt', 'createdAt']) {
+    if (nonEmpty(record?.[field])) {
+      const ms = Date.parse(record[field])
+      if (Number.isFinite(ms)) return ms
+    }
+  }
+  return -1
+}
+
+function selectSpaceScoped(records, spaceId) {
+  if (!Array.isArray(records) || records.length === 0) return { records: [], mismatched: false }
+  if (!nonEmpty(spaceId)) return { records, mismatched: false }
+  const sameSpace = records.filter(item => item?.spaceId === spaceId)
+  if (sameSpace.length > 0) return { records: sameSpace, mismatched: false }
+  const unscoped = records.filter(item => !nonEmpty(item?.spaceId))
+  if (unscoped.length > 0) return { records: unscoped, mismatched: false }
+  return { records: [], mismatched: true }
+}
+
+function executionRank(execution) {
+  if (!execution || typeof execution !== 'object') return -1
+  const isFailed = execution.status === 'failed'
+  const isSettled = execution.status === 'settled'
+  const isActive = !isFailed && !isSettled
+  const hasHeldSeat = Array.isArray(execution.seats) && execution.seats.at(-1)?.status === 'held'
+  const hasActiveDelivery = Array.isArray(execution.deliveries)
+    && execution.deliveries.some(delivery => delivery && !delivery.superseded && ['accepted', 'unknown'].includes(delivery.status) && delivery.endSeq == null)
+  const hasSession = nonEmpty(execution.sessionId)
+  if (isActive && (hasHeldSeat || hasActiveDelivery)) return 4
+  if (isActive && hasSession) return 3
+  if (isActive) return 2
+  if (isSettled) return 1
+  return 0
+}
+
+function sameExecutionBinding(a, b) {
+  return (a?.worktreeId ?? null) === (b?.worktreeId ?? null)
+    && canonicalPath(a?.worktreePath) === canonicalPath(b?.worktreePath)
+    && (nonEmpty(a?.branch) ? a.branch : null) === (nonEmpty(b?.branch) ? b.branch : null)
+    && (nonEmpty(a?.sessionId) ? a.sessionId : null) === (nonEmpty(b?.sessionId) ? b.sessionId : null)
+}
+
+function pickBestExecution(records, { spaceId = null } = {}) {
+  if (!Array.isArray(records) || records.length === 0) return { execution: null, ambiguous: false, reason: null }
+  const scoped = selectSpaceScoped(records, spaceId)
+  if (scoped.mismatched) {
+    return { execution: null, ambiguous: true, reason: '执行记录所属空间与工单不一致，当前绑定不明。' }
+  }
+  const ranked = scoped.records.map(record => ({ record, rank: executionRank(record), updatedMs: timestampMs(record) }))
+  const bestRank = Math.max(...ranked.map(entry => entry.rank))
+  const topRank = ranked.filter(entry => entry.rank === bestRank)
+  const bestTime = Math.max(...topRank.map(entry => entry.updatedMs))
+  const top = topRank.filter(entry => entry.updatedMs === bestTime)
+  if (top.length > 1 && !top.every(entry => sameExecutionBinding(entry.record, top[0].record))) {
+    return { execution: null, ambiguous: true, reason: '存在多个同等优先级的执行记录且当前绑定不明，无法确定当前执行者与分支。' }
+  }
+  return { execution: top.at(-1).record, ambiguous: false, reason: null }
+}
+
+function worktreeRank(worktree) {
+  if (!worktree || typeof worktree !== 'object') return -1
+  if (worktree.status === 'ready') return 3
+  if (worktree.status === 'preparing') return 2
+  if (worktree.status === 'failed') return 1
+  if (worktree.status === 'reclaimed') return 0
+  return 1
+}
+
+function sameWorktreeBinding(a, b) {
+  return canonicalPath(a?.path) === canonicalPath(b?.path)
+    && (nonEmpty(a?.branch) ? a.branch : null) === (nonEmpty(b?.branch) ? b.branch : null)
+}
+
+function pickRankedWorktree(records) {
+  if (!Array.isArray(records) || records.length === 0) return { worktree: null, ambiguous: false, reason: null }
+  const ranked = records.map(record => ({ record, rank: worktreeRank(record), updatedMs: timestampMs(record) }))
+  const bestRank = Math.max(...ranked.map(entry => entry.rank))
+  const topRank = ranked.filter(entry => entry.rank === bestRank)
+  const bestTime = Math.max(...topRank.map(entry => entry.updatedMs))
+  const top = topRank.filter(entry => entry.updatedMs === bestTime)
+  if (top.length > 1 && !top.every(entry => sameWorktreeBinding(entry.record, top[0].record))) {
+    return { worktree: null, ambiguous: true, reason: '存在多个同等优先级的工作树登记且当前绑定不明，无法确定在途分支与改动。' }
+  }
+  return { worktree: top.at(-1).record, ambiguous: false, reason: null }
+}
+
+function pickBestWorktree(records, { spaceId = null, execution = null } = {}) {
+  if (execution?.worktreeMode === 'no-worktree') return { worktree: null, ambiguous: false, reason: null }
+  if (!Array.isArray(records) || records.length === 0) return { worktree: null, ambiguous: false, reason: null }
+  const scoped = selectSpaceScoped(records, spaceId)
+  if (scoped.mismatched) {
+    return { worktree: null, ambiguous: true, reason: '工作树登记所属空间与工单不一致，当前绑定不明。' }
+  }
+  const hasExecWtId = nonEmpty(execution?.worktreeId)
+  const hasExecWtPath = nonEmpty(execution?.worktreePath)
+  const execPath = hasExecWtPath ? canonicalPath(execution.worktreePath) : null
+  const execBranch = nonEmpty(execution?.branch) ? execution.branch : null
+
+  if (hasExecWtId) {
+    const matched = scoped.records.find(wt => wt?.id === execution.worktreeId) ?? null
+    if (!matched) {
+      return { worktree: null, ambiguous: true, reason: '执行记录绑定的工作树登记未找到，无法确认当前工作树与分支。' }
+    }
+    if (execPath && nonEmpty(matched.path) && canonicalPath(matched.path) !== execPath) {
+      return { worktree: null, ambiguous: true, reason: '当前执行记录与绑定工作树路径不一致，无法确认在途分支与改动。' }
+    }
+    if (execBranch && nonEmpty(matched.branch) && matched.branch !== execBranch) {
+      return { worktree: null, ambiguous: true, reason: '当前执行记录与绑定工作树分支不一致，无法确认在途分支与改动。' }
+    }
+    return { worktree: matched, ambiguous: false, reason: null }
+  }
+
+  if (execPath) {
+    const byPath = scoped.records.filter(wt => canonicalPath(wt?.path) === execPath)
+    if (byPath.length > 0) {
+      const picked = pickRankedWorktree(byPath)
+      if (picked.ambiguous) return picked
+      if (execBranch && nonEmpty(picked.worktree?.branch) && picked.worktree.branch !== execBranch) {
+        return { worktree: null, ambiguous: true, reason: '当前执行记录与工作树分支不一致，无法确认在途分支与改动。' }
+      }
+      return picked
+    }
+    const hasOtherActiveWt = scoped.records.some(wt => wt?.status === 'ready' || wt?.status === 'preparing')
+    if (hasOtherActiveWt) {
+      return { worktree: null, ambiguous: true, reason: '执行记录工作树路径与当前工作树登记不一致，无法确认在途分支与改动。' }
+    }
+    return { worktree: null, ambiguous: false, reason: null }
+  }
+
+  const picked = pickRankedWorktree(scoped.records)
+  if (picked.ambiguous || !picked.worktree) return picked
+  if (execBranch && nonEmpty(picked.worktree.branch) && picked.worktree.branch !== execBranch) {
+    if (picked.worktree.status === 'reclaimed' || picked.worktree.status === 'failed') {
+      return { worktree: null, ambiguous: false, reason: null }
+    }
+    return { worktree: null, ambiguous: true, reason: '当前执行记录与工作树分支不一致，无法确认在途分支与改动。' }
+  }
+  return picked
+}
+
+function ambiguousWorktreeSummary(reason) {
+  return {
+    state: 'ambiguous',
+    readable: false,
+    branch: null,
+    head: null,
+    baseCommit: null,
+    commitsCount: null,
+    committedFiles: null,
+    uncommitted: null,
+    uncommittedCount: null,
+    truncated: false,
+    dirty: null,
+    needsVerification: true,
+    reason: reason || '当前执行或工作树绑定不明，无法确认在途分支与改动。',
+  }
+}
+
+function extractCandidateSummary({ review, execution, record, rawKey, worktree, changes }) {
+  if (!review || typeof review !== 'object') {
+    return { state: 'none', files: [], commit: null, round: null, status: null, stale: false, needsVerification: false, reason: null }
+  }
+  const expectedIssueKey = canonicalIssueKey(record?.repoKey, record?.number) ?? parseIssueKeyText(rawKey)?.key ?? null
+  const reviewIssueKey = nonEmpty(review.issueKey) ? (parseIssueKeyText(review.issueKey)?.key ?? null) : null
+  const expectedWtPath = canonicalPath(worktree?.path ?? execution?.worktreePath)
+  const reviewWtPath = nonEmpty(review.worktreePath) ? canonicalPath(review.worktreePath) : null
+  const expectedBranch = nonEmpty(changes?.branch) ? changes.branch : (nonEmpty(worktree?.branch) ? worktree.branch : (nonEmpty(execution?.branch) ? execution.branch : null))
+  const mismatch = (nonEmpty(review.spaceId) && nonEmpty(record?.spaceId) && review.spaceId !== record.spaceId)
+    || (reviewIssueKey && expectedIssueKey && reviewIssueKey !== expectedIssueKey)
+    || (nonEmpty(review.executionId) && nonEmpty(execution?.id) && review.executionId !== execution.id)
+    || (reviewWtPath && expectedWtPath && reviewWtPath !== expectedWtPath)
+    || (nonEmpty(review.branch) && expectedBranch && review.branch !== expectedBranch)
+  if (mismatch) {
+    return { state: 'mismatch', files: [], commit: null, round: null, status: review.status ?? null, stale: true, needsVerification: true, reason: '审查候选与当前执行或工作树绑定不一致，未采信旧候选改动。' }
+  }
+  const currentCommit = nonEmpty(review.currentCandidate?.commit) ? review.currentCandidate.commit.trim() : null
+  const currentRound = Number.isSafeInteger(review.currentCandidate?.round) ? review.currentCandidate.round : null
+  const latestRound = Array.isArray(review.rounds) && review.rounds.length > 0 ? review.rounds.at(-1) : null
+  if (changes?.readable && nonEmpty(changes.head) && currentCommit && changes.head !== currentCommit) {
+    return {
+      state: 'stale',
+      files: [],
+      commit: currentCommit,
+      round: currentRound,
+      status: review.status ?? null,
+      stale: true,
+      needsVerification: true,
+      reason: `当前工作树提交已偏离审查候选（${currentCommit.slice(0, 8)}），旧版候选改动不冒充当前。`,
+    }
+  }
+  if (review.reverification !== null && review.reverification !== undefined) {
+    return {
+      state: 'stale',
+      files: [],
+      commit: currentCommit,
+      round: currentRound,
+      status: review.status ?? null,
+      stale: true,
+      needsVerification: true,
+      reason: '审查已标记待复验，旧版候选改动不冒充当前。',
+    }
+  }
+  const roundMatchesCurrent = Boolean(
+    latestRound
+    && currentCommit
+    && latestRound.candidateCommit === currentCommit
+    && (currentRound === null || latestRound.round === currentRound),
+  )
+  const explicitCurrentFiles = Array.isArray(review.currentCandidate?.changedFiles) ? review.currentCandidate.changedFiles : null
+  if (!explicitCurrentFiles && !roundMatchesCurrent) {
+    return {
+      state: 'unverified',
+      files: [],
+      commit: currentCommit,
+      round: currentRound,
+      status: review.status ?? null,
+      stale: true,
+      needsVerification: true,
+      reason: `当前审查候选（${currentCommit ? currentCommit.slice(0, 8) : '未知提交'}）暂无对应改动摘要，不沿用旧轮次候选改动。`,
+    }
+  }
+  const files = [...new Set([
+    ...(explicitCurrentFiles ?? []),
+    ...(roundMatchesCurrent && Array.isArray(latestRound.changedFiles) ? latestRound.changedFiles : []),
+  ].filter(nonEmpty).map(file => file.trim()))].sort()
+  return {
+    state: 'current',
+    files,
+    commit: currentCommit,
+    round: currentRound,
+    status: review.status ?? null,
+    stale: false,
+    needsVerification: false,
+    reason: null,
+  }
+}
+
 /** Normalize host/owner/repo keys (case-insensitive for github.com) while preserving workspace: aliases. */
 export function canonicalRepoKey(value) {
   if (!nonEmpty(value)) return null
@@ -189,7 +427,19 @@ export function extractPlanSummary(planRecord, issueKey = null) {
 }
 
 /** Read-only summary of a ticket worktree's branch and uncommitted/committed changes. */
-export async function readWorktreeSummary({ execution = null, worktree = null, exec = defaultExec, now = new Date(), maxFiles = DEFAULT_MAX_FILES } = {}) {
+export async function readWorktreeSummary({ execution = null, worktree = null, ambiguous = false, bindingReason = null, exec = defaultExec, now = new Date(), maxFiles = DEFAULT_MAX_FILES } = {}) {
+  if (ambiguous) return ambiguousWorktreeSummary(bindingReason)
+  if (execution && worktree) {
+    if (nonEmpty(execution.worktreeId) && nonEmpty(worktree.id) && execution.worktreeId !== worktree.id) {
+      return ambiguousWorktreeSummary('当前执行记录与工作树登记 ID 不一致，无法确认在途分支与改动。')
+    }
+    if (nonEmpty(execution.worktreePath) && nonEmpty(worktree.path) && canonicalPath(execution.worktreePath) !== canonicalPath(worktree.path)) {
+      return ambiguousWorktreeSummary('当前执行记录与绑定工作树路径不一致，无法确认在途分支与改动。')
+    }
+    if (nonEmpty(execution.branch) && nonEmpty(worktree.branch) && execution.branch !== worktree.branch) {
+      return ambiguousWorktreeSummary('当前执行记录与绑定工作树分支不一致，无法确认在途分支与改动。')
+    }
+  }
   const worktreePath = nonEmpty(worktree?.path) ? worktree.path : (nonEmpty(execution?.worktreePath) ? execution.worktreePath : null)
   const knownBranch = nonEmpty(worktree?.branch) ? worktree.branch : (nonEmpty(execution?.branch) ? execution.branch : null)
   const baseCommit = worktree?.baseCommit ?? worktree?.issueBaseCommit ?? null
@@ -265,6 +515,7 @@ export async function readWorktreeSummary({ execution = null, worktree = null, e
   try {
     const evidence = await inspectWorktreeEvidence({ worktreePath, baseCommit, baseRef, exec, now })
     const limit = Number.isSafeInteger(maxFiles) && maxFiles > 0 ? maxFiles : DEFAULT_MAX_FILES
+    const branchDrifted = Boolean(knownBranch && evidence.branch && evidence.branch !== knownBranch)
     return {
       state: evidence.dirty ? 'dirty' : 'clean',
       readable: true,
@@ -277,8 +528,8 @@ export async function readWorktreeSummary({ execution = null, worktree = null, e
       uncommittedCount: evidence.uncommittedCount,
       truncated: evidence.uncommittedCount > limit,
       dirty: evidence.dirty,
-      needsVerification: false,
-      reason: null,
+      needsVerification: branchDrifted,
+      reason: branchDrifted ? `工作树实际分支（${evidence.branch}）与登记分支（${knownBranch}）不一致，需核实。` : null,
     }
   } catch (error) {
     return {
@@ -427,15 +678,21 @@ export async function findSameRepoActiveIssues({
   }
   const excludedRoot = parseIssueKeyText(excludeRootKey)?.key ?? null
 
-  const executionByKey = new Map()
+  const executionsByKey = new Map()
   for (const execution of executions) {
     const key = canonicalIssueKey(execution?.repoKey, execution?.number)
-    if (key && !executionByKey.has(key)) executionByKey.set(key, execution)
+    if (!key) continue
+    const list = executionsByKey.get(key)
+    if (list) list.push(execution)
+    else executionsByKey.set(key, [execution])
   }
-  const worktreeByKey = new Map()
+  const worktreesByKey = new Map()
   for (const wt of worktrees) {
     const key = canonicalIssueKey(wt?.repoKey, wt?.number)
-    if (key && !worktreeByKey.has(key)) worktreeByKey.set(key, wt)
+    if (!key) continue
+    const list = worktreesByKey.get(key)
+    if (list) list.push(wt)
+    else worktreesByKey.set(key, [wt])
   }
   const arrangementByKey = indexArrangementsByTicket(arrangements)
 
@@ -448,10 +705,12 @@ export async function findSameRepoActiveIssues({
     if (isPlanSummaryRoot(record)) continue
     const key = canonicalIssueKey(record.repoKey, record.number)
     if (!key || seenKeys.has(key)) continue
-    const wt = worktreeByKey.get(key) ?? null
-    const wtIdentity = canonicalPath(wt?.repoIdentity)
+    const wts = worktreesByKey.get(key) ?? []
     const repoMatched = matchSets.repoKeys.has(canonicalRepoKey(record.repoKey))
-      || (wtIdentity && matchSets.repoIdentities.has(wtIdentity))
+      || wts.some(item => {
+        const wtIdentity = canonicalPath(item?.repoIdentity)
+        return wtIdentity && matchSets.repoIdentities.has(wtIdentity)
+      })
     if (!repoMatched) continue
     if (excludeKeys.has(key)) continue
     const parentParsed = record.parentKey ? parseIssueKeyText(record.parentKey)?.key : null
@@ -459,7 +718,7 @@ export async function findSameRepoActiveIssues({
     const arranged = arrangementByKey.get(key) ?? null
     if (arranged?.ticket?.cancelled === true) continue
     seenKeys.add(key)
-    candidates.push({ kind: 'intake', key, rawKey: `${record.repoKey}#${record.number}`, record, wt, execution: executionByKey.get(key) ?? null, arranged })
+    candidates.push({ kind: 'intake', key, rawKey: `${record.repoKey}#${record.number}`, record, wts, execs: executionsByKey.get(key) ?? [], arranged })
   }
 
   // Also surface included child items from saved plans that do not yet have standalone intake rows.
@@ -470,10 +729,12 @@ export async function findSameRepoActiveIssues({
       if (['root', 'summary', 'gap', 'evidence'].includes(item.role)) continue
       const key = canonicalIssueKey(item.repoKey, item.number)
       if (!key || seenKeys.has(key)) continue
-      const wt = worktreeByKey.get(key) ?? null
-      const wtIdentity = canonicalPath(wt?.repoIdentity)
+      const wts = worktreesByKey.get(key) ?? []
       const repoMatched = matchSets.repoKeys.has(canonicalRepoKey(item.repoKey))
-        || (wtIdentity && matchSets.repoIdentities.has(wtIdentity))
+        || wts.some(wtItem => {
+          const wtIdentity = canonicalPath(wtItem?.repoIdentity)
+          return wtIdentity && matchSets.repoIdentities.has(wtIdentity)
+        })
       if (!repoMatched) continue
       if (excludeKeys.has(key)) continue
       const parentParsed = parseIssueKeyText(item.parentKey ?? `${root.repoKey}#${root.number}`)?.key ?? null
@@ -494,8 +755,8 @@ export async function findSameRepoActiveIssues({
           parentKey: item.parentKey ?? `${root.repoKey}#${root.number}`,
           standalone: null,
         },
-        wt,
-        execution: executionByKey.get(key) ?? null,
+        wts,
+        execs: executionsByKey.get(key) ?? [],
         arranged,
       })
     }
@@ -504,19 +765,30 @@ export async function findSameRepoActiveIssues({
   candidates.sort((a, b) => a.key.localeCompare(b.key))
 
   const items = await Promise.all(candidates.map(async candidate => {
-    const { record, key, rawKey, wt, execution, arranged } = candidate
+    const { record, key, rawKey, wts, execs, arranged } = candidate
     const planRecord = pickBestPlanRecord(workRecords, record.spaceId, key, rawKey)
     const plan = extractPlanSummary(planRecord, rawKey)
-    const changes = await readWorktreeSummary({ execution, worktree: wt, exec, now, maxFiles })
+    const execSelection = pickBestExecution(execs, { spaceId: record.spaceId })
+    const execution = execSelection.execution
+    const wtSelection = execSelection.ambiguous
+      ? { worktree: null, ambiguous: true, reason: execSelection.reason }
+      : pickBestWorktree(wts, { spaceId: record.spaceId, execution })
+    const wt = wtSelection.worktree
+    const changes = await readWorktreeSummary({
+      execution,
+      worktree: wt,
+      ambiguous: wtSelection.ambiguous,
+      bindingReason: wtSelection.reason,
+      exec,
+      now,
+      maxFiles,
+    })
     const review = execution && typeof reviewStore?.getByExecution === 'function' ? reviewStore.getByExecution(execution.id) : null
-    const latestRound = Array.isArray(review?.rounds) && review.rounds.length > 0 ? review.rounds.at(-1) : null
-    const candidateFiles = [...new Set([
-      ...(Array.isArray(review?.currentCandidate?.changedFiles) ? review.currentCandidate.changedFiles : []),
-      ...(Array.isArray(latestRound?.changedFiles) ? latestRound.changedFiles : []),
-    ].filter(nonEmpty).map(file => file.trim()))].sort()
+    const candidateSummary = extractCandidateSummary({ review, execution, record, rawKey, worktree: wt, changes })
     const reasons = []
     if (plan.needsVerification && plan.verificationReason) reasons.push(plan.verificationReason)
     if (changes.needsVerification && changes.reason) reasons.push(changes.reason)
+    if (candidateSummary.needsVerification && candidateSummary.reason) reasons.push(candidateSummary.reason)
     return {
       issueKey: rawKey,
       number: record.number,
@@ -541,12 +813,23 @@ export async function findSameRepoActiveIssues({
         baseCommit: changes.baseCommit,
         commitsCount: changes.commitsCount,
         committedFiles: changes.committedFiles ?? null,
-        candidateFiles,
+        candidateFiles: candidateSummary.files,
         uncommitted: changes.uncommitted,
         uncommittedCount: changes.uncommittedCount,
         truncated: changes.truncated,
         reason: changes.reason,
       },
+      candidate: candidateSummary.state === 'none'
+        ? null
+        : {
+          state: candidateSummary.state,
+          status: candidateSummary.status,
+          commit: candidateSummary.commit,
+          round: candidateSummary.round,
+          stale: candidateSummary.stale,
+          changedFilesCount: candidateSummary.files.length,
+          reason: candidateSummary.reason,
+        },
       plan: {
         state: plan.state,
         verified: plan.verified,
@@ -571,6 +854,8 @@ export async function findSameRepoActiveIssues({
           status: execution.status ?? null,
           worktreeMode: execution.worktreeMode ?? 'worktree',
         }
+        : execSelection.ambiguous
+          ? { present: true, status: 'ambiguous', worktreeMode: null }
         : { present: false, status: null, worktreeMode: null },
       verification: {
         status: reasons.length > 0 ? 'unknown' : 'known',
@@ -622,6 +907,7 @@ export async function executeOwnerQueryRepoIssues({
   executionStore = null,
   worktreeStore = null,
   workRecordStore = null,
+  reviewStore = null,
   exec = defaultExec,
   agent,
   reference = null,
@@ -675,6 +961,7 @@ export async function executeOwnerQueryRepoIssues({
     executionStore,
     worktreeStore,
     workRecordStore,
+    reviewStore,
     exec,
     now,
     maxFiles,
@@ -704,7 +991,9 @@ export function renderSameRepoActiveIssues(result) {
       ? `修改范围：${item.scope.declared.join(', ')}`
       : '修改范围：未知（待核实）'
     const doNotText = item.scope.doNotModify?.length ? ` · 暂不改：${item.scope.doNotModify.join(', ')}` : ''
-    const branchText = item.branch ? `分支：${item.branch}` : '分支：未登记'
+    const branchText = item.branch
+      ? `分支：${item.branch}`
+      : (item.changes.state === 'ambiguous' ? '分支：未知（绑定不明）' : '分支：未登记')
     let changeText
     if (item.changes.readable) {
       const files = (item.changes.uncommitted ?? []).map(entry => entry.path)
@@ -716,10 +1005,14 @@ export function renderSameRepoActiveIssues(result) {
     } else {
       changeText = `实际改动：未知（${item.changes.reason ?? item.changes.state}，待核实）`
     }
+    const candidateFiles = Array.isArray(item.changes.candidateFiles) ? item.changes.candidateFiles : []
+    const candidateText = candidateFiles.length > 0
+      ? ` · 候选改动 ${candidateFiles.length} 项（${candidateFiles.slice(0, DEFAULT_MAX_FILES).join(', ')}${candidateFiles.length > DEFAULT_MAX_FILES ? '…' : ''}）`
+      : ''
     const verifyText = item.verification.needsVerification
       ? ` · ⚠️ 需核实：${item.verification.reasons.join('；')}（不推定独占或无冲突）`
       : ''
-    lines.push(`- ${item.issueKey}（${ownershipLabel(item.ownership)}）· 目标：${item.goal ?? '未知'} · ${scopeText}${doNotText} · ${branchText} · ${changeText}${verifyText}`)
+    lines.push(`- ${item.issueKey}（${ownershipLabel(item.ownership)}）· 目标：${item.goal ?? '未知'} · ${scopeText}${doNotText} · ${branchText} · ${changeText}${candidateText}${verifyText}`)
   }
   return lines.join('\n')
 }
