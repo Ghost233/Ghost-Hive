@@ -317,7 +317,7 @@ function pickBestPlanRecord(records, spaceId, issueKey, rawKey) {
   return [...candidates].sort((a, b) => (rank(b) - rank(a)) || String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))[0]
 }
 
-function resolveMatchSets({ repoKey, repoIdentity, workspacePath, spaces, worktrees }) {
+export function resolveMatchSets({ repoKey, repoIdentity, workspacePath, spaces, worktrees }) {
   const repoKeys = new Set()
   const repoIdentities = new Set()
   const workspacePaths = new Set()
@@ -547,6 +547,7 @@ export async function findSameRepoActiveIssues({
           hold: arranged.ticket.hold === true,
           priority: arranged.ticket.priority ?? 0,
           ...(arranged.ticket.sharedDelivery ? { sharedDelivery: arranged.ticket.sharedDelivery } : {}),
+          ...(Array.isArray(arranged.ticket.coordination) && arranged.ticket.coordination.length > 0 ? { coordination: structuredClone(arranged.ticket.coordination) } : {}),
         }
         : null,
       execution: execution
@@ -584,7 +585,7 @@ export async function findSameRepoActiveIssues({
 }
 
 /** Resolve the git common directory (repoIdentity) read-only for an existing bound repo path. */
-async function readRepoIdentity(workspacePath, exec = defaultExec) {
+export async function readRepoIdentity(workspacePath, exec = defaultExec) {
   const dir = canonicalPath(workspacePath)
   if (!dir) return null
   try {
