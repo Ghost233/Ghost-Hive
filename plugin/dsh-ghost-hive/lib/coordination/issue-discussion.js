@@ -28,6 +28,9 @@ export const DISCUSSION_KINDS = new Set(['question', 'reply'])
 const CONTINUATION_RE = /(?:何时接续|接续|续接|恢复条件|resume|continue after)\s*[：:]\s*([^·；;\n）)]+)/gi
 const NEXT_STEP_RE = /(?:下一步|next step)\s*[：:]\s*([^·；;\n）)]+)/gi
 const SHARED_DIVISION_RE = /(?:引用)?共享分工\s*[：:]\s*([^·；;\n]+)/g
+const INTERFACE_RE = /(?:接口约定|接口|契约|contract|interface|api)\s*[：:]\s*([^·；;\n）)]+)/gi
+const BASELINE_COMMIT_RE = /(?:基线提交|基线|基础提交|基准提交|base\s*commit|baseline(?:\s*commit)?|commit|sha)\s*[：:=]?\s*`?([0-9a-f]{7,40})`?/gi
+const FREE_TEXT_SHA_RE = /(?<![0-9a-zA-Z])((?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})(?![0-9a-zA-Z])/gi
 const DISCUSSION_MARKER_RE = /^<!--\s*ghost-hive-discussion\s+v1\s+issue=([^\s]+)\s+kind=(question|reply)\s+from=([^\s]+)\s+to=([^\s]+)(?:\s+replyTo=(\d+))?\s*-->$/
 const ANY_DISCUSSION_MARKER_RE = /<!--\s*ghost-hive-discussion\b|&lt;!--\s*ghost-hive-discussion\b/i
 const ANY_DISCUSSION_MARKER_GLOBAL_RE = new RegExp(ANY_DISCUSSION_MARKER_RE.source, 'gi')
@@ -88,36 +91,37 @@ function flattenPlanSteps(steps, out = []) {
   return out
 }
 
-function collectRegexMarkers(texts, regex) {
+function collectRegexMarkers(texts, regex, { lower = false } = {}) {
   const found = []
   const seen = new Set()
   for (const text of texts) {
     if (!nonEmpty(text)) continue
     regex.lastIndex = 0
     for (const match of text.matchAll(regex)) {
-      const value = match[1]?.trim()
+      const raw = match[1]?.trim()
+      const value = raw ? (lower ? raw.toLowerCase() : raw) : ''
       if (value && !seen.has(value)) { seen.add(value); found.push(value) }
     }
   }
   return found.sort()
 }
 
-function planTextsForMarkers(plan) {
-  return [plan?.note, plan?.goal, ...flattenPlanSteps(plan?.steps).flatMap(step => [step.title, step.reason, step.blocker])]
+function stripHtmlComments(text) {
+  let out = String(text ?? '')
+  while (true) {
+    const start = out.indexOf('<!--')
+    if (start < 0) break
+    const end = out.indexOf('-->', start + 4)
+    if (end < 0) {
+      out = out.slice(0, start)
+      break
+    }
+    out = out.slice(0, start) + out.slice(end + 3)
+  }
+  return out
 }
 
-function continuationMarkersOf(plan) {
-  return collectRegexMarkers(planTextsForMarkers(plan), CONTINUATION_RE)
-}
-
-/**
- * Deterministic fingerprint over coordination-relevant fields of a parsed Issue plan.
- * Compatible with #331 step titles:
- *   "共享分工：认证（…）· 范围：认证 · 暂不改：… · 何时接续：…"
- *   "引用共享分工：认证（…）· 下一步：… · 暂不改：… · 何时接续：…"
- * Ignores status progression (pending -> in_progress -> completed) and unrelated prose/typos.
- */
-export function planDivisionFingerprint(plan) {
+function extractDivisionParts(plan) {
   if (!plan || typeof plan !== 'object') return null
   const steps = flattenPlanSteps(plan.steps)
     .map(step => ({
@@ -126,6 +130,8 @@ export function planDivisionFingerprint(plan) {
       responsibility: nonEmpty(step.responsibility) ? step.responsibility.trim() : null,
       link: nonEmpty(step.link) ? step.link.trim() : null,
       dependsOn: Array.isArray(step.dependsOn) ? [...new Set(step.dependsOn.map(v => String(v ?? '').trim()).filter(Boolean))].sort() : [],
+      waiting: step.status === 'blocked',
+      blocker: nonEmpty(step.blocker) ? step.blocker.trim() : null,
     }))
     .sort((a, b) => a.id.localeCompare(b.id))
   const syntheticRecord = {
@@ -147,7 +153,63 @@ export function planDivisionFingerprint(plan) {
   const continuations = collectRegexMarkers(texts, CONTINUATION_RE)
   const nextSteps = collectRegexMarkers(texts, NEXT_STEP_RE)
   const sharedDivisions = collectRegexMarkers(texts, SHARED_DIVISION_RE)
-  return sha256(JSON.stringify({ declaredScope, doNotModify, continuations, nextSteps, sharedDivisions, steps }))
+  const interfaces = collectRegexMarkers(texts, INTERFACE_RE)
+  const baselineCommits = [...new Set([
+    ...collectRegexMarkers(texts, BASELINE_COMMIT_RE, { lower: true }),
+    ...collectRegexMarkers(texts, FREE_TEXT_SHA_RE, { lower: true }),
+  ])].sort()
+  return { declaredScope, doNotModify, continuations, nextSteps, sharedDivisions, interfaces, baselineCommits, steps }
+}
+
+function planTextsForMarkers(plan) {
+  return [plan?.note, plan?.goal, ...flattenPlanSteps(plan?.steps).flatMap(step => [step.title, step.reason, step.blocker])]
+}
+
+function continuationMarkersOf(plan) {
+  return collectRegexMarkers(planTextsForMarkers(plan), CONTINUATION_RE)
+}
+
+/**
+ * Deterministic fingerprint over coordination-relevant fields of a parsed Issue plan.
+ * Compatible with #331 step titles:
+ *   "共享分工：认证（…）· 范围：认证 · 暂不改：… · 何时接续：…"
+ *   "引用共享分工：认证（…）· 下一步：… · 暂不改：… · 何时接续：…"
+ * Ignores status progression (pending -> in_progress -> completed) and unrelated prose/typos.
+ */
+export function planDivisionFingerprint(plan) {
+  const parts = extractDivisionParts(plan)
+  return parts ? sha256(JSON.stringify(parts)) : null
+}
+
+export function hasPlanDivisionContent(plan) {
+  const parts = extractDivisionParts(plan)
+  if (!parts) return false
+  if (
+    parts.declaredScope.length > 0
+    || parts.doNotModify.length > 0
+    || parts.continuations.length > 0
+    || parts.nextSteps.length > 0
+    || parts.sharedDivisions.length > 0
+    || parts.interfaces.length > 0
+    || parts.baselineCommits.length > 0
+  ) return true
+  return parts.steps.some(step => Boolean(
+    step.owner
+    || step.responsibility === 'delegated'
+    || step.responsibility === 'parent'
+    || step.link
+    || step.dependsOn.length > 0
+    || step.waiting
+    || step.blocker,
+  ))
+}
+
+export function planDivisionChanged(previousPlan, nextPlan) {
+  const nextFp = planDivisionFingerprint(nextPlan)
+  if (!nextFp) return false
+  const prevFp = previousPlan ? planDivisionFingerprint(previousPlan) : null
+  if (prevFp === null) return hasPlanDivisionContent(nextPlan)
+  return nextFp !== prevFp
 }
 
 function baselineCommentIdOf(planRecord, ref) {
@@ -312,8 +374,10 @@ export function evaluateCommentPlanStatus({ comment, ref, planRecord = null, pri
   const divisionChanged = Boolean(
     planAuthorized
     && divisionFingerprint !== null
-    && priorDivisionFp !== null
-    && divisionFingerprint !== priorDivisionFp,
+    && (
+      (priorDivisionFp === null && hasPlanDivisionContent(parsedPlan))
+      || (priorDivisionFp !== null && divisionFingerprint !== priorDivisionFp)
+    ),
   )
 
   return {
@@ -559,8 +623,9 @@ export async function assembleDispatchCoordination({
   const spaces = typeof listSpaces === 'function'
     ? (listSpaces({ includeArchived: true }) ?? [])
     : (space ? [space] : [])
-  if (repoKey && spaces.length > 0 && intakeStore) {
-    const repo = allSpaceRepos(space).find(item => repositoryKey(item) === repoKey) ?? null
+  const resolvedSpace = space ?? spaces.find(item => item?.id === spaceId) ?? null
+  if (repoKey && resolvedSpace && spaces.length > 0 && intakeStore) {
+    const repo = allSpaceRepos(resolvedSpace).find(item => String(repositoryKey(item) ?? '').toLowerCase() === repoKey.toLowerCase()) ?? null
     try {
       sameRepoActive = await findSameRepoActiveIssues({
         repoKey,
@@ -621,9 +686,9 @@ function classifyCoordinationEvent(event) {
     && DISCUSSION_KINDS.has(event.discussionKind)
     && nonEmpty(event.discussionTo)
   ) {
-    const threadRepo = repoKeyOfIssueKey(canonicalTicket(event.issueKey))
+    const threadRepo = repoKeyOfIssueKey(canonicalTicket(event.issueKey))?.toLowerCase()
     const targetCanonical = canonicalTicket(event.discussionTo)
-    if (targetCanonical && threadRepo && repoKeyOfIssueKey(targetCanonical) === threadRepo) {
+    if (targetCanonical && threadRepo && repoKeyOfIssueKey(targetCanonical)?.toLowerCase() === threadRepo) {
       return {
         reason: event.discussionKind === 'question' ? 'discussion-question' : 'discussion-reply',
         preferRole: 'executor',
@@ -650,29 +715,60 @@ function spaceIdForEvent(event, store, intakeStore) {
   }
   if (owners.size === 1) return [...owners][0]
   if (owners.size > 1) return null
-  const repoPart = repoKeyOfIssueKey(canonical)
+  const repoPart = repoKeyOfIssueKey(canonical)?.toLowerCase()
   const spaces = typeof store?.listSpaces === 'function' ? store.listSpaces({ includeArchived: true }) : []
-  const matched = spaces.filter(s => s && allSpaceRepos(s).some(r => repositoryKey(r) === repoPart))
+  const matched = spaces.filter(s => s && allSpaceRepos(s).some(r => String(repositoryKey(r) ?? '').toLowerCase() === repoPart))
   return matched.length === 1 ? matched[0].id : null
 }
 
-function isSameRepoActiveTicketIn({ space, targetIssueKey, threadRepoKey, intakeStore, executionStore }) {
+function lookupActiveSpace(store, spaceId) {
+  if (!nonEmpty(spaceId)) return null
+  let space = null
+  if (typeof store?.getSpace === 'function') space = store.getSpace(spaceId) ?? null
+  else if (typeof store?.listSpaces === 'function') {
+    space = (store.listSpaces({ includeArchived: true }) ?? []).find(item => item?.id === spaceId) ?? null
+  }
+  if (!space) return null
+  return spaceLifecycleOf(space) === 'active' ? space : null
+}
+
+export function isSameRepoActiveTicketIn({ space, targetIssueKey, threadRepoKey, intakeStore, executionStore }) {
   const canonical = canonicalTicket(targetIssueKey)
-  if (!space || !canonical || repoKeyOfIssueKey(canonical) !== threadRepoKey) return false
+  const expectedRepo = nonEmpty(threadRepoKey) ? threadRepoKey.trim().toLowerCase() : null
+  if (!space || spaceLifecycleOf(space) !== 'active' || !canonical || !expectedRepo) return false
+  if (repoKeyOfIssueKey(canonical)?.toLowerCase() !== expectedRepo) return false
   const ref = ticketRef(canonical)
   if (!ref) return false
   const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
   const intake = intakes.find(item => item?.spaceId === space.id
-    && canonicalTicket(`${item.repoKey}#${item.number}`) === canonical) ?? null
+    && canonicalTicket(`${String(item.repoKey ?? '').toLowerCase()}#${item.number}`) === canonical) ?? null
   if (!intake) return false
-  if (intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || isSummaryIntake(intake)) return false
+  const summaryItem = Array.isArray(intake.plan?.items)
+    && intake.plan.items.some(p => canonicalTicket(p?.key ?? (p?.repoKey && p?.number ? `${String(p.repoKey).toLowerCase()}#${p.number}` : null)) === canonical && p?.summary === true)
+  if (intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled' || isSummaryIntake(intake) || summaryItem) return false
   if (intake.takeover && intake.takeover.state !== 'taken-over') return false
   if (typeof executionStore?.list === 'function') {
     const exec = executionStore.list().find(item => item?.spaceId === space.id
-      && canonicalTicket(item.issueKey ?? `${item.repoKey}#${item.number}`) === canonical) ?? null
+      && canonicalTicket(item.issueKey ?? `${String(item.repoKey ?? '').toLowerCase()}#${item.number}`) === canonical) ?? null
     if (exec && (exec.status === 'failed' || exec.status === 'cancelled')) return false
   }
   return true
+}
+
+function assertTicketWritable(intake, label, { requireStarted = false } = {}) {
+  if (!intake) throw new IssueDiscussionError('ISSUE_NOT_MANAGED', `${label}尚未由当前 Hive 空间接管。`)
+  if (intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled') {
+    throw new IssueDiscussionError('ISSUE_INACTIVE', `${label}已关闭或范围已取消，不允许写入新的讨论评论。`)
+  }
+  if (intake.takeover && intake.takeover.state !== 'taken-over') {
+    throw new IssueDiscussionError('ISSUE_INACTIVE', `${label}当前接管状态已变更，不允许写入新的讨论评论。`)
+  }
+  if (intake.hold?.active === true || typeof intake.queue?.hold === 'string' || intake.startIntent?.revoked === true) {
+    throw new IssueDiscussionError('DISCUSSION_AUTHORIZATION_REVOKED', `${label}授权已被撤销、暂缓或 hold，不允许写入新的讨论评论。`)
+  }
+  if (requireStarted && intake.startIntent?.requested !== true) {
+    throw new IssueDiscussionError('DISCUSSION_NOT_STARTED', `${label}仅接管、未获明确开工授权，不允许写入讨论评论。`)
+  }
 }
 
 function isActiveHeldExecutor(execution) {
@@ -699,12 +795,7 @@ function authorizeDiscussionCaller({ listSpaces, workspaceRegistry, intakeStore,
     if (lifecycle !== 'active') {
       throw new IssueDiscussionError('SPACE_' + lifecycle.toUpperCase(), `空间「${space.name}」当前为 ${lifecycle}，不允许写入讨论评论。`)
     }
-    if (intake.issueState === 'CLOSED' || intake.scope?.state === 'cancelled') {
-      throw new IssueDiscussionError('ISSUE_INACTIVE', '目标工单已关闭或范围已取消，不允许写入新的讨论评论。')
-    }
-    if (intake.hold?.active === true || typeof intake.queue?.hold === 'string' || intake.startIntent?.revoked === true) {
-      throw new IssueDiscussionError('DISCUSSION_AUTHORIZATION_REVOKED', '工单授权已被撤销、暂缓或 hold，不允许写入新的讨论评论。')
-    }
+    assertTicketWritable(intake, '目标工单', { requireStarted: false })
   }
   const repo = allSpaceRepos(space).find(item => item?.remote
     && item.remote.host?.toLowerCase() === ref.host.toLowerCase()
@@ -725,17 +816,16 @@ function authorizeDiscussionCaller({ listSpaces, workspaceRegistry, intakeStore,
     return { role: 'owner', space, intake, repo, sessionId, fromTicket: ref.key, route: { repoPath: repo.workspacePath, expectedLogin: account.login } }
   }
 
+  const refRepoLower = ref.repoKey.toLowerCase()
   const executions = typeof executionStore?.list === 'function' ? executionStore.list() : []
   const ownExec = executions.find(item => item?.spaceId === space.id
     && item.sessionId === sessionId
-    && canonicalTicket(item.issueKey ?? `${item.repoKey}#${item.number}`) === ref.key) ?? null
+    && canonicalTicket(item.issueKey ?? `${String(item.repoKey ?? '').toLowerCase()}#${item.number}`) === ref.key) ?? null
   if (ownExec && requireWrite && (ownExec.authorizationStop?.active === true || ownExec.manualGate?.active === true) && ACTIVE_EXEC_STATUSES.has(ownExec.status)) {
     throw new IssueDiscussionError('DISCUSSION_EXECUTION_STOPPED', '当前执行处于授权收紧或人工停止门闩，不允许写入讨论评论。')
   }
   if (ownExec && (!requireWrite || isActiveHeldExecutor(ownExec))) {
-    if (requireWrite && intake.startIntent?.requested !== true) {
-      throw new IssueDiscussionError('DISCUSSION_NOT_STARTED', '工单仅接管、未获明确开工授权，不允许写入讨论评论。')
-    }
+    if (requireWrite) assertTicketWritable(intake, '目标工单', { requireStarted: true })
     const routePath = ownExec.worktreePath ?? repo.workspacePath
     if (nonEmpty(headerCwd) && canonicalPath(headerCwd) !== canonicalPath(routePath)) {
       throw new IssueDiscussionError('DISCUSSION_ROUTE_MISMATCH', '执行会话工作目录与登记工作树不一致。')
@@ -744,19 +834,29 @@ function authorizeDiscussionCaller({ listSpaces, workspaceRegistry, intakeStore,
   }
 
   // Same-repo active peer executor (B commenting on or reading A).
+  const peerStopped = requireWrite ? executions.find(item => item?.spaceId === space.id
+    && item.sessionId === sessionId
+    && String(item.repoKey ?? '').toLowerCase() === refRepoLower
+    && item.number !== ref.number
+    && ACTIVE_EXEC_STATUSES.has(item.status)
+    && (item.authorizationStop?.active === true || item.manualGate?.active === true)) : null
+  if (peerStopped) {
+    throw new IssueDiscussionError('DISCUSSION_EXECUTION_STOPPED', '调用方执行处于授权收紧或人工停止门闩，不允许写入讨论评论。')
+  }
   const peerExec = executions.find(item => item?.spaceId === space.id
     && item.sessionId === sessionId
-    && item.repoKey === ref.repoKey
+    && String(item.repoKey ?? '').toLowerCase() === refRepoLower
     && item.number !== ref.number
     && isActiveHeldExecutor(item)) ?? null
   if (peerExec) {
-    const peerCanonical = canonicalTicket(peerExec.issueKey ?? `${peerExec.repoKey}#${peerExec.number}`)
-    if (peerCanonical && isSameRepoActiveTicketIn({ space, targetIssueKey: peerCanonical, threadRepoKey: ref.repoKey, intakeStore, executionStore })) {
-      if (requireWrite && (peerExec.authorizationStop?.active === true || peerExec.manualGate?.active === true)) {
-        throw new IssueDiscussionError('DISCUSSION_EXECUTION_STOPPED', '调用方执行处于授权收紧或人工停止门闩，不允许写入讨论评论。')
-      }
-      if (requireWrite && intake.startIntent?.requested !== true) {
-        throw new IssueDiscussionError('DISCUSSION_NOT_STARTED', '目标工单仅接管、未获明确开工授权，不允许写入讨论评论。')
+    const peerCanonical = canonicalTicket(peerExec.issueKey ?? `${String(peerExec.repoKey ?? '').toLowerCase()}#${peerExec.number}`)
+    if (peerCanonical && isSameRepoActiveTicketIn({ space, targetIssueKey: peerCanonical, threadRepoKey: refRepoLower, intakeStore, executionStore })) {
+      if (requireWrite) {
+        const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+        const peerIntake = intakes.find(item => item?.spaceId === space.id
+          && canonicalTicket(`${String(item.repoKey ?? '').toLowerCase()}#${item.number}`) === peerCanonical) ?? null
+        assertTicketWritable(peerIntake, '来源工单', { requireStarted: true })
+        assertTicketWritable(intake, '目标工单', { requireStarted: true })
       }
       const routePath = peerExec.worktreePath ?? repo.workspacePath
       if (nonEmpty(headerCwd) && canonicalPath(headerCwd) !== canonicalPath(routePath)) {
@@ -858,10 +958,10 @@ export async function executePostIssueDiscussion({
   if (!canonicalTo) {
     throw new IssueDiscussionError('DISCUSSION_TARGET_REQUIRED', '提问或回复必须明确指定目标工单完整引用（owner/repo#N 或 host/owner/repo#N）。')
   }
-  if (repoKeyOfIssueKey(canonicalTo) !== ref.repoKey) {
+  if (repoKeyOfIssueKey(canonicalTo)?.toLowerCase() !== ref.repoKey.toLowerCase()) {
     throw new IssueDiscussionError('DISCUSSION_CROSS_REPO_FORBIDDEN', '跨仓讨论不支持直写他仓工单，请交空间主管协调。')
   }
-  if (!isSameRepoActiveTicketIn({ space: auth.space, targetIssueKey: canonicalTo, threadRepoKey: ref.repoKey, intakeStore, executionStore })) {
+  if (!isSameRepoActiveTicketIn({ space: auth.space, targetIssueKey: canonicalTo, threadRepoKey: ref.repoKey.toLowerCase(), intakeStore, executionStore })) {
     throw new IssueDiscussionError('DISCUSSION_TARGET_INACTIVE', `目标工单 ${canonicalTo} 不是同仓在办工单，拒绝发送讨论提醒。`)
   }
   if (auth.role === 'peer-executor' && canonicalTo !== ref.key) {
@@ -912,6 +1012,30 @@ export async function executePostIssueDiscussion({
   if (permCode) {
     const block = formatCommentWriteBlock({ code: permCode, issueKey: ref.key, issueUrl: ref.url })
     return { status: 'blocked', wrote: false, verified: false, blocked: true, effective: false, ref, viewer: preflight.viewer, gap: { code: block.code, message: block.reason, blocked: true, effective: false } }
+  }
+
+  // Re-verify caller, source/target active status, lifecycle, authorization, and policy right before POST.
+  const freshAuth = authorizeDiscussionCaller({ listSpaces, workspaceRegistry, intakeStore, executionStore, agent, ref, requireWrite: true })
+  if (freshAuth.space.id !== auth.space.id || freshAuth.fromTicket !== auth.fromTicket) {
+    throw new IssueDiscussionError('DISCUSSION_AUTHORIZATION_REVOKED', '写前复核发现会话归属或空间已变更，取消发送讨论评论。')
+  }
+  if (!isSameRepoActiveTicketIn({ space: freshAuth.space, targetIssueKey: canonicalTo, threadRepoKey: ref.repoKey.toLowerCase(), intakeStore, executionStore })) {
+    throw new IssueDiscussionError('DISCUSSION_TARGET_INACTIVE', `写前复核发现目标工单 ${canonicalTo} 不再是同仓在办工单，取消发送讨论评论。`)
+  }
+  if (policy !== undefined && policy !== null) {
+    if (typeof checkProhibition !== 'function') {
+      throw new IssueDiscussionError('DISCUSSION_POLICY_CHECK_MISSING', '缺少宿主写入策略校验器，拒绝写入讨论评论。')
+    }
+    const prohibited = checkProhibition(policy, ref)
+    if (prohibited) {
+      const block = formatCommentWriteBlock({
+        code: 'explicit-prohibition',
+        error: prohibited.reason || '该工单/仓库/全局策略明确禁止写入讨论评论，未写入。',
+        issueKey: ref.key,
+        issueUrl: ref.url,
+      })
+      return { status: 'blocked', wrote: false, verified: false, blocked: true, effective: false, ref, gap: { code: block.code, message: block.reason, blocked: true, effective: false }, effects: { grantsPermission: false, changesRequirements: false, yieldsWriteOwnership: false } }
+    }
   }
 
   let receipt
@@ -975,7 +1099,7 @@ export function renderIssueDiscussionRead(result) {
   ]
   for (const c of comments) {
     const tag = c.planComment ? '[计划评论]' : (c.discussion?.valid ? `[讨论 ${c.discussion.kind} ${c.discussion.fromTicket} → ${c.discussion.toTicket}${c.discussion.replyTo ? ` replyTo=#${c.discussion.replyTo}` : ''}]` : '[普通评论]')
-    const excerpt = String(c.body ?? '').replace(/<!--[sS]*?-->/g, '').trim().slice(0, 300)
+    const excerpt = stripHtmlComments(c.body).trim().slice(0, 300)
     lines.push(`- ${tag} #${c.commentId ?? '?'}（${c.author ?? '未知作者'}）${c.url ? ` ${c.url}` : ''}${excerpt ? `\n  ${excerpt}` : ''}`)
   }
   return lines.join('\n')
@@ -1038,7 +1162,107 @@ export function createIssueCoordinationService({
     if (typeof canDeliver !== 'function') return true
     try { return canDeliver() !== false } catch { return false }
   }
+  const activeSends = new Set()
   const scopeKey = (spaceId, canonical) => `${spaceId}|${canonical}`
+
+  function messageMatchesDelivery(message, deliveryId) {
+    if (!message || typeof message !== 'object' || !nonEmpty(deliveryId)) return false
+    if (message.source?.kind !== ISSUE_COORDINATION_SOURCE_KIND) return false
+    const content = Array.isArray(message.content) ? message.content : []
+    return content.some(block => {
+      if (block?.type !== 'text' || typeof block.text !== 'string' || !block.text.startsWith(ISSUE_COORDINATION_PREFIX)) return false
+      try { return JSON.parse(block.text.slice(ISSUE_COORDINATION_PREFIX.length))?.deliveryId === deliveryId } catch { return false }
+    })
+  }
+
+  function eventMatchesDelivery(record, deliveryId) {
+    const event = record?.type === 'event' ? record.event : record
+    if (!event || typeof event !== 'object') return false
+    if (event.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)) {
+      return event.data.inserted.some(message => messageMatchesDelivery(message, deliveryId))
+    }
+    if (event.type === 'user/message' || event.type === 'user/retry') {
+      return messageMatchesDelivery(event.data?.message ?? event.data, deliveryId)
+    }
+    return false
+  }
+
+  function queueItemMatchesDelivery(item, deliveryId) {
+    if (!item || typeof item !== 'object') return false
+    return messageMatchesDelivery(item, deliveryId) || messageMatchesDelivery(item.message, deliveryId)
+  }
+
+  async function probeSendingDelivery(row) {
+    if (!nonEmpty(row?.targetSessionId)) return { verdict: 'not-sent' }
+    const sessionController = svc('sessionController')
+    if (!sessionController || typeof sessionController.events !== 'function') {
+      return { verdict: 'unreadable', reason: 'session-controller-unavailable' }
+    }
+    let page
+    try {
+      page = await sessionController.events(
+        { address: { kind: 'session', sessionId: row.targetSessionId }, maxMessages: 500 },
+        AbortSignal.timeout(10_000),
+      )
+    } catch (error) {
+      const msg = String(error?.message ?? error)
+      if (/not[- ]?found|missing|no such session/i.test(msg)) return { verdict: 'session-missing', reason: msg.slice(0, 200) }
+      return { verdict: 'unreadable', reason: msg.slice(0, 200) }
+    }
+    if (!page || typeof page !== 'object' || !Array.isArray(page.records)) {
+      return { verdict: 'unreadable', reason: 'event-log-unknown-shape' }
+    }
+    if (page.records.some(rec => eventMatchesDelivery(rec, row.id))) return { verdict: 'delivered' }
+    if (page.truncated === true || page.hasMore === true) {
+      return { verdict: 'unreadable', reason: 'event-log-truncated' }
+    }
+    if (page.hasMore !== false) {
+      return { verdict: 'unreadable', reason: 'event-log-completeness-unknown' }
+    }
+    if (typeof sessionController.state !== 'function') {
+      return { verdict: 'unreadable', reason: 'session-state-unavailable' }
+    }
+    let st
+    try {
+      st = await sessionController.state({ sessionId: row.targetSessionId }, AbortSignal.timeout(10_000))
+    } catch (error) {
+      return { verdict: 'unreadable', reason: String(error?.message ?? error).slice(0, 200) }
+    }
+    if (!st || typeof st !== 'object' || !Array.isArray(st.queue) || !Array.isArray(st.pendingInput)) {
+      return { verdict: 'unreadable', reason: 'session-state-unknown-shape' }
+    }
+    const pending = [...st.queue, ...st.pendingInput, ...(Array.isArray(st.queuedMessages) ? st.queuedMessages : [])]
+    if (pending.some(item => queueItemMatchesDelivery(item, row.id))) return { verdict: 'delivered' }
+    if (page.records.length === 0) {
+      return { verdict: 'unreadable', reason: 'event-log-empty' }
+    }
+    return { verdict: 'not-sent' }
+  }
+
+  async function reconcileSendingRows(runEpoch) {
+    let dirty = false
+    for (const rowId of Object.keys(document.deliveries)) {
+      if (runEpoch !== epoch) return
+      const row = document.deliveries[rowId]
+      if (!row || row.noticeStatus !== 'sending' || activeSends.has(rowId)) continue
+      const probe = await probeSendingDelivery(row)
+      if (runEpoch !== epoch) return
+      const current = document.deliveries[rowId]
+      if (!current || current.noticeStatus !== 'sending' || activeSends.has(rowId)) continue
+      const nowIso = isoOf(clock())
+      if (probe.verdict === 'delivered') {
+        document.deliveries[rowId] = { ...current, noticeStatus: 'delivered', noticeDeliveredAt: current.noticeDeliveredAt ?? nowIso, noticeError: null, updatedAt: nowIso }
+        dirty = true
+      } else if (probe.verdict === 'not-sent') {
+        document.deliveries[rowId] = { ...current, noticeStatus: 'pending', noticeError: 'reconciled-sending-not-landed', updatedAt: nowIso }
+        dirty = true
+      } else {
+        document.deliveries[rowId] = { ...current, noticeError: probe.reason ?? probe.verdict, updatedAt: nowIso }
+        dirty = true
+      }
+    }
+    if (dirty) persist()
+  }
 
   function recordLatestPlan(spaceId, canonical, entry, index) {
     const k = scopeKey(spaceId, canonical)
@@ -1137,44 +1361,50 @@ export function createIssueCoordinationService({
       noticeError: null,
       updatedAt: nowIso,
     }
-    document.deliveries[rowId] = sealed
-    persist()
-    if (runEpoch !== epoch) return
+    activeSends.add(rowId)
+    try {
+      document.deliveries[rowId] = sealed
+      persist()
+      if (runEpoch !== epoch) return
 
-    const outcome = await attemptNoticeDelivery({
-      sessionId: target.sessionId,
-      envelope: renderPointerReminder(sealed),
-      summary: `Hive 工单协同定位提醒：${sealed.issueKey}（${sealed.reason}）`,
-      agents: svc('agents'),
-      sessionController: svc('sessionController'),
-      sourceKind: ISSUE_COORDINATION_SOURCE_KIND,
-      canInject: () => {
-        if (runEpoch !== epoch || !deliveryAllowed()) return false
-        const cur = document.deliveries[rowId]
-        if (!cur || cur.noticeStatus !== 'sending') return false
-        const live = resolveCoordinationRecipient({
-          store, executionStore, intakeStore, managerHandoverStore, ownerHandoverStore,
-          workspaceRegistry: svc('workspaceRegistry'),
-          spaceId: sealed.spaceId, issueKey: routeIssueKey, preferRole: sealed.preferRole ?? 'executor',
-        })
-        return live?.ok === true && live.sessionId === target.sessionId
-      },
-    })
-    if (runEpoch !== epoch) return
-    const current = document.deliveries[rowId]
-    if (!current || current.noticeStatus !== 'sending') return
-    const doneIso = isoOf(clock())
-    document.deliveries[rowId] = {
-      ...current,
-      noticeStatus: outcome.status === 'cancelled-disabled' ? 'pending' : outcome.status,
-      noticeError: outcome.error ?? null,
-      noticeDeliveredAt: outcome.status === 'delivered' ? doneIso : (current.noticeDeliveredAt ?? null),
-      updatedAt: doneIso,
+      const outcome = await attemptNoticeDelivery({
+        sessionId: target.sessionId,
+        envelope: renderPointerReminder(sealed),
+        summary: `Hive 工单协同定位提醒：${sealed.issueKey}（${sealed.reason}）`,
+        agents: svc('agents'),
+        sessionController: svc('sessionController'),
+        sourceKind: ISSUE_COORDINATION_SOURCE_KIND,
+        canInject: () => {
+          if (runEpoch !== epoch || !deliveryAllowed()) return false
+          const cur = document.deliveries[rowId]
+          if (!cur || cur.noticeStatus !== 'sending') return false
+          const live = resolveCoordinationRecipient({
+            store, executionStore, intakeStore, managerHandoverStore, ownerHandoverStore,
+            workspaceRegistry: svc('workspaceRegistry'),
+            spaceId: sealed.spaceId, issueKey: routeIssueKey, preferRole: sealed.preferRole ?? 'executor',
+          })
+          return live?.ok === true && live.sessionId === target.sessionId
+        },
+      })
+      if (runEpoch !== epoch) return
+      const current = document.deliveries[rowId]
+      if (!current || current.noticeStatus !== 'sending') return
+      const doneIso = isoOf(clock())
+      document.deliveries[rowId] = {
+        ...current,
+        noticeStatus: outcome.status === 'cancelled-disabled' ? 'pending' : outcome.status,
+        noticeError: outcome.error ?? null,
+        noticeDeliveredAt: outcome.status === 'delivered' ? doneIso : (current.noticeDeliveredAt ?? null),
+        updatedAt: doneIso,
+      }
+      persist()
+    } finally {
+      activeSends.delete(rowId)
     }
-    persist()
   }
 
   async function flushPending(runEpoch) {
+    await reconcileSendingRows(runEpoch)
     if (!deliveryAllowed()) return
     for (const rowId of Object.keys(document.deliveries)) {
       if (runEpoch !== epoch) return
@@ -1215,8 +1445,7 @@ export function createIssueCoordinationService({
       if (!canonical) continue
       const spaceId = spaceIdForEvent(ev, store, intakeStore)
       if (!spaceId) continue
-      const space = typeof store?.getSpace === 'function' ? store.getSpace(spaceId) : null
-      if (space && spaceLifecycleOf(space) !== 'active') continue
+      if (!lookupActiveSpace(store, spaceId)) continue
       if (cls.tracksPlan && nonEmpty(ev.planDigest)) {
         if (recordLatestPlan(spaceId, canonical, ev, item.index)) changed = true
       }
@@ -1306,8 +1535,7 @@ export function createIssueCoordinationService({
     return enqueue(async runEpoch => {
       const nowMs = clock()
       const nowIso = isoOf(nowMs)
-      const space = typeof store?.getSpace === 'function' ? store.getSpace(spaceId) : null
-      if (space && spaceLifecycleOf(space) !== 'active') return
+      if (!lookupActiveSpace(store, spaceId)) return
       recordLatestPlan(spaceId, canonical, {
         at: nowIso,
         commentId,
@@ -1364,9 +1592,9 @@ export function createIssueCoordinationService({
     const reason = change.kind === 'question' ? 'discussion-question' : 'discussion-reply'
     return enqueue(async runEpoch => {
       const nowIso = isoOf(clock())
-      const space = typeof store?.getSpace === 'function' ? store.getSpace(spaceId) : null
-      if (space && spaceLifecycleOf(space) !== 'active') return
-      if (!isSameRepoActiveTicketIn({ space, targetIssueKey, threadRepoKey: repoKeyOfIssueKey(canonical), intakeStore, executionStore })) return
+      const space = lookupActiveSpace(store, spaceId)
+      if (!space) return
+      if (!isSameRepoActiveTicketIn({ space, targetIssueKey, threadRepoKey: repoKeyOfIssueKey(canonical)?.toLowerCase(), intakeStore, executionStore })) return
       if (!existingSemanticRow({ spaceId, issueKey: canonical, targetIssueKey, reason, commentId, digest: change.digest ?? null })) {
         const rowId = 'coord:' + sha256(`${spaceId}|${canonical}|local-disc|${commentId ?? 'na'}|${targetIssueKey}|${change.digest ?? ''}`).slice(0, 24)
         document.deliveries[rowId] = {
@@ -1426,7 +1654,7 @@ export function createIssueCoordinationService({
     const divisionMismatch = nonEmpty(expectedDivisionFingerprint) && nonEmpty(latestDivisionFingerprint) && expectedDivisionFingerprint !== latestDivisionFingerprint
     const stale = Boolean(digestMismatch || divisionMismatch)
     const rows = Object.values(document.deliveries).filter(r => r.spaceId === spaceId && ((r.targetIssueKey ?? r.issueKey) === canonical || r.issueKey === canonical))
-    const missedCount = rows.filter(r => ['pending', 'unavailable', 'unsupported'].includes(r.noticeStatus)).length
+    const missedCount = rows.filter(r => ['pending', 'sending', 'unavailable', 'unsupported'].includes(r.noticeStatus)).length
     const unreadDiscussions = rows.filter(r => (r.reason === 'discussion-question' || r.reason === 'discussion-reply') && r.targetIssueKey === canonical && r.noticeStatus !== 'superseded').length
     const pendingVerification = rows.filter(r => r.reason.startsWith('plan-comment-') && r.noticeStatus !== 'superseded').length
     const recipient = resolveCoordinationRecipient({
