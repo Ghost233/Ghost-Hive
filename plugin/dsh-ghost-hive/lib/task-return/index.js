@@ -7,6 +7,7 @@ import { spaceLifecycleOf } from '../store.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { evaluateVerificationEvidence, verificationNoticeLines, verificationKindLabel } from '../no-worktree.js'
 import { reuseBadgeText } from '../verification-reuse.js'
+import { activeCoordinationSessionId, resolveRootForIntake, resolveCoordinationRecipientForIntake } from '../coordination/main-issue-session.js'
 
 export const TASK_RETURN_NOTICE_KIND = 'hive-status'
 
@@ -120,17 +121,19 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
   }
 
   function resolveRecipient(space, intake, intakes) {
+    const coord = resolveCoordinationRecipientForIntake({ space, intake, intakes, fallback: intake.mainSessionId })
+    if (coord.route === 'main-issue-session' && coord.sessionId) return coord
     const spaceManager = managerSessionFor(store, intakeStore, space.id, intake.mainSessionId)
     if (intake.role === 'child' || intake.parentKey) {
-      const parent = intake.parentKey ? intakes.find(item => item.repoKey + '#' + item.number === intake.parentKey) : null
+      const parent = resolveRootForIntake(intake, intakes)
       const parentManager = space.managerSessionId ?? parent?.mainSessionId ?? spaceManager
-      return { sessionId: parentManager, route: 'manager' }
+      return { sessionId: parentManager, route: 'manager', rootKey: coord.rootKey, coordinationGeneration: null }
     }
     const initiator = intake.takeover?.sessionId ?? intake.mainSessionId
     if (spaceManager && initiator && initiator !== spaceManager) {
-      return { sessionId: initiator, route: 'requester' }
+      return { sessionId: initiator, route: 'requester', rootKey: coord.rootKey, coordinationGeneration: null }
     }
-    return { sessionId: spaceManager ?? initiator, route: 'manager' }
+    return { sessionId: spaceManager ?? initiator, route: 'manager', rootKey: coord.rootKey, coordinationGeneration: null }
   }
 
   function assertCallerAuthorized({ space, intake, recipientSessionId, fromSessionId, agent, isSubagent }) {
@@ -140,6 +143,9 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     }
     const managerSession = managerSessionFor(store, intakeStore, space.id, intake.mainSessionId)
     if (fromSessionId === recipientSessionId || fromSessionId === managerSession) return
+    const intakes = intakeStore?.listTakeovers?.() ?? []
+    const owningRoot = resolveRootForIntake(intake, intakes)
+    if (owningRoot && activeCoordinationSessionId(owningRoot) === fromSessionId) return
     const execution = executionStore?.getByIssue?.(intake.repoKey, intake.number)
     if (execution?.sessionId === fromSessionId) return
     const coordination = space.multiRepoMode ? space.coordinationRepo : space.repo
@@ -158,6 +164,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     const intakes = (intakeStore?.listTakeovers?.() ?? []).filter(item => item.spaceId === space.id)
     const managerSession = managerSessionFor(store, intakeStore, space.id, null)
     if (managerSession && fromSessionId === managerSession) return
+    if (intakes.some(item => !isCancelledIntake(item) && activeCoordinationSessionId(item) === fromSessionId)) return
     if (allSpaceRepos(space).some(repo => repo.owner?.sessionId === fromSessionId)) return
     if (intakes.some(item => !isCancelledIntake(item) && (item.takeover?.sessionId === fromSessionId || item.mainSessionId === fromSessionId))) return
     if (intakes.some(item => !isCancelledIntake(item) && executionStore?.getByIssue?.(item.repoKey, item.number)?.sessionId === fromSessionId)) return
@@ -216,7 +223,7 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     return [
       '[Hive 正式回传] ' + receipt.issueKey + '（' + receipt.title + '）',
       '来源会话：' + receipt.sourceSessionId + '（' + receipt.sourceKind + '）',
-      '接收方：' + receipt.recipientSessionId + '（' + (receipt.route === 'requester' ? '任务发起方' : '空间主管') + '）',
+      '接收方：' + receipt.recipientSessionId + '（' + (receipt.route === 'requester' ? '任务发起方' : receipt.route === 'main-issue-session' ? '主单协调会话' : '空间主管') + '）',
       ...verificationNoticeLines(receipt.verification),
       '结果：' + receipt.summary,
       '证据入口：',
@@ -281,6 +288,14 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
     const intakes = intakeStore.listTakeovers()
     const recipient = resolveRecipient(space, intake, intakes)
     if (!recipient.sessionId) throw new TaskReturnError('RECIPIENT_UNRESOLVED', `工单 ${intake.repoKey}#${intake.number} 无法确定接收方会话。`)
+    if (input.expectedCoordinationGeneration !== undefined && input.expectedCoordinationGeneration !== null) {
+      if (recipient.coordinationGeneration !== input.expectedCoordinationGeneration) {
+        throw new TaskReturnError('RECEIPT_CONFLICT', `主单会话代数已变化（回执 ${input.expectedCoordinationGeneration}，当前 ${recipient.coordinationGeneration ?? '未绑定'}），拒绝迟到回执串单。`)
+      }
+    }
+    if (nonEmptyString(input.expectedRootKey) && recipient.rootKey !== input.expectedRootKey.trim()) {
+      throw new TaskReturnError('RECEIPT_CONFLICT', `回执主单 ${input.expectedRootKey} 与工单归属主单 ${recipient.rootKey} 不一致，拒绝串单。`)
+    }
     const fromSessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
     assertCallerAuthorized({ space, intake, recipientSessionId: recipient.sessionId, fromSessionId, agent: input.agent, isSubagent: input.isSubagent })
     checkAssignment(intake)
@@ -393,6 +408,8 @@ export function createTaskReturnService({ stateDir, store, intakeStore, executio
       summary, evidence: cleanEvidence,
       sourceSessionId: fromSessionId, sourceKind: 'formal-task-result',
       recipientSessionId: recipient.sessionId, route: recipient.route,
+      ...(recipient.rootKey ? { rootKey: recipient.rootKey } : {}),
+      ...(recipient.coordinationGeneration != null ? { coordinationGeneration: recipient.coordinationGeneration } : {}),
       noticeId, at: now,
       intakeId, executionId, deliveryId,
       ...(verification ? { verification } : {}),

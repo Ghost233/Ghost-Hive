@@ -20,6 +20,7 @@ import { attemptNoticeDelivery } from '../reminders.js'
 import { HISTORY_RETENTION_MS, isHistoryExpired } from '../retention.js'
 import { spaceLifecycleOf } from '../store.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
+import { activeCoordinationSessionId, isCoordinationSessionUsable, isRetiredCoordinationSession, resolveRootForIntake, rootKeyOfRecord } from './main-issue-session.js'
 
 export const ISSUE_COORDINATION_PREFIX = '[HIVE-ISSUE-COORDINATION] '
 export const ISSUE_COORDINATION_SOURCE_KIND = 'hive-issue-coordination'
@@ -723,6 +724,17 @@ function authorizeDiscussionCaller({ listSpaces, workspaceRegistry, intakeStore,
   }
   if (repo.owner?.sessionId === sessionId) {
     return { role: 'owner', space, intake, repo, sessionId, fromTicket: ref.key, route: { repoPath: repo.workspacePath, expectedLogin: account.login } }
+  }
+  const allIntakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : [intake]
+  const owningRoot = resolveRootForIntake(intake, allIntakes)
+  if (owningRoot && isRetiredCoordinationSession(owningRoot, sessionId)) {
+    throw new IssueDiscussionError('DISCUSSION_SESSION_RETIRED', `会话 ${sessionId} 已从主单 ${rootKeyOfRecord(owningRoot)} 更换停用，拒绝继续读写讨论。`)
+  }
+  if (owningRoot && activeCoordinationSessionId(owningRoot) === sessionId) {
+    if (workspaceRegistry && !isCoordinationSessionUsable(space, sessionId, workspaceRegistry)) {
+      throw new IssueDiscussionError('DISCUSSION_ROUTE_MISMATCH', `主单会话 ${sessionId} 已离开协调工作区或已归档，拒绝读写讨论。`)
+    }
+    return { role: 'main-issue-session', space, intake, repo, sessionId, fromTicket: ref.key, rootKey: rootKeyOfRecord(owningRoot), route: { repoPath: repo.workspacePath, expectedLogin: account.login } }
   }
 
   const executions = typeof executionStore?.list === 'function' ? executionStore.list() : []

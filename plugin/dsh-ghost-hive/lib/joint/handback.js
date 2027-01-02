@@ -5,7 +5,8 @@
 // commit, so another version's result never counts toward the current delivery.
 
 import { parseIssueReference } from '../github-issue.js'
-import { OwnerIntegrationAuthorityError, authorizeRepoToolCall } from '../integration/owner-authority.js'
+import { OwnerIntegrationAuthorityError, authorizeRepoToolCall, authorizeMainIssueOrManagerSession, callerSessionId } from '../integration/owner-authority.js'
+import { activeCoordinationSessionId, resolveCoordinationRecipientForIntake } from '../coordination/main-issue-session.js'
 import { JointSourceError, normalizeJointPhase } from '../joint-source.js'
 import { finalCandidateGate } from '../final-candidate.js'
 import { spaceLifecycleOf } from '../store.js'
@@ -69,10 +70,14 @@ export async function handbackJointEvidence({
   if (spaceLifecycleOf(space) !== 'active') {
     throw new JointSourceError('SPACE_NOT_ACTIVE', '空间当前为 ' + spaceLifecycleOf(space) + '，不登记联验证据；零写入。')
   }
-  const authority = await authorizeRepoToolCall({
-    space, intake, agent, workspaceRegistry, sessionController, intakeStore,
-    expectedRepoKey: null, signal,
-  })
+  const caller = callerSessionId(agent)
+  const isMainIssueCaller = Boolean(caller) && activeCoordinationSessionId(intake) === caller
+  const authority = isMainIssueCaller
+    ? authorizeMainIssueOrManagerSession({ space, rootIntake: intake, targetIntake: intake, agent, workspaceRegistry, intakeStore })
+    : await authorizeRepoToolCall({
+        space, intake, agent, workspaceRegistry, sessionController, intakeStore,
+        expectedRepoKey: null, signal,
+      })
   const mainKey = intake.repoKey
   const mainNumber = intake.number
   const main = { spaceId: space.id, mainKey, mainNumber }
@@ -101,12 +106,19 @@ export async function handbackJointEvidence({
     } catch { currentCandidate = null }
   }
   const candidateBound = currentCandidate !== null && currentCandidate.headCommit === evidence.commit
+  const feedbackTarget = resolveCoordinationRecipientForIntake({
+    space, intake, intakes: intakeStore?.listTakeovers?.() ?? [intake],
+  })
   return {
     evidence,
     handback: {
       actor: authority.kind,
-      role: authority.kind === 'repo-owner' ? 'repo-owner' : 'manager',
-      actorSessionId: authority.ownerSessionId ?? authority.managerSessionId ?? null,
+      role: authority.kind === 'repo-owner' ? 'repo-owner' : authority.kind === 'main-issue-session' ? 'main-issue-session' : 'manager',
+      actorSessionId: authority.ownerSessionId ?? authority.sessionId ?? authority.managerSessionId ?? null,
+      rootKey: feedbackTarget.rootKey,
+      coordinationSessionId: feedbackTarget.route === 'main-issue-session' ? feedbackTarget.sessionId : null,
+      coordinationGeneration: feedbackTarget.coordinationGeneration,
+      feedbackTarget: { sessionId: feedbackTarget.sessionId, route: feedbackTarget.route },
       repoKey: repo,
       jointId: scenario,
       phase,

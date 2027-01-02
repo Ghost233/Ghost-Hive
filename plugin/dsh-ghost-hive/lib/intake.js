@@ -1,5 +1,6 @@
 import { callerDirectory } from './workspace.js'
 import { authorizeManagerSession } from './integration/owner-authority.js'
+import { activeCoordinationSessionId, resolveRootForIntake } from './coordination/main-issue-session.js'
 import { managerInstruction, managerProof } from './manager-instruction.js'
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -2827,6 +2828,16 @@ export async function executeProgressQuery({
     if (!caller) {
       throw new IssueIntakeError('SPACE_ACCESS_DENIED', `当前会话不属于接管 ${ref.owner}/${ref.repo}#${ref.number} 的来源空间，拒绝跨空间查询或追加流水。`)
     }
+    const callerSessionId = agent.session.id
+    const allIntakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
+    const isSpaceManager = caller.space.managerSessionId === callerSessionId
+    const isRepoOwner = allSpaceRepos(caller.space).some(repo => repo?.owner?.sessionId === callerSessionId)
+    if (!isSpaceManager && !isRepoOwner && intakeStore?.hasActiveCoordinationSession?.(callerSessionId)) {
+      const owningRoot = resolveRootForIntake(existing, allIntakes)
+      if (!owningRoot || activeCoordinationSessionId(owningRoot) !== callerSessionId) {
+        throw new IssueIntakeError('MAIN_ISSUE_SCOPE_FORBIDDEN', `主单会话 ${callerSessionId} 无权查询其他主单工单 ${ref.owner}/${ref.repo}#${ref.number}。`)
+      }
+    }
   }
   // The explicit offline-reconcile command takes the same read-only path for
   // every plan shape: dependency re-check never runs before the saved episode
@@ -2921,9 +2932,16 @@ export async function executeScopeAdjustment({
   }
   const { space } = caller
   const sessionId = agent.session.id
-  const claimMainSession = mainSessionClaim(space, caller.repo)
+  const isBoundCoordSession = activeCoordinationSessionId(rootRecord) === sessionId
+  if (isBoundCoordSession) {
+    const header = agent?.session?.header ?? null
+    if (header && (header.origin === 'subagent' || header.parentSession || (header.delegationDepth ?? 0) > 0)) {
+      throw new IssueIntakeError('MAIN_SESSION_REQUIRED', '请在主单原生主会话中调整范围，子代理不能代为操作。')
+    }
+  }
+  const claimMainSession = !isBoundCoordSession && mainSessionClaim(space, caller.repo)
   if (claimMainSession) assertSpaceMainSession(intakeStore, space, sessionId)
-  if (!claimMainSession && !rootRecord.mainSessionId) {
+  if (!claimMainSession && !isBoundCoordSession && !rootRecord.mainSessionId) {
     throw new IssueIntakeError('MAIN_SESSION_REQUIRED', '请在该迭代的总管主会话中调整在途范围。')
   }
   const model = agent.model?.current?.() ?? null

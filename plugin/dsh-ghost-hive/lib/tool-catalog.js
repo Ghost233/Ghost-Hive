@@ -8,6 +8,7 @@ const groups = {
   space: 'create_space enable_multi_repo bind_workspace resolve_issue_owner update_owner',
   lifecycle: 'lifecycle pause_space archive_space resume_space unbind_space',
   manager: 'query_issue_progress read_project_map consult_owner takeover_issue plan_iteration',
+  'main-issue-session': 'query_issue_progress read_issue_discussion post_issue_discussion record_joint_evidence return_task_result',
   owner: 'query_issue_progress owner_arrange_tasks exchange read_project_map return_task_result',
   execution: 'query_issue_progress exchange register_wait record_work return_task_result',
   review: 'read_review submit_review_round request_review_fix record_work',

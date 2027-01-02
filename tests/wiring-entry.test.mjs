@@ -54,9 +54,9 @@ test('role changes refresh defaults and optional groups replace each other', asy
   captured.forEach(catalog.register)
   catalog.install()
   const agent = { id: 'test' }
-  for (const [next, name] of Object.entries({ manager: 'plan_iteration', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
+  for (const [next, name] of Object.entries({ manager: 'plan_iteration', 'main-issue-session': 'read_issue_discussion', owner: 'owner_arrange_tasks', execution: 'register_wait', review: 'submit_review_round', arbitration: 'submit_adjudication' })) {
     role = next
-    const count = { manager: 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
+    const count = { manager: 6, 'main-issue-session': 6, owner: 6, execution: 6, review: 5, arbitration: 4 }[role]
     if (role === 'review') {
       const picker = source.get('hive_tools', agent)
       assert.match(picker.description, /Read work records: records/)
@@ -73,6 +73,13 @@ test('role changes refresh defaults and optional groups replace each other', asy
     }
     await picker.execute({ group: 'default' }, { agent })
     if (role === 'review') for (const other of ['start_issue_review', 'resubmit_review', 'submit_adjudication']) assert.equal(source.get('hive_' + other, agent), undefined)
+    if (role === 'main-issue-session') {
+      assert.equal(source.get('hive_adjust_inflight_scope', agent), undefined)
+      await picker.execute({ group: 'coordination' }, { agent })
+      assert.ok(source.get('hive_adjust_inflight_scope', agent))
+      assert.ok(source.getAll(agent).length <= 12, 'main-issue-session/coordination')
+      await picker.execute({ group: 'default' }, { agent })
+    }
     assert.ok(source.get('hive_' + name, agent))
   }
   assert.equal(source.get('hive_submit_review_round', agent), undefined)

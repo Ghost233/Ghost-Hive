@@ -140,7 +140,7 @@ test('account pinning uses the bundled script, verifies the origin and never cha
 
 test('HiveRemoteService exposes valid plain-JS Remote markers for Gateway source-mode discovery', () => {
   const markers = remoteMethods(Object.create(HiveRemoteService.prototype))
-  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxRetryPreparation', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization', 'ownerTasks', 'submitOwnerTask', 'ownerTaskAction', 'cancelIssues', 'boardEventsStream'])
+  assert.deepEqual(markers.map(m => m.method), ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'mainIssueChat', 'newMainIssueChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxRetryPreparation', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization', 'ownerTasks', 'submitOwnerTask', 'ownerTaskAction', 'cancelIssues', 'boardEventsStream'])
   for (const marker of markers) assert.equal(marker.invocation.kind, 'direct')
 })
 
@@ -150,13 +150,29 @@ test('real Gateway SRC signature registration accepts every HiveRemoteService Re
     ctx: { typert: { lookups: { definitions: () => [] }, contexts: { getHost: () => undefined } } },
   })
   const binding = { service, serviceKey: 'hiveRemote', namespace: 'hive' }
+  const byMethod = new Map()
   for (const marker of remoteMethods(service)) {
     const endpoint = `hive/${marker.method}`
     const descriptor = gateway.srcDescriptor(binding, marker, marker.method, endpoint)
     assert.equal(descriptor.namespace, 'hive', endpoint)
     assert.equal(descriptor.method, marker.method, endpoint)
     assert.equal(descriptor.parameters.every(parameter => parameter.source === 'json'), true, endpoint)
+    byMethod.set(marker.method, { marker, descriptor })
   }
+  const mainChat = byMethod.get('mainIssueChat')
+  assert.equal(mainChat.marker.invocation.kind, 'direct')
+  assert.equal(mainChat.marker.mode, undefined)
+  assert.equal(mainChat.descriptor.id, 'src:hiveRemote#hive/mainIssueChat')
+  assert.deepEqual(mainChat.descriptor.result, { mode: 'src-json' })
+  assert.deepEqual(mainChat.descriptor.parameters.map(p => p.name), ['repoKey', 'number'])
+  assert.deepEqual(mainChat.descriptor.parameters.map(p => p.wire), ['repoKey', 'number'])
+  const newMainChat = byMethod.get('newMainIssueChat')
+  assert.equal(newMainChat.marker.invocation.kind, 'direct')
+  assert.equal(newMainChat.marker.mode, undefined)
+  assert.equal(newMainChat.descriptor.id, 'src:hiveRemote#hive/newMainIssueChat')
+  assert.deepEqual(newMainChat.descriptor.result, { mode: 'src-json' })
+  assert.deepEqual(newMainChat.descriptor.parameters.map(p => p.name), ['repoKey', 'number', 'expectedSessionId'])
+  assert.deepEqual(newMainChat.descriptor.parameters.map(p => p.wire), ['repoKey', 'number', 'expectedSessionId'])
 })
 
 test('scheduling gateway accepts explicit owner confirmation, rejects unprivileged requests', async () => {

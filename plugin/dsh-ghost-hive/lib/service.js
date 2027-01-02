@@ -31,6 +31,7 @@ import { summarizeRawInspectionHistory } from './inspection-history.js'
 import { readSessionEvents } from './execution.js'
 import { isHistoryExpired } from './retention.js'
 import { MAX_EVENT_PROMPT } from './automation/event-rules.js'
+import { activeCoordinationSessionId, isMainIssueRoot, mainIssueSessionGuidance } from './coordination/main-issue-session.js'
 
 const execFileAsync = promisify(execFile)
 const SERVICE_KEY = 'hiveRemote'
@@ -119,6 +120,114 @@ function runManagerExclusive(service, spaceId, fn) {
   return current.finally(() => {
     if (service.managerLocks.get(spaceId) === current) service.managerLocks.delete(spaceId)
   })
+}
+function runMainIssueExclusive(service, key, fn) {
+  service.mainIssueLocks ??= new Map()
+  const previous = service.mainIssueLocks.get(key) ?? Promise.resolve()
+  const current = previous.catch(() => {}).then(fn)
+  service.mainIssueLocks.set(key, current)
+  return current.finally(() => {
+    if (service.mainIssueLocks.get(key) === current) service.mainIssueLocks.delete(key)
+  })
+}
+function inspectMainIssueTarget(service, repoKey, number, { allowArchived = false } = {}) {
+  const key = typeof repoKey === 'string' ? repoKey.trim() : ''
+  const issueNumber = Number(number)
+  if (!key || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
+    throw new RemoteError('hive/invalid-issue', '请提供完整仓库键 repoKey 与正整数工单编号。', {})
+  }
+  const root = service.intakeStore?.getTakeover?.({ repoKey: key, number: issueNumber }) ?? null
+  const refKey = `${key}#${issueNumber}`
+  if (!root) throw new RemoteError('hive/issue-not-found', `工单 ${refKey} 尚未被 Hive 接管。`, {})
+  const ref = { host: root.host, owner: root.owner, repo: root.repo, repoKey: root.repoKey, number: root.number, key: refKey }
+  if (!isMainIssueRoot(root)) throw new RemoteError('hive/main-issue-required', `工单 ${ref.key} 不是协调主单，不能打开主单会话。`, {})
+  const space = service.store.getSpace(root.spaceId)
+  if (!space || spaceLifecycleOf(space) !== 'active') throw new RemoteError('hive/space-inactive', '空间不存在或未处于 active 状态。', {})
+  const repo = space.multiRepoMode ? space.coordinationRepo : space.repo
+  const workspace = service.registry.list().find(item => item.id === repo?.workspaceId)
+  if (!matchesBinding(service.registry, workspace, repo)) throw new RemoteError('hive/workspace-unbound', '请先核对并绑定协调工作区。', {})
+  const sessionId = activeCoordinationSessionId(root)
+  if (sessionId) {
+    if (!Array.isArray(workspace.sessionIds) || !workspace.sessionIds.includes(sessionId)) {
+      throw new RemoteError('hive/main-issue-session-invalid', `主单会话 ${sessionId} 已离开协调工作区，请核对或更换会话。`, { sessionId, workspaceId: workspace.id })
+    }
+    if (!allowArchived && isSessionArchived(service.registry, sessionId)) {
+      throw new RemoteError('hive/main-issue-session-archived', `主单会话已归档（${sessionId}）。请取消归档或发起新的主单会话。`, { sessionId, workspaceId: workspace.id })
+    }
+  }
+  return { ref, root, space, repo, workspace, sessionId }
+}
+function assertDistinctMainIssueSession(service, space, rootKey, sessionId) {
+  const intakes = service.intakeStore?.listTakeovers?.() ?? []
+  const managerClaim = resolveSpaceManagerClaim(space, intakes)
+  if (space.managerSessionId === sessionId || managerClaim.sessionId === sessionId) throw new RemoteError('hive/main-issue-session-conflict', '新主单会话与空间主管冲突。', {})
+  if (allSpaceRepos(space).some(repo => repo?.owner?.sessionId === sessionId)) throw new RemoteError('hive/main-issue-session-conflict', '新主单会话与仓库负责人冲突。', {})
+  const executions = service.executionStore?.list?.() ?? []
+  if (executions.some(item => item?.spaceId === space.id && item?.seats?.at(-1)?.status === 'held' && item?.sessionId === sessionId)) {
+    throw new RemoteError('hive/main-issue-session-conflict', '新主单会话与在途执行会话冲突。', {})
+  }
+  const other = intakes.find(item => item?.spaceId === space.id && `${item.repoKey}#${item.number}` !== rootKey && activeCoordinationSessionId(item) === sessionId)
+  if (other) throw new RemoteError('hive/main-issue-session-conflict', `新主单会话已绑定主单 ${other.repoKey}#${other.number}。`, {})
+}
+function hasMainIssueGuidance(agent, noticeId) {
+  const inbox = agent?.inbox
+  if (Array.isArray(inbox)) return inbox.some(item => item?.id === noticeId)
+  if (Array.isArray(inbox?.nextStep) && inbox.nextStep.some(item => item?.id === noticeId)) return true
+  if (Array.isArray(inbox?.nextTurn) && inbox.nextTurn.some(item => item?.id === noticeId)) return true
+  return false
+}
+async function finalizeMainIssueSession(service, { ref, space, root, sessionId, agent, skipRename = false }) {
+  const title = `${space.name} · #${root.number} ${String(root.title ?? '').trim()}`.trim().slice(0, 80)
+  if (!skipRename) {
+    try { await service.ctx.sessionController.rename({ sessionId, title }) } catch { /* committed session keeps its binding */ }
+  }
+  const generation = root.coordinationSession?.generation ?? 1
+  const noticeId = `hive-main-guidance-${ref.key}-g${generation}`
+  if (hasMainIssueGuidance(agent, noticeId)) return false
+  try {
+    const managerSessionId = resolveSpaceManagerClaim(space, service.intakeStore?.listTakeovers?.() ?? []).sessionId ?? space.managerSessionId ?? null
+    const text = mainIssueSessionGuidance({ spaceId: space.id, rootKey: ref.key, title: root.title ?? '', managerSessionId })
+    const receipt = agent.inject({ id: noticeId, role: 'user', content: [{ type: 'text', text }], source: { kind: 'hive-status', form: 'notice', summary: 'Hive 协调主单职责' } })
+    if (receipt === false || receipt?.accepted === false) return true
+    return false
+  } catch {
+    return true
+  }
+}
+async function reuseVerifiedMainIssueSession(service, target) {
+  const { ref, space, root, workspace, sessionId } = target
+  const generation = root.coordinationSession.generation
+  const wasPending = root.coordinationSession.status === 'guidance-pending'
+  if (!wasPending) {
+    return {
+      sessionId,
+      rootKey: ref.key,
+      generation,
+      workspaceId: workspace.id,
+      reused: true,
+      created: false,
+      guidancePending: false,
+    }
+  }
+  let agent = null
+  try {
+    const resolved = await service.ctx.sessionController?.resolveAgent?.(sessionId)
+    agent = resolved?.agent ?? resolved ?? null
+  } catch { agent = null }
+  const stillPending = !agent ? true : await finalizeMainIssueSession(service, { ref, space, root, sessionId, agent, skipRename: true })
+  if (!stillPending) {
+    service.intakeStore.updateCoordinationSessionStatus({ ref, spaceId: space.id, sessionId, status: 'active' })
+  }
+  return {
+    sessionId,
+    rootKey: ref.key,
+    generation,
+    workspaceId: workspace.id,
+    reused: true,
+    created: false,
+    guidancePending: stillPending,
+    guidanceRetried: true,
+  }
 }
 function inspectManagerTarget(service, spaceId, { allowArchived = false } = {}) {
   const space = service.store.getSpace(spaceId)
@@ -1609,6 +1718,75 @@ export class HiveRemoteService extends TypertRemoteService {
     try { return await pending } finally { this.managerOpens.delete(spaceId) }
   }
 
+  /** Open or reuse the real native coordination session for ONE root main issue (#334). Never alters space.managerSessionId. */
+  async mainIssueChat(repoKey, number) {
+    const lockKey = `${typeof repoKey === 'string' ? repoKey.trim() : ''}#${Number(number)}`
+    this.mainIssueOpens ??= new Map()
+    if (this.mainIssueOpens.has(lockKey)) return this.mainIssueOpens.get(lockKey)
+    const pending = runMainIssueExclusive(this, lockKey, async () => {
+      const initial = inspectMainIssueTarget(this, repoKey, number)
+      if (initial.sessionId) return reuseVerifiedMainIssueSession(this, initial)
+      const { ref, space, repo } = initial
+      const workspaceId = repo.workspaceId
+      const model = await resolveManagerModel(this, space.id, repo)
+      const before = inspectMainIssueTarget(this, repoKey, number)
+      if (before.sessionId) return reuseVerifiedMainIssueSession(this, before)
+      if (before.repo.workspaceId !== workspaceId) throw new Error('协调工作区已变更，请重试。')
+      const { sessionId, agent } = await prepareNewManagerSession(this, { workspaceId, model })
+      const latest = inspectMainIssueTarget(this, repoKey, number)
+      if (latest.sessionId) return reuseVerifiedMainIssueSession(this, latest)
+      if (latest.repo.workspaceId !== workspaceId || !latest.workspace.sessionIds?.includes(sessionId)) throw new Error('主单会话不在协调工作区。')
+      assertDistinctMainIssueSession(this, latest.space, ref.key, sessionId)
+      const saved = this.intakeStore.setCoordinationSession({ ref, spaceId: latest.space.id, sessionId, workspaceId, expectedSessionId: '', reason: 'opened', status: 'active' })
+      const guidancePending = await finalizeMainIssueSession(this, { ref, space: latest.space, root: saved.record, sessionId, agent })
+      if (guidancePending) this.intakeStore.updateCoordinationSessionStatus({ ref, spaceId: latest.space.id, sessionId, status: 'guidance-pending' })
+      return { sessionId, rootKey: ref.key, generation: saved.record.coordinationSession.generation, workspaceId, reused: false, created: true, guidancePending }
+    }).catch(error => { throw toRemoteError(error) })
+    this.mainIssueOpens.set(lockKey, pending)
+    try { return await pending } finally { this.mainIssueOpens.delete(lockKey) }
+  }
+
+  /** Switch a root main issue to a fresh native coordination session with CAS expectedSessionId (#334). Retires the old session. */
+  async newMainIssueChat(repoKey, number, expectedSessionId) {
+    if (typeof expectedSessionId !== 'string') {
+      throw new RemoteError('hive/invalid-expected-session', 'expectedSessionId 必须是字符串（未绑定时传空字符串）。', {})
+    }
+    const lockKey = `${typeof repoKey === 'string' ? repoKey.trim() : ''}#${Number(number)}`
+    try {
+      return await runMainIssueExclusive(this, lockKey, async () => {
+        const initial = inspectMainIssueTarget(this, repoKey, number, { allowArchived: true })
+        if ((initial.sessionId ?? '') !== expectedSessionId) {
+          throw new RemoteError('hive/main-issue-session-changed', '主单会话已变更，请刷新后重试。', { expectedSessionId, currentSessionId: initial.sessionId })
+        }
+        const { ref, repo } = initial
+        const workspaceId = repo.workspaceId
+        const model = await resolveManagerModel(this, initial.space.id, repo)
+        const before = inspectMainIssueTarget(this, repoKey, number, { allowArchived: true })
+        if ((before.sessionId ?? '') !== expectedSessionId || before.repo.workspaceId !== workspaceId) {
+          throw new RemoteError('hive/main-issue-session-changed', '主单会话或工作区已变更，请刷新后重试。', {})
+        }
+        const { sessionId, agent } = await prepareNewManagerSession(this, { workspaceId, model })
+        const latest = inspectMainIssueTarget(this, repoKey, number, { allowArchived: true })
+        if ((latest.sessionId ?? '') !== expectedSessionId || latest.repo.workspaceId !== workspaceId || !latest.workspace.sessionIds?.includes(sessionId)) {
+          throw new RemoteError('hive/main-issue-session-changed', '主单会话或工作区已变更，请刷新后重试。', {})
+        }
+        if (latest.sessionId && sessionId === latest.sessionId) throw new Error('新主单会话与原会话相同，请重试。')
+        assertDistinctMainIssueSession(this, latest.space, ref.key, sessionId)
+        const saved = this.intakeStore.setCoordinationSession({ ref, spaceId: latest.space.id, sessionId, workspaceId, expectedSessionId, reason: expectedSessionId ? 'switched' : 'opened', status: 'active' })
+        const guidancePending = await finalizeMainIssueSession(this, { ref, space: latest.space, root: saved.record, sessionId, agent })
+        if (guidancePending) this.intakeStore.updateCoordinationSessionStatus({ ref, spaceId: latest.space.id, sessionId, status: 'guidance-pending' })
+        return {
+          sessionId,
+          previousSessionId: latest.sessionId ?? null,
+          rootKey: ref.key,
+          generation: saved.record.coordinationSession.generation,
+          workspaceId,
+          guidancePending,
+        }
+      })
+    } catch (error) { throw toRemoteError(error) }
+  }
+
   /** Start a fresh project-manager session, handing over from the current (even archived) manager without unarchiving or copying history. */
   async newManagerChat(spaceId, expectedSessionId) {
     if (typeof spaceId !== 'string' || !spaceId.trim()) {
@@ -2127,7 +2305,7 @@ export class HiveRemoteService extends TypertRemoteService {
   }
 }
 
-const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxRetryPreparation', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization', 'ownerTasks', 'submitOwnerTask', 'ownerTaskAction', 'cancelIssues']
+const REMOTE_EXPORTS = ['inspectionHistory', 'inspectionSession', 'inspectionTargets', 'inspectionSetTargetPaused', 'inspectionCheckNow', 'snapshot', 'inspectWorkspace', 'repositoryAccount', 'branches', 'createSpace', 'updateSpace', 'managerChat', 'newManagerChat', 'mainIssueChat', 'newMainIssueChat', 'managerHandoverStatus', 'managerHandover', 'managerConfigure', 'managerBrief', 'managerOldSession', 'managerResultArrive', 'managerResults', 'managerResultDeliver', 'managerRecover', 'managerRecoverSession', 'managerRecoveryStatus', 'ownerHandoverStatus', 'ownerHandover', 'ownerConfigure', 'ownerBrief', 'ownerOldSession', 'ownerConsultations', 'ownerRecover', 'ownerRecoverSession', 'ownerRecoveryStatus', 'deleteSpace', 'enableMultiRepo', 'bindWorkspace', 'setRepoDescriptionInitOnBind', 'updateRepository', 'board', 'capacity', 'setCapacityDefault', 'setCapacityOverride', 'setReviewCapacityDefault', 'setReviewCapacityOverride', 'setCapacityPaused', 'schedulingStatus', 'changeScheduling', 'stopIssue', 'continueIssue', 'taskDetail', 'adjustTaskPriority', 'inbox', 'suggestions', 'inboxPriority', 'inboxAnswerPending', 'reminderRules', 'saveReminderRule', 'setReminderRuleEnabled', 'deleteReminderRule', 'eventNotificationRules', 'saveEventNotificationRule', 'setEventNotificationRuleEnabled', 'deleteEventNotificationRule', 'handoff', 'inboxRetryPreparation', 'inboxDecide', 'inboxMarkRead', 'onboarding', 'setServiceModel', 'completeOnboarding', 'skipOnboarding', 'capabilities', 'markInboxRead', 'actionAuthorization', 'ownerTasks', 'submitOwnerTask', 'ownerTaskAction', 'cancelIssues']
 for (const method of REMOTE_EXPORTS) {
   Remote({ name: method })(HiveRemoteService.prototype[method], {
     name: method,

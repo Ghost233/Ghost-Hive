@@ -1338,6 +1338,8 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
   const integrationHandoff = createIntegrationHandoff({
     store, intakeStore, executionStore, reviewStore, executionPrStore, workRecordStore, coalesce,
     authorizeManager: record => authorizeQueueAdjustment({ sessionId: record.mainSessionId, record }) === 'manager',
+    workspaceRegistry: () => svc('workspaceRegistry'),
+    managerHandoverStore,
   })
   const afterWorkRecords = async result => {
     for (const row of result.results ?? [result]) {
@@ -2861,11 +2863,13 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
     if (executionStore.hasSession?.(id)) return 'execution'
     const role = store.toolRole(id)
     if (role) return role
+    if (intakeStore.hasActiveCoordinationSession?.(id)) return 'main-issue-session'
     if (participationStore.hasSession(id)) return 'participation'
   }
   const catalogTools = createHiveCatalog(svc('tools'), toolRole)
   installManagedTimelineIsolation(ctx, id => Boolean(toolRole(id))
     || executionStore.hasSession(id, { includeHistory: true })
+    || Boolean(intakeStore.hasActiveCoordinationSession?.(id, { includeHistory: true }))
     || participationStore.hasSession(id, { includeDispatching: true })
     || supervisionSessions.store.hasSession(id))
   for (const spec of createSuggestionToolSpecs({ suggestions })) catalogTools.register(defineTool(spec))
