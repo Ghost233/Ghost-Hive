@@ -1,6 +1,7 @@
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { matchesBinding } from '../workspace.js'
 import { nativeWorkQueue } from '../reuse/executor-reuse.js'
+import { assertMainIssueSessionAuthorized } from '../coordination/main-issue-session.js'
 
 export class OwnerIntegrationAuthorityError extends Error {
   constructor(code, message) {
@@ -149,6 +150,11 @@ export function authorizeManagerSession({ space, intake = null, agent, workspace
   if (!findBoundWorkspace(workspaceRegistry, caller, primaryBinding(space))) throw new OwnerIntegrationAuthorityError('MANAGER_WORKSPACE_MISMATCH', `主管会话 ${caller} 不属于空间绑定工作区，拒绝操作。`)
   if (intake && expectedRepoKey !== null && intake.repoKey !== expectedRepoKey) throw new OwnerIntegrationAuthorityError('REPO_MISMATCH', '目标工单不属于本次受控仓库。')
   return { kind: 'manager', spaceId: space.id, managerSessionId: caller, verifiedAt: new Date().toISOString() }
+}
+
+/** Scoped main-issue session OR single current space manager for one root and its children (#334). Final acceptance keeps authorizeManagerSession. */
+export function authorizeMainIssueOrManagerSession({ space, rootIntake, targetIntake = rootIntake, agent, workspaceRegistry, intakeStore = null }) {
+  return assertMainIssueSessionAuthorized({ space, rootIntake, targetIntake, agent, workspaceRegistry, intakeStore })
 }
 
 /**

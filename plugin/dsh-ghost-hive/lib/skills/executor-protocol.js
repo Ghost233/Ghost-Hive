@@ -16,7 +16,7 @@ export const EXECUTOR_PROTOCOL = Object.freeze({
   skills: '专业能力：按需复用仓内已提供的专业 Skill、仓库规范（AGENTS.md、CLAUDE.md、README、CONTRIBUTING.md）、公共契约与测试脚本。跨仓接口以原单指定的 API-Doc、Proto 和需求为准，契约缺失或有歧义时反馈给负责人，不从他仓内部实现推断契约；不要求整套第三方 Skill，不安装插件或第三方 Skill、不改用户配置。强制规范优先；尊重人工调用限制：仅人工调用或未对本会话开放的 Skill（如 modelInvocable=false）不得自行调用。',
   autonomy: '自主与边界：自主选择实现、验证步骤与临时子代理，并亲自核实、整合其结果；新增正式任务、调整他人范围、跨仓契约变化、业务取舍或扩权交负责人协调，不自行猜测放行。子代理内部检查与自查不替代 Hive 的正式独立审查。',
   delivery: '提交结果：提交本单干净候选与真实可核验证据（前台测试命令首行 # [HIVE-TEST] 及退出码），由 Hive 核实并安排正式独立审查；聊天声明不算完成。',
-  recipients: '接收人：最终成果交 Hive 核实并安排正式独立审查；联调/证据用 hive_exchange 发给完整工单 owner/repo#N 对应执行者；咨询、范围或契约事项交本仓负责人（target=owner 或仓库标识）。对方未开工、等待资源或已完成时转询负责人，不为咨询启动开发。',
+  recipients: '接收人：最终成果交 Hive 核实并安排正式独立审查；同仓提问与回复按需经 hive_tools({ group: "discussion" }) 加载后，优先用 hive_post_issue_discussion 直接写在相关 Issue（明确引用对方完整工单号 owner/repo#N），收到定位提醒后用 hive_read_issue_discussion 按链接只读重读，已读不等于同意让出修改权，无评论权限须报阻塞且未写入的口头结论不生效；联调/证据在途仍可用 hive_exchange 发给对端执行者，咨询、范围或契约事项交本仓负责人（target=owner 或仓库标识）。对方未开工、等待资源或已完成时转询负责人，不为咨询启动开发。',
   reentry: '切回旧单：只按本单原单重新核对目的、原始入口、当前目录、分支、候选、必要证据和交接对象；前一单的临时要求与授权不得串入本单，历史对话、旧结论和未提交改动只作待核实资料。',
 })
 

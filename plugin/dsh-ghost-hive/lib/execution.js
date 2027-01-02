@@ -6,6 +6,9 @@ import { planManualGate, summarizeUserTurns, boardContinueAutomaticIds } from '.
 import { redactSensitiveText } from './redact.js'
 import { structuredFailureOf } from './model-limits.js'
 import { executorWakeLines, executorContextBoundaryLines } from './skills/executor-protocol.js'
+import { buildIssueCoordinationBoundaryLines, assembleDispatchCoordination } from './coordination/issue-discussion.js'
+import { verifyHandoffBaseline } from './owner/arrangement-service.js'
+import { readRepoIdentity, resolveMatchSets } from './owner/repo-issues.js'
 import { inspectWorktree, prepareDispatchReuse, prepareSwitchBack, reusedSessionGuard, nativeWorkQueue } from './reuse/executor-reuse.js'
 import { assertStandaloneScene } from './standalone/scene.js'
 import {
@@ -279,7 +282,7 @@ function executorAutonomyLines() {
   ]
 }
 
-export function buildDispatchPrompt({ record, deliveryId, instruction, intake = null }) {
+export function buildDispatchPrompt({ record, deliveryId, instruction, intake = null, coordination = null }) {
   const isNoWorktree = record.worktreeMode === 'no-worktree'
   const lines = isNoWorktree
     ? [
@@ -318,6 +321,15 @@ export function buildDispatchPrompt({ record, deliveryId, instruction, intake = 
         : '- 未提交改动归属：暂离时工作树干净',
       `- 后续入口：${nextEntry.issueKey ?? record.issueKey}${nextEntry.originalUrl ?? intake?.url ? '（' + (nextEntry.originalUrl ?? intake?.url) + '）' : ''}，目录 ${nextEntry.worktreePath ?? record.worktreePath}，分支 ${nextEntry.branch ?? record.branch}`,
     )
+  }
+  if (coordination) {
+    lines.push('', ...buildIssueCoordinationBoundaryLines({
+      record,
+      intake,
+      planRecord: coordination.planRecord ?? null,
+      sameRepoActive: coordination.sameRepoActive ?? null,
+      relatedIssues: coordination.relatedIssues ?? null,
+    }))
   }
   lines.push('', ...executorAutonomyLines())
   if (typeof instruction === 'string' && instruction.trim() !== '') lines.push('', instruction.trim())
@@ -998,6 +1010,12 @@ export async function dispatchIssueExecution({
   artifactRoots = null,
   verifySignature = null,
   verifiedArtifactReceipts = null,
+  workRecordStore = null,
+  arrangementStore = null,
+  issueCoordination = null,
+  listSpaces = null,
+  coordination = null,
+  expectedPlanDigest = null,
 }) {
   if (openNewSession !== null && openNewSession !== 'user-requested') throw new Error('openNewSession 只接受 user-requested。')
   if (sharedDelivery !== null && sharedDelivery !== undefined && (noWorktree === true || intake?.noWorktree === true || (worktreeMode !== 'worktree' && isNoWorktreeMode(intake)))) {
@@ -1490,6 +1508,66 @@ export async function dispatchIssueExecution({
         }
         throw new WorktreePreparationError(writerCheck.code, writerCheck.message, { record: writerCheck.record })
       }
+      if (arrangementStore && typeof arrangementStore.list === 'function' && record.worktreePath) {
+        const spaces = typeof listSpaces === 'function' ? (listSpaces({ includeArchived: true }) ?? []) : (space ? [space] : [])
+        const worktrees = typeof worktreeStore?.list === 'function' ? (worktreeStore.list() ?? []) : []
+        const currentWt = worktrees.find(item => item?.id === record.worktreeId) ?? null
+        const repoIdentity = currentWt?.repoIdentity ?? await readRepoIdentity(repo?.workspacePath ?? record.worktreePath)
+        const matchSets = resolveMatchSets({
+          repoKey: intake?.repoKey ?? record.repoKey,
+          repoIdentity,
+          workspacePath: repo?.workspacePath ?? null,
+          spaces,
+          worktrees,
+        })
+        const baselineCheck = await verifyHandoffBaseline({
+          ticketKey: record.issueKey,
+          allArrangements: arrangementStore.list(),
+          worktreePath: record.worktreePath,
+          targetRef: 'HEAD',
+          repoKey: intake?.repoKey ?? record.repoKey,
+          repoKeys: [...matchSets.repoKeys],
+        })
+        if (!baselineCheck.ok) {
+          const freshNow = executionStore.getById(record.id)
+          const heldNow = freshNow?.seats?.at(-1)
+          if (heldNow?.status === 'held' && heldNow.deliveryId === null) {
+            executionStore.releaseSeat(record.id, {
+              reason: 'handoff-baseline-missing',
+              evidence: { missing: baselineCheck.missing },
+            })
+          }
+          throw new WorktreePreparationError(baselineCheck.code, baselineCheck.reason, { missing: baselineCheck.missing })
+        }
+      }
+    }
+    const hasCoordinationContext = Boolean(coordination || workRecordStore || issueCoordination || arrangementStore || listSpaces)
+    const effectiveCoordination = coordination ?? (hasCoordinationContext
+      ? await assembleDispatchCoordination({
+        space,
+        intake,
+        record,
+        intakeStore,
+        arrangementStore,
+        executionStore,
+        worktreeStore,
+        workRecordStore,
+        reviewStore,
+        issueCoordination,
+        listSpaces,
+        expectedPlanDigest,
+      })
+      : null)
+    if (expectedPlanDigest && effectiveCoordination?.recheck?.stale === true) {
+      const freshNow = executionStore.getById(record.id)
+      const heldNow = freshNow?.seats?.at(-1)
+      if (heldNow?.status === 'held' && heldNow.id === record.seats.at(-1)?.id && heldNow.deliveryId === null) {
+        executionStore.releaseSeat(record.id, {
+          reason: 'coordination-plan-stale',
+          evidence: { expectedPlanDigest, latestPlanDigest: effectiveCoordination.recheck.latestPlanDigest ?? null, latestCommentUrl: effectiveCoordination.recheck.latestCommentUrl ?? null },
+        })
+      }
+      throw new WorktreePreparationError('COORDINATION_PLAN_STALE', '协同重查发现计划或分工已更新，取消本轮派单，请先按链接只读重读最新计划：' + (effectiveCoordination.recheck.latestCommentUrl ?? record.issueKey))
     }
     const effectiveDelivery = requestedDelivery ?? record.dispatchId
     record = executionStore.update(record.id, next => {
@@ -1505,7 +1583,7 @@ export async function dispatchIssueExecution({
         requestId: effectiveDelivery,
         sessionId: record.sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: buildDispatchPrompt({ record, deliveryId: effectiveDelivery, instruction, intake }) }],
+        content: [{ type: 'text', text: buildDispatchPrompt({ record, deliveryId: effectiveDelivery, instruction, intake, coordination: effectiveCoordination }) }],
       }, abort)
     } catch (error) {
       promptError = error

@@ -18,6 +18,7 @@ import { readGitHubForRecord, readIssueWithViewer, readIssueSnapshot, postIssueC
 import { reuseSummaryLine } from '../verification-reuse.js'
 import { readIssuePlan, syncIssuePlan, prepareIssuePlan, preparePlanWorkRecord, locatePlanComment, parseIssuePlan, mergeIssuePlans, planSyncWorkKey, hasReliablePlanBaseline, IssuePlanError } from './plan.js'
 import { evaluateStageReadiness } from './delivery-readiness.js'
+import { formatCommentWriteBlock, planDivisionFingerprint, planDivisionChanged } from '../coordination/issue-discussion.js'
 
 const locks = new Map()
 function withIssueLock(key, fn) {
@@ -503,6 +504,11 @@ function matchProhibition(policy, ref) {
     || (entry.scope === 'issue' && entry.target === issue)) ?? null
 }
 
+/** Check trusted workRecordPolicy prohibitions for a target issue reference; fails closed on invalid policy. */
+export function checkWorkRecordProhibition(policy, ref) {
+  return matchProhibition(normalizePolicy(policy), ref)
+}
+
 function gapOf(code, message, extra = {}) { return { code, message, ...extra } }
 
 function resultFor(status, { verified, reused, wrote, record, gap, redacted }) {
@@ -546,12 +552,15 @@ function newRecord(ref, auth, prepared, sessionId, now) {
   }
 }
 
-function gapForPermission(repo, issue) {
-  if (!repo.permissions.pull) return gapOf('REPO_PERMISSION_DENIED', '当前 GitHub 账号无权向该仓库写评论（只读或更少权限），未写入；请恢复仓库权限后重试。')
-  if (repo.archived) return gapOf('REPO_ARCHIVED', '仓库已归档、处于只读状态，不能追加评论；请停用本写回或由人工处理。')
-  if (!repo.hasIssues) return gapOf('ISSUES_DISABLED', '仓库已停用 Issue，无法写回评论；请人工处理此缺口。')
-  if (issue.locked && !repo.permissions.push) return gapOf('ISSUE_LOCKED', '目标 Issue 已锁定，当前账号无维护权限，只读不能评论；请人工解锁或调整权限。')
-  return null
+function gapForPermission(repo, issue, ref = null) {
+  let code = null
+  if (!repo.permissions.pull) code = 'REPO_PERMISSION_DENIED'
+  else if (repo.archived) code = 'REPO_ARCHIVED'
+  else if (!repo.hasIssues) code = 'ISSUES_DISABLED'
+  else if (issue.locked && !repo.permissions.push) code = 'ISSUE_LOCKED'
+  if (!code) return null
+  const block = formatCommentWriteBlock({ code, issueKey: ref?.key ?? null, issueUrl: ref?.url ?? null })
+  return gapOf(block.code, block.reason, { blocked: true, effective: false })
 }
 
 function findReceiptComment(issue, receipt, ref) {
@@ -722,7 +731,7 @@ async function deliverRecord({ options, ref, actor, record, ghOptions, policy, n
       return resultFor('unverified', { reused: true, record, gap, redacted: record.redacted })
     }
 
-    const permissionGap = gapForPermission(preflight.repo, preflight.issue)
+    const permissionGap = gapForPermission(preflight.repo, preflight.issue, ref)
     if (permissionGap) {
       touch(record, now(), { status: 'needs-decision', gap: permissionGap })
       options.workStore.save(record)
@@ -787,7 +796,7 @@ async function deliverRecord({ options, ref, actor, record, ghOptions, policy, n
         return resultFor('unverified', { reused: true, record, gap, redacted: record.redacted })
       }
     }
-    const latePermissionGap = gapForPermission(preflight.repo, preflight.issue)
+    const latePermissionGap = gapForPermission(preflight.repo, preflight.issue, ref)
     if (latePermissionGap) {
       touch(record, now(), { status: 'needs-decision', gap: latePermissionGap })
       options.workStore.save(record)
@@ -1886,6 +1895,8 @@ async function deliverPlanSync({ options, ref, auth, actor, record, preflight, g
     }
   }
 
+  const previousBaselinePlan = hasReliablePlanBaseline(record) ? structuredClone(record.baseline.plan) : null
+  const previousBaselineDigest = record?.baseline?.comment?.digest ?? null
   const hooks = buildPlanWriteHooks({ options, record, now, sessionId, viewer: preflight.viewer, actor })
 
   const result = await syncIssuePlan({
@@ -1899,6 +1910,28 @@ async function deliverPlanSync({ options, ref, auth, actor, record, preflight, g
     preflight: { viewer: preflight.viewer, cleanEnv: preflight.env, issue: preflight.issue },
     ...hooks,
   })
+
+  let coordinationChange = null
+  if (result.verified === true && result.status !== 'unchanged' && result.comment) {
+    const prevFp = previousBaselinePlan ? planDivisionFingerprint(previousBaselinePlan) : null
+    const nextFp = result.plan ? planDivisionFingerprint(result.plan) : null
+    const divisionChanged = planDivisionChanged(previousBaselinePlan, result.plan)
+    coordinationChange = {
+      spaceId: auth.intake.spaceId,
+      issueKey: ref.key,
+      commentId: result.comment.rawId != null ? String(result.comment.rawId) : null,
+      commentUrl: result.comment.url ?? null,
+      planDigest: result.comment.digest ?? null,
+      previousPlanDigest: previousBaselineDigest,
+      divisionFingerprint: nextFp,
+      previousDivisionFingerprint: prevFp,
+      divisionChanged,
+      wrote: result.wrote === true,
+    }
+    if (divisionChanged && typeof options.issueCoordination?.notifyLocalPlanChange === 'function') {
+      try { await options.issueCoordination.notifyLocalPlanChange(coordinationChange) } catch { /* notification failure never undoes verified plan write */ }
+    }
+  }
 
   let participationReconciliation = null
   if (options.workStore && record) {
@@ -1929,6 +1962,7 @@ async function deliverPlanSync({ options, ref, auth, actor, record, preflight, g
     verified: result.verified === true && (!linked || linked.verified === true),
     wrote: result.wrote === true || linked?.wrote === true,
     record: linked,
+    ...(coordinationChange ? { coordinationChange } : {}),
     ...(participationReconciliation ? { participationReconciliation } : {}),
     workKey: record?.workKey ?? null,
     ...(stageReadiness && stageReadiness.status !== 'none' ? { stageReadiness } : {}),
@@ -1960,7 +1994,7 @@ async function recoverPlanRecord({ options, ref, actor, record, auth, policy, no
     const deferred = deferPlanOffline(options, record, now, 'GitHub 恢复预检暂不可用，保留计划待同步。')
     return { status: deferred.record.status, wrote: false, verified: false, canContinue: !deferred.escalated, workKey: record.workKey, ref, gap: deferred.record.gap, record: null, effects: planEffects() }
   }
-  const permissionGap = gapForPermission(preflight.repo, preflight.issue)
+  const permissionGap = gapForPermission(preflight.repo, preflight.issue, ref)
   if (permissionGap && !hasUncertainWrite(record)) {
     touch(record, now(), { status: 'needs-decision', gap: permissionGap })
     options.workStore.save(record)
@@ -2075,7 +2109,7 @@ export async function executeSyncIssuePlan(options) {
       }
       mapPlanGitHubError(error)
     }
-    const permissionGap = gapForPermission(preflight.repo, preflight.issue)
+    const permissionGap = gapForPermission(preflight.repo, preflight.issue, ref)
     if (permissionGap && !hasUncertainWrite(existing ?? {})) {
       if (options.workStore) {
         const record = existing ?? newPlanRecord(ref, auth, preparedPlan, sessionId, now())
@@ -2127,7 +2161,7 @@ export function renderIssuePlanResult(value) {
   if (value?.wrote !== undefined) lines.push(`本次写入：${value.wrote ? '是' : '否'} · 已读回核实：${value.verified ? '是' : '否'}`)
   if (value?.canContinue !== undefined) lines.push(`可继续不受影响工作：${value.canContinue ? '是' : '否'}`)
   if (value?.reason) lines.push(`说明：${value.reason}`)
-  if (value?.gap) lines.push(`缺口 [${value.gap.code}]：${value.gap.message}`)
+  if (value?.gap) lines.push(`缺口 [${value.gap.code}]：${value.gap.message}${value.gap.effective === false || value.gap.blocked === true ? '（未写入的口头结论不生效）' : ''}`)
   if (Array.isArray(value?.conflicts) && value.conflicts.length) {
     lines.push('冲突明细（已保留双方依据）：')
     for (const c of value.conflicts) lines.push(`- ${c.stepId ?? c.scope}.${c.field}${c.reason ? '：' + c.reason : ''}`)
@@ -2844,7 +2878,7 @@ export async function executeExecutorSplitIssue(options) {
     let preflight
     try { preflight = await readGitHubForRecord(ghOptions) }
     catch (error) { mapPlanGitHubError(error) }
-    const permissionGap = gapForPermission(preflight.repo, preflight.issue)
+    const permissionGap = gapForPermission(preflight.repo, preflight.issue, ref)
     if (permissionGap) {
       return {
         status: 'needs-decision', wrote: false, verified: false, ref, role: auth.role, viewer: preflight.viewer,
@@ -4007,7 +4041,7 @@ export async function executeReplaceSplitIssue(options) {
     let preflight
     try { preflight = await readGitHubForRecord(ghOptions) }
     catch (error) { mapPlanGitHubError(error) }
-    const permissionGap = gapForPermission(preflight.repo, preflight.issue)
+    const permissionGap = gapForPermission(preflight.repo, preflight.issue, ref)
     if (permissionGap) {
       return {
         status: 'needs-decision', wrote: false, verified: false, escalated: false, ref, oldRef, role: auth.role,

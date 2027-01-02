@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { attemptNoticeDelivery, ensureLiveAgent, nativeNoticeExists, resolveSpaceManagerTarget } from '../reminders.js'
+import { resolveJointReadyTarget } from '../coordination/main-issue-session.js'
 
 export const KEY_REPORT_KINDS = ['blocker', 'contract', 'joint-ready', 'delivery']
 export const KEY_REPORT_PREFIX = '[HIVE-KEY-REPORT] '
@@ -387,7 +388,10 @@ export function createKeyReportingService({
         spaceId: space.id, store, intakeStore, exchange, jointSource, mainSettleStore, finalMergeStore, candidateStore,
         resolvePinned: typeof resolvePinned === 'function' ? resolvePinned : undefined,
       })
-      const resolveTarget = () => resolveSpaceManagerTarget({ spaceId: space.id, intakes: intakeStore.listTakeovers().filter(item => !item.standalone), store, workspaceRegistry: registry(), managerHandoverStore })
+      const resolveManagerTarget = () => resolveSpaceManagerTarget({ spaceId: space.id, intakes: intakeStore.listTakeovers().filter(item => !item.standalone), store, workspaceRegistry: registry(), managerHandoverStore })
+      const resolveTarget = candidate => candidate?.kind === 'joint-ready'
+        ? resolveJointReadyTarget({ space: liveSpace(), candidate, intakes: intakeStore.listTakeovers(), workspaceRegistry: registry(), fallback: resolveManagerTarget })
+        : resolveManagerTarget()
 
       for (const candidate of candidates) {
         if (disposed || runEpoch !== epoch || !hiveActive() || !spaceActive(liveSpace())) break
@@ -397,7 +401,7 @@ export function createKeyReportingService({
           skipped.push({ key: candidate?.idempotencyKey ?? null, reason: 'incomplete-candidate' })
           continue
         }
-        const target = resolveTarget()
+        const target = resolveTarget(candidate)
         if (!target.ok) {
           // 目标不可信时零写入（连本地行也不新增/修改），仅在返回值说明原因。
           skipped.push({ key: candidate.idempotencyKey, reason: target.reason })
@@ -406,7 +410,7 @@ export function createKeyReportingService({
         const canInject = () => {
           if (disposed || runEpoch !== epoch || !hiveActive() || !spaceActive(liveSpace())) return false
           if (candidate.kind === 'delivery' && canReportDelivery && !canReportDelivery(candidate)) return false
-          const current = resolveTarget()
+          const current = resolveTarget(candidate)
           return current.ok && current.sessionId === target.sessionId && current.workspaceId === target.workspaceId
         }
 

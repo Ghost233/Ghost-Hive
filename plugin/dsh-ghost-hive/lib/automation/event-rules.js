@@ -195,6 +195,12 @@ export function renderWakeObservation(row) {
     eventAt: row.eventAt ?? null,
     observedAt: row.triggeredAt ?? null,
     sourceSpaceId: row.sourceSpaceId ?? null,
+    ...(row.eventUrl ? { url: row.eventUrl } : {}),
+    ...(row.commentId ? { commentId: row.commentId } : {}),
+    ...(row.edited === true ? { edited: true } : {}),
+    ...(row.planComment === true ? { planComment: true } : {}),
+    ...(row.planDigest ? { planDigest: row.planDigest } : {}),
+    ...(row.divisionChanged === true ? { divisionChanged: true } : {}),
     summary: String(row.eventSummary ?? '').slice(0, MAX_OBSERVATION_SUMMARY),
   }
   return EVENT_WAKE_OBSERVATION_PREFIX
@@ -1047,6 +1053,7 @@ export function createEventNotificationService({ ctx, stateDir, pollStore = null
             title: rule.title, message: renderMessage(rule, event), prompt: rule.prompt, targetSessionId: kind === 'session' ? rule.targetSessionId : null,
             ruleFingerprint: eventRuleFingerprint(rule), wakeRequestId: wakeRequestId(rowId),
             eventId: event.id, eventKind: event.kind ?? null, issueKey: event.issueKey ?? null, eventSummary: event.summary ?? '', sourceSpaceId: event.spaceId ?? null,
+            eventUrl: event.url ?? null, commentId: event.commentId ?? null, edited: event.edited === true, planComment: event.planComment === true, planDigest: event.planDigest ?? null, divisionChanged: event.divisionChanged === true,
             spaceId: rule.spaceId ?? null, scheduledAt: eventAt, eventAt, triggeredAt: nowIso, deliveredAt: nowIso, matchedAt: nowIso,
             status: 'delivered', sessionId: kind === 'session' ? rule.targetSessionId : null,
             noticeStatus: 'pending', noticeAttempts: 0, noticeError: null, noticeErrorCode: null,
