@@ -26,10 +26,16 @@ import {
   ISSUE_COORDINATION_PREFIX,
   ISSUE_COORDINATION_SOURCE_KIND,
   planDivisionFingerprint,
+  hasPlanDivisionContent,
+  planDivisionChanged,
+  evaluateCommentPlanStatus,
+  isSameRepoActiveTicketIn,
   formatDiscussionMarker,
   parseDiscussionMarker,
   formatCommentWriteBlock,
   buildIssueCoordinationBoundaryLines,
+  renderIssueDiscussionRead,
+  assembleDispatchCoordination,
   executeReadIssueDiscussion,
   executePostIssueDiscussion,
   createIssueCoordinationService,
@@ -1175,6 +1181,331 @@ test('real apply() registers hive_read/post_issue_discussion in execution & reco
     err => err.code === 'SPACE_PAUSED',
   )
 })
+
+test('fix332: division fingerprint detects interface contract, free-text baseline SHA, and waiting/blocked step changes while ignoring pure status progression', () => {
+  const base = {
+    goal: '登录功能',
+    steps: [
+      { id: 's1', title: '共享分工：认证（#101）· 接口约定：POST /auth/login v1 · 基线 a1b2c3d', status: 'pending', owner: 'executor-login', responsibility: 'self' },
+      { id: 's2', title: '联调校验', status: 'pending', owner: 'executor-login', responsibility: 'self' },
+    ],
+  }
+  const pureStatus = structuredClone(base)
+  pureStatus.steps[0].status = 'in_progress'
+  pureStatus.steps[1].status = 'completed'
+  assert.equal(planDivisionFingerprint(pureStatus), planDivisionFingerprint(base), 'pure pending->in_progress->completed does not wake')
+
+  const ifaceChanged = structuredClone(base)
+  ifaceChanged.steps[0].title = '共享分工：认证（#101）· 接口约定：POST /auth/login v2 · 基线 a1b2c3d'
+  assert.notEqual(planDivisionFingerprint(ifaceChanged), planDivisionFingerprint(base), 'interface contract change wakes')
+
+  const shaChanged = structuredClone(base)
+  shaChanged.steps[0].title = '共享分工：认证（#101）· 接口约定：POST /auth/login v1 · 基线 e4f5a6b'
+  assert.notEqual(planDivisionFingerprint(shaChanged), planDivisionFingerprint(base), 'free-text baseline SHA change wakes')
+
+  const waitingChanged = structuredClone(base)
+  waitingChanged.steps[1].status = 'blocked'
+  waitingChanged.steps[1].blocker = '等待 #102'
+  assert.notEqual(planDivisionFingerprint(waitingChanged), planDivisionFingerprint(base), 'entering waiting/blocked wakes')
+
+  const skeleton = { goal: '调查', steps: [{ id: 's1', title: '阅读源码', status: 'pending', responsibility: 'self' }] }
+  assert.equal(hasPlanDivisionContent(skeleton), false, 'plain skeleton has no division content')
+  assert.equal(planDivisionChanged(null, skeleton), false, 'first plain skeleton does not wake')
+  assert.equal(hasPlanDivisionContent(base), true, 'first plan with division content is detected')
+  assert.equal(planDivisionChanged(null, base), true, 'first plan with division content wakes')
+})
+
+test('fix332: first in-flight plan with division content notifies once locally and via poll without echo', async t => {
+  const fx = createUserModuleFixture(t)
+  fx.takeoverMainPlan({ mainNumber: 100, mainTitle: '用户模块总单', children: [{ number: 101, title: '登录功能' }] })
+  const wt = fx.createTicketWorktree({ number: 101, branch: 'issue/101-login' })
+  fx.registerRunningExecution({ number: 101, sessionId: 'session-exec-login', worktreePath: wt.wtPath, branch: 'issue/101-login', worktreeId: wt.wtRecord.record.id })
+  const ref101 = parseIssueReference(`${fx.repo.owner}/${fx.repo.repo}#101`)
+  const firstDivisionPlan = {
+    goal: '登录功能',
+    steps: [{ id: 's1', title: '共享分工：认证（#101）· 接口约定：POST /auth/login v1 · 基线 dead1234', status: 'in_progress', owner: 'executor-login', responsibility: 'self' }],
+  }
+  const preparedFirst = prepareIssuePlan(ref101, firstDivisionPlan)
+  const evalFirst = evaluateCommentPlanStatus({
+    comment: { commentId: '701', author: 'fixture-bot', body: preparedFirst.markdown },
+    ref: ref101,
+    planRecord: null,
+    priorSeen: null,
+    expectedLogin: 'fixture-bot',
+    accountVerified: true,
+  })
+  assert.equal(evalFirst.divisionChanged, true, 'first remote plan with division notifies')
+
+  const injected = []
+  const ctx = {
+    get: name => ({
+      agents: { get: id => id === 'session-exec-login' ? { status: 'idle', inject: m => injected.push(m) } : undefined },
+      sessionController: { async events() { return { records: [] } } },
+      workspaceRegistry: {
+        get: id => id === fx.workspace.id ? { ...fx.workspace, sessionIds: ['session-owner-1', 'session-exec-login'] } : undefined,
+        list: () => [{ ...fx.workspace, sessionIds: ['session-owner-1', 'session-exec-login'] }],
+        archivedSessionIds: [],
+      },
+    })[name],
+  }
+  const coord = createIssueCoordinationService({ ctx, stateDir: fx.stateDir, store: fx.hiveStore, intakeStore: fx.intakeStore, executionStore: fx.executionStore, workRecordStore: fx.workRecordStore, canDeliver: () => true })
+  t.after(() => coord.dispose())
+  const { gh } = makeFakeGhFromRepo(fx.repo, { commentsByIssue: { 101: [] } })
+  const synced = await executeSyncIssuePlan({
+    reference: ref101.key,
+    action: 'create',
+    plan: firstDivisionPlan,
+    listSpaces: () => fx.hiveStore.listSpaces({ includeArchived: true }),
+    workspaceRegistry: ctx.get('workspaceRegistry'),
+    intakeStore: fx.intakeStore,
+    executionStore: fx.executionStore,
+    workStore: fx.workRecordStore,
+    issueCoordination: coord,
+    exec: gh.exec,
+    agent: fx.agent('session-owner-1', fx.repoPath),
+  })
+  assert.equal(synced.verified, true)
+  assert.equal(synced.coordinationChange.divisionChanged, true, 'first local plan with division emits divisionChanged')
+  assert.equal(injected.length, 1, 'executor receives first division reminder once')
+
+  await coord.consumeEvents({
+    events: [{
+      id: `${ref101.key}/comment/${synced.comment.rawId}/echo`,
+      issueKey: ref101.key,
+      spaceId: fx.space.id,
+      kind: 'comment',
+      commentId: String(synced.comment.rawId),
+      url: synced.comment.url,
+      planComment: true,
+      planAuthorized: true,
+      planEcho: false,
+      divisionChanged: true,
+      planDigest: synced.comment.digest,
+      divisionFingerprint: synced.coordinationChange.divisionFingerprint,
+      at: new Date().toISOString(),
+    }],
+  })
+  assert.equal(injected.length, 1, 'subsequent poll event with same (commentId, planDigest) never duplicates')
+})
+
+test('fix332: stripHtmlComments handles multiline, repeated, and unclosed comments; missing/empty space fails closed', async t => {
+  const rendered = renderIssueDiscussionRead({
+    issue: { reference: 'acme-org/user-service#101', url: 'https://github.com/acme-org/user-service/issues/101' },
+    comments: [{
+      commentId: '1',
+      author: 'fixture-bot',
+      url: 'https://github.com/acme-org/user-service/issues/101#issuecomment-1',
+      body: '可见正文<!-- hidden\nmultiline -->中间<!-- ghost-hive-discussion v1 issue=github.com/acme-org/user-service#101 kind=reply from=a to=b -->尾<!-- unclosed secret',
+    }],
+  })
+  assert.ok(rendered.includes('可见正文'))
+  assert.ok(rendered.includes('中间'))
+  assert.ok(!rendered.includes('hidden'))
+  assert.ok(!rendered.includes('ghost-hive-discussion'))
+  assert.ok(!rendered.includes('unclosed secret'))
+
+  const fx = createUserModuleFixture(t)
+  fx.takeoverMainPlan({ mainNumber: 100, mainTitle: '用户模块总单', children: [{ number: 101, title: '登录功能' }, { number: 102, title: '重置密码' }] })
+  const injected = []
+  const ctx = {
+    get: name => ({
+      agents: { get: () => ({ status: 'idle', inject: m => injected.push(m) }) },
+      sessionController: { async events() { return { records: [] } } },
+      workspaceRegistry: { list: () => [{ ...fx.workspace, sessionIds: ['session-owner-1'] }], archivedSessionIds: [] },
+    })[name],
+  }
+  const coord = createIssueCoordinationService({ ctx, stateDir: fx.stateDir, store: fx.hiveStore, intakeStore: fx.intakeStore, executionStore: fx.executionStore, canDeliver: () => true })
+  t.after(() => coord.dispose())
+  await coord.notifyLocalPlanChange({ spaceId: 'space-missing', issueKey: 'github.com/acme-org/user-service#101', commentId: '1', planDigest: 'a'.repeat(64), divisionChanged: true })
+  await coord.notifyLocalDiscussionChange({ spaceId: '', issueKey: 'github.com/acme-org/user-service#101', toTicket: 'github.com/acme-org/user-service#102', kind: 'reply', commentId: '2', digest: 'b'.repeat(64) })
+  await coord.consumeEvents({ events: [{ id: 'ev-missing-space', spaceId: 'space-missing', issueKey: 'github.com/acme-org/user-service#101', planComment: true, planAuthorized: true, divisionChanged: true, planDigest: 'c'.repeat(64), commentId: '3', at: new Date().toISOString() }] })
+  assert.equal(coord.deliveries().length, 0, 'missing/empty space fails closed across all entrypoints')
+  assert.equal(injected.length, 0)
+})
+
+test('fix332: restart reconciles stuck sending rows against durable session events/queue without duplicating or ignoring', async t => {
+  const fx = createUserModuleFixture(t)
+  fx.takeoverMainPlan({ mainNumber: 100, mainTitle: '用户模块总单', children: [{ number: 101, title: '登录功能' }] })
+  const wt = fx.createTicketWorktree({ number: 101, branch: 'issue/101-login' })
+  fx.registerRunningExecution({ number: 101, sessionId: 'session-exec-login', worktreePath: wt.wtPath, branch: 'issue/101-login', worktreeId: wt.wtRecord.record.id })
+  const ledgerPath = path.join(fx.stateDir, 'issue-coordination.json')
+  const nowIso = new Date().toISOString()
+  const seed = {
+    version: 1,
+    deliveries: {
+      'coord:landed': { id: 'coord:landed', spaceId: fx.space.id, issueKey: 'github.com/acme-org/user-service#101', targetIssueKey: 'github.com/acme-org/user-service#101', commentId: '1', reason: 'discussion-question', preferRole: 'executor', targetSessionId: 'session-exec-login', noticeStatus: 'sending', noticeAttempts: 1, noticeError: null, noticeDeliveredAt: null, updatedAt: nowIso },
+      'coord:queued': { id: 'coord:queued', spaceId: fx.space.id, issueKey: 'github.com/acme-org/user-service#101', targetIssueKey: 'github.com/acme-org/user-service#101', commentId: '2', reason: 'discussion-question', preferRole: 'executor', targetSessionId: 'session-exec-login', noticeStatus: 'sending', noticeAttempts: 1, noticeError: null, noticeDeliveredAt: null, updatedAt: nowIso },
+      'coord:missing': { id: 'coord:missing', spaceId: fx.space.id, issueKey: 'github.com/acme-org/user-service#101', targetIssueKey: 'github.com/acme-org/user-service#101', commentId: '3', reason: 'discussion-question', preferRole: 'executor', targetSessionId: 'session-exec-login', noticeStatus: 'sending', noticeAttempts: 1, noticeError: null, noticeDeliveredAt: null, updatedAt: nowIso },
+    },
+    latestPlan: {},
+  }
+  fs.writeFileSync(ledgerPath, JSON.stringify(seed, null, 2))
+
+  const injected = []
+  const eventsCalls = []
+  const stateCalls = []
+  let mode = 'unknown'
+  const noticeMsg = deliveryId => ({
+    source: { kind: ISSUE_COORDINATION_SOURCE_KIND, form: 'notice' },
+    content: [{ type: 'text', text: ISSUE_COORDINATION_PREFIX + JSON.stringify({ deliveryId }) }],
+  })
+  const ctx = {
+    get: name => ({
+      agents: { get: id => id === 'session-exec-login' ? { status: 'idle', inject: m => injected.push(m.content[0].text) } : undefined },
+      sessionController: {
+        async events(req, signal) {
+          eventsCalls.push({ req, isSignal: signal instanceof AbortSignal })
+          assert.deepEqual(req?.address, { kind: 'session', sessionId: 'session-exec-login' })
+          assert.equal(req?.maxMessages, 500)
+          assert.ok(signal instanceof AbortSignal, 'events must pass AbortSignal')
+          if (mode === 'unknown') return { unexpected: true }
+          if (mode === 'empty') return { records: [], hasMore: false }
+          if (mode === 'missing-hasmore') return { records: [{ type: 'event', event: { type: 'agent/inbox/spliced', data: { inserted: [noticeMsg('coord:landed')] } } }] }
+          if (mode === 'truncated') return { truncated: true, hasMore: true, records: [{ type: 'event', event: { type: 'agent/inbox/spliced', data: { inserted: [noticeMsg('coord:landed')] } } }] }
+          return {
+            truncated: false,
+            hasMore: false,
+            records: [{ type: 'event', event: { type: 'agent/inbox/spliced', data: { inserted: [noticeMsg('coord:landed')] } } }],
+          }
+        },
+        async state(req, signal) {
+          stateCalls.push({ req, isSignal: signal instanceof AbortSignal })
+          assert.deepEqual(req, { sessionId: 'session-exec-login' })
+          assert.ok(signal instanceof AbortSignal, 'state must pass AbortSignal')
+          return {
+            queue: [noticeMsg('coord:queued')],
+            pendingInput: [],
+          }
+        },
+      },
+      workspaceRegistry: { list: () => [{ ...fx.workspace, sessionIds: ['session-owner-1', 'session-exec-login'] }], archivedSessionIds: [] },
+    })[name],
+  }
+  const coord = createIssueCoordinationService({ ctx, stateDir: fx.stateDir, store: fx.hiveStore, intakeStore: fx.intakeStore, executionStore: fx.executionStore, canDeliver: () => true })
+  t.after(() => coord.dispose())
+
+  // 1) Unknown response shape: keep all sending, never resend
+  await coord.retry()
+  let rows = Object.fromEntries(coord.deliveries().map(r => [r.id, r]))
+  assert.equal(rows['coord:landed'].noticeStatus, 'sending')
+  assert.equal(rows['coord:landed'].noticeError, 'event-log-unknown-shape')
+  assert.equal(injected.length, 0)
+
+  // 2) Missing hasMore=false: still proves landed match, leaves others unverified (never blindly re-sent)
+  mode = 'missing-hasmore'
+  await coord.retry()
+  rows = Object.fromEntries(coord.deliveries().map(r => [r.id, r]))
+  assert.equal(rows['coord:landed'].noticeStatus, 'delivered')
+  assert.equal(rows['coord:queued'].noticeStatus, 'sending')
+  assert.equal(rows['coord:queued'].noticeError, 'event-log-completeness-unknown')
+  assert.equal(injected.length, 0)
+
+  // 3) Truncated log: leaves remaining as sending (counted in missedCount, never blindly re-sent)
+  mode = 'truncated'
+  await coord.retry()
+  rows = Object.fromEntries(coord.deliveries().map(r => [r.id, r]))
+  assert.equal(rows['coord:missing'].noticeStatus, 'sending')
+  assert.equal(rows['coord:missing'].noticeError, 'event-log-truncated')
+  assert.equal(injected.length, 0)
+  assert.equal(coord.recheckBeforeAction({ spaceId: fx.space.id, issueKey: 'github.com/acme-org/user-service#101' }).missedCount, 2)
+
+  // 4) Empty records array with empty/unmatched state: still does not blindly re-send
+  mode = 'empty'
+  await coord.retry()
+  rows = Object.fromEntries(coord.deliveries().map(r => [r.id, r]))
+  assert.equal(rows['coord:queued'].noticeStatus, 'delivered')
+  assert.equal(rows['coord:missing'].noticeStatus, 'sending')
+  assert.equal(rows['coord:missing'].noticeError, 'event-log-empty')
+  assert.equal(injected.length, 0)
+
+  // 5) Complete non-empty log + complete state with no match -> resets to pending and delivers once
+  mode = 'complete'
+  await coord.retry()
+  rows = Object.fromEntries(coord.deliveries().map(r => [r.id, r]))
+  assert.equal(rows['coord:missing'].noticeStatus, 'delivered')
+  assert.equal(injected.length, 1, 'only coord:missing was re-sent')
+  assert.ok(injected[0].includes('coord:missing'))
+  assert.ok(eventsCalls.length > 0 && stateCalls.length > 0)
+})
+
+test('fix332: peer write checks source ticket authorization, case-folds repoKey, unifies summary exclusion, and re-checks before POST (TOCTOU)', async t => {
+  const scene = setupScene(t, { withActiveExecutor: true, withReset: true, withResetExecutor: true })
+  const { gh } = makeFakeGhFromRepo(scene.fx.repo, { commentsByIssue: { 101: [], 102: [] } })
+  const mainKey = `${scene.fx.repo.repoKey}#100`
+  assert.equal(isSameRepoActiveTicketIn({ space: scene.fx.space, targetIssueKey: mainKey, threadRepoKey: 'GitHub.COM/Acme-Org/User-Service', intakeStore: scene.fx.intakeStore, executionStore: scene.fx.executionStore }), false, 'summary intake is never active discussion target')
+  assert.equal(isSameRepoActiveTicketIn({ space: scene.fx.space, targetIssueKey: scene.ref101.key, threadRepoKey: 'GitHub.COM/Acme-Org/User-Service', intakeStore: scene.fx.intakeStore, executionStore: scene.fx.executionStore }), true, 'case-folded repoKey matches active ticket')
+
+  // Source ticket B (102) has manualGate -> peer write rejected with DISCUSSION_EXECUTION_STOPPED
+  const exec102 = scene.fx.executionStore.list().find(e => e.number === 102)
+  scene.fx.executionStore.update(exec102.id, next => { next.manualGate = { active: true } })
+  await assert.rejects(
+    executePostIssueDiscussion({
+      reference: scene.ref101.key,
+      kind: 'question',
+      toTicket: scene.ref101.key,
+      body: '来源停止',
+      listSpaces: () => scene.fx.hiveStore.listSpaces({ includeArchived: true }),
+      workspaceRegistry: scene.workspaceRegistry,
+      intakeStore: scene.fx.intakeStore,
+      executionStore: scene.fx.executionStore,
+      exec: gh.exec,
+      agent: scene.fx.agent('session-exec-reset', scene.resetWt.wtPath),
+    }),
+    err => err.code === 'DISCUSSION_EXECUTION_STOPPED',
+  )
+  scene.fx.executionStore.update(exec102.id, next => { next.manualGate = null })
+
+  // TOCTOU: space pauses DURING preflight readGitHubForRecord -> POST is aborted before writing
+  let postCount = 0
+  const baseExec = gh.exec
+  const toctouExec = async (cmd, args = [], opts) => {
+    if (cmd === 'gh' && args[0] === 'issue' && args[1] === 'comment') postCount += 1
+    if (cmd === 'gh' && args[0] === 'api' && String(args.find(a => a.startsWith('repos/')) ?? '').includes('/issues/101/comments')) {
+      scene.fx.hiveStore.setSpaceLifecycle({ spaceId: scene.fx.space.id, state: 'paused' })
+    }
+    return baseExec(cmd, args, opts)
+  }
+  await assert.rejects(
+    executePostIssueDiscussion({
+      reference: scene.ref101.key,
+      kind: 'question',
+      toTicket: scene.ref101.key,
+      body: '竞态暂停',
+      listSpaces: () => scene.fx.hiveStore.listSpaces({ includeArchived: true }),
+      workspaceRegistry: scene.workspaceRegistry,
+      intakeStore: scene.fx.intakeStore,
+      executionStore: scene.fx.executionStore,
+      exec: toctouExec,
+      agent: scene.fx.agent('session-exec-reset', scene.resetWt.wtPath),
+    }),
+    err => err.code === 'SPACE_PAUSED',
+  )
+  assert.equal(postCount, 0, 'pre-send recheck stops POST when space pauses mid-preflight')
+})
+
+test('fix332 M2: assembleDispatchCoordination tolerates space:null by resolving from listSpaces without throwing', async () => {
+  const result = await assembleDispatchCoordination({
+    space: null,
+    record: { spaceId: 's', issueKey: 'github.com/org/repo#7' },
+    intakeStore: {},
+    listSpaces: () => [{ id: 's', multiRepoMode: true, businessRepos: [] }],
+  })
+  assert.ok(result && typeof result === 'object')
+  assert.equal(result.planRecord, null)
+  assert.equal(result.sameRepoActive?.repoKey, 'github.com/org/repo')
+  assert.deepEqual(result.sameRepoActive?.items, [])
+  assert.equal(result.recheck, null)
+
+  const missingSpace = await assembleDispatchCoordination({
+    space: null,
+    record: { spaceId: 's-missing', issueKey: 'github.com/org/repo#7' },
+    intakeStore: {},
+    listSpaces: () => [],
+  })
+  assert.ok(missingSpace && typeof missingSpace === 'object')
+  assert.equal(missingSpace.sameRepoActive, null)
+})
+
 
 
 test('missed reminder recovery skips superseded old division and recheckBeforeAction detects stale digest after Session switch', async t => {

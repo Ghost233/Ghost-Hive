@@ -18,7 +18,7 @@ import { readGitHubForRecord, readIssueWithViewer, readIssueSnapshot, postIssueC
 import { reuseSummaryLine } from '../verification-reuse.js'
 import { readIssuePlan, syncIssuePlan, prepareIssuePlan, preparePlanWorkRecord, locatePlanComment, parseIssuePlan, mergeIssuePlans, planSyncWorkKey, hasReliablePlanBaseline, IssuePlanError } from './plan.js'
 import { evaluateStageReadiness } from './delivery-readiness.js'
-import { formatCommentWriteBlock, planDivisionFingerprint } from '../coordination/issue-discussion.js'
+import { formatCommentWriteBlock, planDivisionFingerprint, planDivisionChanged } from '../coordination/issue-discussion.js'
 
 const locks = new Map()
 function withIssueLock(key, fn) {
@@ -1915,7 +1915,7 @@ async function deliverPlanSync({ options, ref, auth, actor, record, preflight, g
   if (result.verified === true && result.status !== 'unchanged' && result.comment) {
     const prevFp = previousBaselinePlan ? planDivisionFingerprint(previousBaselinePlan) : null
     const nextFp = result.plan ? planDivisionFingerprint(result.plan) : null
-    const divisionChanged = Boolean(prevFp !== null && nextFp !== null && nextFp !== prevFp)
+    const divisionChanged = planDivisionChanged(previousBaselinePlan, result.plan)
     coordinationChange = {
       spaceId: auth.intake.spaceId,
       issueKey: ref.key,

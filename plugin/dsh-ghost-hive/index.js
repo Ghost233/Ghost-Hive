@@ -5173,7 +5173,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
       return executeOwnerQueryRepoIssues({
         listSpaces: opts => store.listSpaces(opts),
         workspaceRegistry: ctx.workspaceRegistry ?? svc('workspaceRegistry'),
-        intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore,
+        intakeStore, arrangementStore, executionStore, worktreeStore, workRecordStore, reviewStore,
         exec: execFileAsync, agent: exec.agent,
         reference: args?.reference ?? null,
         repository: args?.repository ?? null,
@@ -5219,6 +5219,7 @@ const stateDir = typeof config?.stateDir === 'string' && config.stateDir.trim() 
           exec: execFileAsync, env: process.env,
           agent: planArgs.agent ?? exec?.agent,
         }).then(afterWorkRecords),
+        sessionController: svc('sessionController') ?? null,
         canAct: canActInSpace, exec: execFileAsync, agent: exec.agent,
         reference: args.reference, tickets: args.tickets, adjustments: args.adjustments ?? [], policy: args.policy, note: args.note ?? null,
       })

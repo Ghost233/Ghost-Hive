@@ -7,7 +7,7 @@ import { comparePollComments, commentContentHash, createManagedIssueFetcher } fr
 import { classifyTarget, buildReview, summaryOf, fingerprintTargets, classifyCommentChanges, decisionOfItems, deriveLedgerCloseReceipt } from '../external-change.js'
 import { classifyComment, parseWorkMarker, normalizeBody } from '../work-record/index.js'
 import { hasReliablePlanBaseline, planSyncWorkKey } from '../work-record/plan.js'
-import { evaluateCommentPlanStatus, evaluateCommentDiscussionStatus } from '../coordination/issue-discussion.js'
+import { evaluateCommentPlanStatus, evaluateCommentDiscussionStatus, isSameRepoActiveTicketIn } from '../coordination/issue-discussion.js'
 import { allSpaceRepos, repositoryKey } from '../multi-repo.js'
 import { spaceLifecycleOf } from '../store.js'
 
@@ -522,19 +522,13 @@ export function createManagedPollService(options = {}) {
         }
         const commentRef = { ...ref, key, repoKey: record.repoKey }
         const planMeta = evaluateCommentPlanStatus({ comment, ref: commentRef, planRecord, priorSeen: prior, expectedLogin, accountVerified })
-        const isSameRepoActiveTicket = candidateKey => {
-          const intakes = typeof intakeStore?.listTakeovers === 'function' ? intakeStore.listTakeovers() : []
-          const targetIntake = intakes.find(item => item?.spaceId === record.spaceId
-            && (item.repoKey + '#' + item.number).toLowerCase() === String(candidateKey ?? '').toLowerCase()) ?? null
-          if (!targetIntake || targetIntake.repoKey.toLowerCase() !== String(record.repoKey).toLowerCase()) return false
-          if (targetIntake.issueState === 'CLOSED' || targetIntake.scope?.state === 'cancelled' || targetIntake.takeover?.state === 'released') return false
-          if (typeof executionStore?.list === 'function') {
-            const execRec = executionStore.list().find(item => item?.spaceId === record.spaceId
-              && (item.issueKey ?? (item.repoKey + '#' + item.number)).toLowerCase() === String(candidateKey ?? '').toLowerCase()) ?? null
-            if (execRec && (execRec.status === 'failed' || execRec.status === 'cancelled')) return false
-          }
-          return true
-        }
+        const isSameRepoActiveTicket = candidateKey => isSameRepoActiveTicketIn({
+          space,
+          targetIssueKey: candidateKey,
+          threadRepoKey: record.repoKey,
+          intakeStore,
+          executionStore,
+        })
         const discussionMeta = !planMeta.isPlan
           ? evaluateCommentDiscussionStatus({ comment, ref: commentRef, planRecord, expectedLogin, accountVerified, isSameRepoActiveTicket })
           : null

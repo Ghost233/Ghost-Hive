@@ -13,6 +13,7 @@ import { isNoWorktreeMode, releaseIssueWorktreeWriter } from '../worktree.js'
 import { hasReliablePlanBaseline, planSyncWorkKey } from '../work-record/plan.js'
 import { evaluateExecutionQuiescence } from './convert.js'
 import {
+  COMMIT_SHA_RE,
   ArrangementError,
   createOwnerArrangement,
   updateOwnerArrangement,
@@ -191,6 +192,126 @@ function validateSharedSourceWorktree({ worktreeStore, space, repoKey, sharedDel
   }
 }
 
+const ACTIVE_EXECUTION_STATUSES = new Set(['active', 'running', 'queued', 'starting', 'waiting-input', 'waiting-verification'])
+
+function hasInFlightDelivery(execution) {
+  const deliveries = Array.isArray(execution?.deliveries) ? execution.deliveries : []
+  return deliveries.some(item =>
+    !item?.superseded && (
+      ['unknown', 'requested', 'pending'].includes(item?.status)
+      || (item?.status === 'accepted' && !item.endKind && (item.endSeq === null || item.endSeq === undefined))
+    ))
+}
+
+function normalizeNativeQuiescenceState(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  if (raw.error) return { error: String(raw.error) }
+  const queueLen = Array.isArray(raw.queue)
+    ? raw.queue.length
+    : (typeof raw.queue === 'number' && Number.isFinite(raw.queue) ? raw.queue : (raw.queued === true ? 1 : (Number.isFinite(raw.queuedCount) ? raw.queuedCount : 0)))
+  const pendingLen = Array.isArray(raw.pendingInput)
+    ? raw.pendingInput.length
+    : (typeof raw.pendingInput === 'number' && Number.isFinite(raw.pendingInput) ? raw.pendingInput : 0)
+  if (raw.running === null || raw.queue === null) {
+    return { error: '原执行原生会话运行或排队状态不可读' }
+  }
+  return {
+    running: raw.running === true,
+    queue: queueLen > 0 ? new Array(queueLen).fill(null) : [],
+    pendingInput: pendingLen > 0 ? new Array(pendingLen).fill(null) : [],
+  }
+}
+
+async function readWriterQuiescence({ execution, readNativeState = undefined, sessionController = undefined }) {
+  if (!execution) return { settled: true, code: null, reason: null }
+  if (hasInFlightDelivery(execution)) {
+    return { settled: false, code: 'OWNER_CONVERT_EXECUTION_NOT_SETTLED', reason: '原执行仍有未结束或排队投递，不能仅凭已释放席位认定停稳。' }
+  }
+  if (ACTIVE_EXECUTION_STATUSES.has(execution.status)) {
+    return { settled: false, code: 'OWNER_CONVERT_EXECUTION_NOT_SETTLED', reason: `原执行记录状态仍为 ${execution.status}，不能仅凭已释放席位认定停稳。` }
+  }
+  if ((Array.isArray(execution.queue) && execution.queue.length > 0) || (Array.isArray(execution.pendingQueue) && execution.pendingQueue.length > 0)) {
+    return { settled: false, code: 'OWNER_CONVERT_EXECUTION_NOT_SETTLED', reason: '原执行存在待处理排队任务，尚未停稳。' }
+  }
+  let nativeState = null
+  const hasNativeReader = typeof readNativeState === 'function' || typeof sessionController?.state === 'function'
+  if (execution.sessionId && !hasNativeReader && (sessionController !== undefined || readNativeState !== undefined)) {
+    return { settled: false, code: 'OWNER_CONVERT_EXECUTION_NOT_SETTLED', reason: '缺少原生会话状态读取入口（sessionController.state），无法确认原会话已停稳。' }
+  }
+  if (execution.sessionId && hasNativeReader) {
+    try {
+      const raw = typeof readNativeState === 'function'
+        ? await readNativeState(execution.sessionId, execution)
+        : await sessionController.state({ sessionId: execution.sessionId })
+      nativeState = normalizeNativeQuiescenceState(raw)
+    } catch (error) {
+      const message = String(error?.message ?? error)
+      if (!/not found|no such session|不存在|未找到/i.test(message)) {
+        nativeState = { error: message }
+      }
+    }
+  }
+  return evaluateExecutionQuiescence({ execution, nativeState })
+}
+
+async function preflightArrangedWriterReleases({ releaseRequests, space, existing, intakeStore, executionStore, worktreeStore, readNativeState = undefined, sessionController = undefined, exec, nowIso }) {
+  if (releaseRequests.length === 0) return []
+  if (!worktreeStore || typeof worktreeStore.getByIssue !== 'function') {
+    throw new ArrangementError('WORKTREE_STORE_REQUIRED', '释放共享写入锁需要工作树登记存储。')
+  }
+  const results = []
+  for (const request of releaseRequests) {
+    const childRef = request.ref
+    if (!existing.tickets.some(t => t.key === childRef.key)) {
+      throw new ArrangementError('ARRANGEMENT_TICKET_NOT_FOUND', `${childRef.key} 不在本次负责人安排内，不能释放其共享写入锁。`)
+    }
+    const intake = intakeStore?.getTakeover?.({ repoKey: childRef.repoKey, number: childRef.number }) ?? { repoKey: childRef.repoKey, number: childRef.number, spaceId: space.id }
+    if (intake.spaceId && intake.spaceId !== space.id) {
+      throw new ArrangementError('SPACE_ACCESS_DENIED', `工单 ${childRef.key} 不属于当前负责人的空间，拒绝释放写入锁。`)
+    }
+    const record = worktreeStore.getByIssue(intake.repoKey, intake.number)
+    if (!record) {
+      results.push({ issueKey: childRef.key, released: false, reason: 'not-registered', willRelease: false })
+      continue
+    }
+    if (record.spaceId !== space.id) {
+      throw new ArrangementError('REGISTERED_OWNERSHIP_CONFLICT', `工单 ${childRef.key} 已登记给空间 ${record.spaceId}，拒绝释放。`)
+    }
+    const writer = typeof worktreeStore.getWriter === 'function' ? worktreeStore.getWriter(record.id) : null
+    if (!writer) {
+      results.push({ issueKey: childRef.key, released: false, reason: 'not-held', willRelease: false })
+      continue
+    }
+    if (writer.issueKey !== childRef.key) {
+      throw new ArrangementError('SHARED_WORKTREE_NOT_WRITER', `工单 ${childRef.key} 不是当前写入方（当前持有者：${writer.issueKey}），拒绝释放。`)
+    }
+    const execution = typeof executionStore?.getByIssue === 'function' ? executionStore.getByIssue(intake.repoKey, intake.number) : null
+    if (execution) {
+      const held = execution.seats?.at(-1)?.status === 'held'
+      if (held || hasInFlightDelivery(execution)) {
+        throw new ArrangementError('SHARED_WORKTREE_DELIVERY_IN_FLIGHT', `工单 ${childRef.key} 仍有未结束投递或持有席位，拒绝释放共享写入锁。`)
+      }
+      const quiescence = await readWriterQuiescence({ execution, readNativeState, sessionController })
+      if (!quiescence.settled) {
+        throw new ArrangementError('SHARED_PART_WRITER_NOT_SETTLED', `工单 ${childRef.key} 尚未停稳（${quiescence.reason}），拒绝释放共享写入锁。`)
+      }
+    }
+    if (!fs.existsSync(record.path)) {
+      throw new ArrangementError('WORKTREE_SCENE_MISSING', `共享工作树目录已不存在，无法确认干净状态：${record.path}`)
+    }
+    const wtSummary = await readWorktreeSummary({ execution, worktree: record, ...(exec ? { exec } : {}), now: nowIso })
+    if (!wtSummary.readable) {
+      throw new ArrangementError('SHARED_PART_WORKTREE_UNVERIFIED', `无法核实工单 ${childRef.key} 的工作树状态（${wtSummary.reason ?? wtSummary.state}），拒绝释放共享写入锁。`)
+    }
+    if (wtSummary.dirty === true) {
+      const dirtyFiles = (wtSummary.uncommitted ?? []).map(item => item.path)
+      throw new ArrangementError('SHARED_WORKTREE_DIRTY', `共享工作树仍有未提交变更（${dirtyFiles.join(', ') || '未知文件'}），拒绝释放写入锁。`)
+    }
+    results.push({ issueKey: childRef.key, released: false, willRelease: true, worktreeId: record.id, path: record.path, branch: record.branch })
+  }
+  return results
+}
+
 async function releaseArrangedWriters({ releaseRequests, space, existing, intakeStore, executionStore, worktreeStore, exec, note }) {
   if (releaseRequests.length === 0) return []
   if (!worktreeStore || typeof worktreeStore.getByIssue !== 'function') {
@@ -269,12 +390,12 @@ function withoutSameRootChildren(allActive, rootKey) {
   }
 }
 
-async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, exec, nowIso }) {
+async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, readNativeState = undefined, sessionController = undefined, exec, nowIso }) {
   const verified = []
   for (const handoff of handoffs) {
     const fromParsed = parseRef(handoff.fromWriter)
     const oldExecution = typeof executionStore?.getByIssue === 'function' ? executionStore.getByIssue(fromParsed.repoKey, fromParsed.number) : null
-    const quiescence = evaluateExecutionQuiescence({ execution: oldExecution })
+    const quiescence = await readWriterQuiescence({ execution: oldExecution, readNativeState, sessionController })
     if (!quiescence.settled) {
       throw new ArrangementError(
         'SHARED_PART_WRITER_NOT_SETTLED',
@@ -312,6 +433,13 @@ async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, e
     const gitRun = typeof exec === 'function' ? exec : defaultGitExec
     const requestedCommit = typeof handoff.handoffCommit === 'string' && handoff.handoffCommit ? handoff.handoffCommit : null
     if (requestedCommit) {
+      if (!COMMIT_SHA_RE.test(requestedCommit)) {
+        throw new ArrangementError(
+          'SHARED_PART_HANDOFF_COMMIT_UNVERIFIED',
+          `声明的交接提交必须是完整 40–64 位小写十六进制 SHA：${requestedCommit}`,
+          { part: handoff.part, fromWriter: handoff.fromWriter, toWriter: handoff.toWriter, handoffCommit: requestedCommit },
+        )
+      }
       const wtPath = oldWt?.path ?? oldExecution?.worktreePath ?? null
       if (!wtPath) {
         throw new ArrangementError(
@@ -321,6 +449,7 @@ async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, e
         )
       }
       try {
+        await gitRun('git', ['-C', wtPath, 'cat-file', '-e', `${requestedCommit}^{commit}`], { encoding: 'utf8', timeout: 15_000 })
         await gitRun('git', ['-C', wtPath, 'merge-base', '--is-ancestor', requestedCommit, 'HEAD'], { encoding: 'utf8', timeout: 15_000 })
       } catch {
         throw new ArrangementError(
@@ -330,7 +459,8 @@ async function verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, e
         )
       }
     }
-    const verifiedCommit = requestedCommit ?? wtSummary.head ?? null
+    const verifiedHead = typeof wtSummary.head === 'string' && COMMIT_SHA_RE.test(wtSummary.head) ? wtSummary.head : null
+    const verifiedCommit = requestedCommit ?? verifiedHead
     verified.push({
       part: handoff.part,
       fromWriter: handoff.fromWriter,
@@ -423,7 +553,26 @@ function findPlanRecordForIssue(workRecordStore, spaceId, issueKey) {
   return candidates.sort((a, b) => ((b.spaceId === spaceId ? 1 : 0) - (a.spaceId === spaceId ? 1 : 0)) || String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))[0]
 }
 
-function buildCoordinationStep(entry, targetKey, existingStep = null) {
+function verifiedCommitKeysFromDecisions(decisions = [], verifiedHandoffs = []) {
+  const verified = new Set()
+  const add = handoff => {
+    if (!handoff || handoff.settled !== true) return
+    const part = normalizeSharedPartKey(handoff.part)
+    if (!part) return
+    const commit = COMMIT_SHA_RE.test(handoff.handoffCommit ?? '')
+      ? handoff.handoffCommit
+      : (COMMIT_SHA_RE.test(handoff.head ?? '') ? handoff.head : null)
+    if (commit) verified.add(`${part}::${commit}`)
+  }
+  for (const decision of Array.isArray(decisions) ? decisions : []) {
+    if (decision?.type !== 'shared-part-handoff' || !Array.isArray(decision.handoffs)) continue
+    for (const handoff of decision.handoffs) add(handoff)
+  }
+  for (const handoff of Array.isArray(verifiedHandoffs) ? verifiedHandoffs : []) add(handoff)
+  return verified
+}
+
+function buildCoordinationStep(entry, targetKey, existingStep = null, { verifiedCommits = null } = {}) {
   const part = normalizeSharedPartKey(entry.part)
   const stepId = coordinationPlanStepId(part)
   const modeLabel = MODE_LABELS[entry.mode] ?? entry.mode
@@ -435,7 +584,9 @@ function buildCoordinationStep(entry, targetKey, existingStep = null) {
   const doNotText = entry.doNotModify?.length ? ` · 暂不改：${entry.doNotModify.join(', ')}` : ''
   const resumeText = entry.resumeWhen ? ` · 何时接续：${entry.resumeWhen}` : ''
   const contractText = entry.contract ? ` · 接口约定：${entry.contract}` : ''
-  const handoffText = entry.handoffCommit ? ` · 基线提交：${entry.handoffCommit}` : ''
+  const rawCommit = typeof entry.handoffCommit === 'string' && COMMIT_SHA_RE.test(entry.handoffCommit) ? entry.handoffCommit : null
+  const verifiedCommit = rawCommit && verifiedCommits instanceof Set && verifiedCommits.has(`${part}::${rawCommit}`) ? rawCommit : null
+  const handoffText = verifiedCommit ? ` · 基线提交：${verifiedCommit.slice(0, 12)}` : ''
   const nextStepText = entry.independentWork ? ` · 下一步：${entry.independentWork}` : ''
 
   if (isWriter) {
@@ -468,7 +619,7 @@ function buildCoordinationStep(entry, targetKey, existingStep = null) {
   }
 }
 
-function buildCoordinationPlanUpdate({ targetKey, ticketTitle, spaceId, workRecordStore, entries, removedEntries = [], isChange = false, changeReason = null }) {
+function buildCoordinationPlanUpdate({ targetKey, ticketTitle, spaceId, workRecordStore, entries, removedEntries = [], isChange = false, changeReason = null, verifiedCommits = null }) {
   const existingRecord = findPlanRecordForIssue(workRecordStore, spaceId, targetKey)
   const hasBaseline = existingRecord ? hasReliablePlanBaseline(existingRecord) : false
   const basePlan = hasBaseline ? existingRecord.baseline.plan : null
@@ -496,7 +647,7 @@ function buildCoordinationPlanUpdate({ targetKey, ticketTitle, spaceId, workReco
   }
   for (const entry of entries) {
     const stepId = coordinationPlanStepId(entry.part)
-    const built = buildCoordinationStep(entry, targetKey, byId.get(stepId) ?? null)
+    const built = buildCoordinationStep(entry, targetKey, byId.get(stepId) ?? null, { verifiedCommits })
     const idx = nextSteps.findIndex(step => step.id === stepId)
     if (idx >= 0) nextSteps[idx] = built
     else nextSteps.push(built)
@@ -559,7 +710,7 @@ function collectChangedPlanSyncItems({ beforeArrangement, afterArrangement, othe
   const items = []
   const seenKeys = new Set()
 
-  const pushIfChanged = (ticket, beforeTicket, isHandoffAffected = false) => {
+  const pushIfChanged = (ticket, beforeTicket, isHandoffAffected = false, verifiedCommits = null) => {
     const entries = isActiveCoordinatedTicket(ticket) && Array.isArray(ticket?.coordination) ? ticket.coordination : []
     const beforeEntries = Array.isArray(beforeTicket?.coordination) ? beforeTicket.coordination : []
     if (entries.length === 0 && beforeEntries.length === 0) return
@@ -580,16 +731,19 @@ function collectChangedPlanSyncItems({ beforeArrangement, afterArrangement, othe
       isWriter,
       isChange: isHandoffAffected || hadPrior || verifiedHandoffs.length > 0 || verifiedReleases.length > 0,
       changeReason: note || entries.find(e => e.reason)?.reason || (removedEntries.length > 0 ? '负责人撤销或清空共享部分分工' : (isHandoffAffected ? '共享部分修改权交接' : null)),
+      verifiedCommits,
     })
   }
 
+  const afterVerifiedCommits = verifiedCommitKeysFromDecisions(afterArrangement?.decisions, verifiedHandoffs)
   for (const ticket of afterArrangement?.tickets ?? []) {
     if (ticket.key === afterArrangement.rootKey) continue
-    pushIfChanged(ticket, beforeByKey.get(ticket.key) ?? null, false)
+    pushIfChanged(ticket, beforeByKey.get(ticket.key) ?? null, false, afterVerifiedCommits)
   }
   for (const other of otherUpdates) {
+    const otherVerifiedCommits = verifiedCommitKeysFromDecisions(other.next?.decisions, verifiedHandoffs)
     for (const ticket of other.updatedTickets) {
-      pushIfChanged(ticket, other.beforeByKey.get(ticket.key) ?? null, true)
+      pushIfChanged(ticket, other.beforeByKey.get(ticket.key) ?? null, true, otherVerifiedCommits)
     }
   }
 
@@ -653,6 +807,7 @@ async function syncAffectedCoordinationPlans({ syncItems, spaceId, workRecordSto
       removedEntries: item.removedEntries ?? [],
       isChange: item.isChange,
       changeReason: item.changeReason,
+      verifiedCommits: item.verifiedCommits ?? null,
     })
     if (!payload) continue
     let result
@@ -743,7 +898,7 @@ function buildCrossRootHandoffUpdates({ allArrangements, candidateRootKey, verif
 
 export async function executeOwnerArrange({
   listSpaces, workspaceRegistry, intakeStore, executionStore = null, arrangementStore, reworkStore = null, worktreeStore = null, workRecordStore = null, reviewStore = null,
-  syncIssuePlan = null, canAct = null, exec = undefined, agent,
+  syncIssuePlan = null, sessionController = undefined, readNativeState = undefined, canAct = null, exec = undefined, agent,
   reference, tickets = undefined, adjustments = [], policy = undefined, note = null, now = new Date(),
 }) {
   if (!arrangementStore) throw new ArrangementError('ARRANGEMENT_STORE_REQUIRED', '负责人安排存储未接入。')
@@ -782,7 +937,7 @@ export async function executeOwnerArrange({
     const priorityUpdates = []
     const releaseRequests = []
 
-    const commitAndSummarize = async ({ candidate, beforeArrangement, added, writerReleases, priorityChanged }) => {
+    const commitAndSummarize = async ({ candidate, beforeArrangement, added, preflightReleases = [], deferredReleaseRequests = [], priorityChanged }) => {
       const latestSpaces = typeof listSpaces === 'function' ? (listSpaces({ includeArchived: true }) ?? []) : []
       const latestWorktrees = typeof worktreeStore?.list === 'function' ? (worktreeStore.list() ?? []) : []
       const matchSets = resolveMatchSets({
@@ -796,10 +951,10 @@ export async function executeOwnerArrange({
       const latestArrangements = typeof arrangementStore.list === 'function' ? (arrangementStore.list() ?? []) : []
       const { handoffs, releases } = validateRepoCoordination({ candidateArrangement: candidate, allArrangements: latestArrangements, repoKeys })
       const verifiedHandoffs = handoffs.length > 0
-        ? await verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, exec, nowIso })
+        ? await verifyWriterHandoffs({ handoffs, executionStore, worktreeStore, readNativeState, sessionController, exec, nowIso })
         : []
       const verifiedReleases = releases.length > 0
-        ? await verifyWriterHandoffs({ handoffs: releases, executionStore, worktreeStore, exec, nowIso })
+        ? await verifyWriterHandoffs({ handoffs: releases, executionStore, worktreeStore, readNativeState, sessionController, exec, nowIso })
         : []
       const otherUpdates = verifiedHandoffs.length > 0
         ? buildCrossRootHandoffUpdates({ allArrangements: latestArrangements, candidateRootKey: ref.key, verifiedHandoffs, repoKeys, actorSessionId: sessionId, nowIso, note })
@@ -911,31 +1066,27 @@ export async function executeOwnerArrange({
         throw error
       }
 
-      // Re-verify repo-wide invariants atomically right at commit time.
-      // If remote plans were already written and local commit fails (e.g. revision conflict),
+      // Validate all revisions and repo-wide invariants, then save candidate + cross-root updates atomically.
+      // If remote plans were already written and atomic commit fails (e.g. revision conflict),
       // persist a sync hold so the scheduler cannot dispatch on stale local state.
       let saved
       try {
-        saved = arrangementStore.put(
-          candidateToSave,
-          {
+        const batch = [
+          { record: candidateToSave, expectedRevision: beforeArrangement ? beforeArrangement.revision : null },
+          ...otherUpdates.map(other => ({ record: other.next, expectedRevision: other.original.revision })),
+        ]
+        const beforeCommit = nextArrangements => {
+          validateRepoCoordination({ candidateArrangement: candidateToSave, allArrangements: nextArrangements, repoKeys })
+        }
+        if (typeof arrangementStore.putMany === 'function') {
+          saved = arrangementStore.putMany(batch, { beforeCommit })[0]
+        } else if (otherUpdates.length > 0) {
+          throw new ArrangementError('ARRANGEMENT_STORE_ATOMIC_REQUIRED', '跨主单交接需要支持原子批量保存（putMany）的安排存储。')
+        } else {
+          saved = arrangementStore.put(candidateToSave, {
             expectedRevision: beforeArrangement ? beforeArrangement.revision : null,
-            beforeCommit: nextArrangements => {
-              for (const other of otherUpdates) {
-                const current = nextArrangements.find(item => item.rootKey === other.original.rootKey)
-                if (!current || current.revision !== other.original.revision) {
-                  throw new ArrangementError('ARRANGEMENT_REVISION_CONFLICT', `受影响安排 ${other.original.rootKey} 已被并发更新，请重新读取后再交接。`)
-                }
-              }
-              const effectiveArrangements = otherUpdates.length > 0
-                ? nextArrangements.map(item => otherUpdates.find(o => o.original.rootKey === item.rootKey)?.next ?? item)
-                : nextArrangements
-              validateRepoCoordination({ candidateArrangement: candidateToSave, allArrangements: effectiveArrangements, repoKeys })
-            },
-          },
-        )
-        for (const other of otherUpdates) {
-          arrangementStore.put(other.next, { expectedRevision: other.original.revision })
+            beforeCommit,
+          })
         }
       } catch (error) {
         recordPartialSyncHold({
@@ -971,6 +1122,10 @@ export async function executeOwnerArrange({
           )
         })
       }
+      // Release old shared worktree writer locks ONLY after conflict checks, quiescence, plan sync, and atomic save succeed.
+      const writerReleases = deferredReleaseRequests.length > 0
+        ? await releaseArrangedWriters({ releaseRequests: deferredReleaseRequests, space, existing: saved, intakeStore, executionStore, worktreeStore, exec, note })
+        : preflightReleases.map(({ willRelease: _w, ...rest }) => rest)
       const marked = saved.tickets.filter(ticket => priorityUpdates.some(update => update.key === ticket.key && update.priority === ticket.priority))
       const appliedPriority = (priorityUpdates.length > 0 || priorityChanged)
         ? persistPriorityChanges({ intakeStore, tickets: marked, agent, model })
@@ -1024,7 +1179,7 @@ export async function executeOwnerArrange({
         ownerId, ownerSessionId: sessionId, managerSessionId: callerManagerId(intakeStore, ref, context.rootRecord),
         tickets: specs, policy: policy ?? {}, now: nowIso,
       })
-      return commitAndSummarize({ candidate: record, beforeArrangement: null, added: specs.map(s => s.key), writerReleases: [], priorityChanged: false })
+      return commitAndSummarize({ candidate: record, beforeArrangement: null, added: specs.map(s => s.key), preflightReleases: [], deferredReleaseRequests: [], priorityChanged: false })
     }
 
     // Update an existing owner arrangement. Adjustments never alter requirements or ticket ownership.
@@ -1072,26 +1227,29 @@ export async function executeOwnerArrange({
       normalizedAdjustments.push(adjustment)
     }
     let updated = updateOwnerArrangement({ arrangement: base, actorSessionId: sessionId, note, adjustments: normalizedAdjustments, policy: policy !== undefined ? policy : null, now: nowIso })
-    const writerReleases = await releaseArrangedWriters({ releaseRequests, space, existing: updated, intakeStore, executionStore, worktreeStore, exec, note })
-    const releasedAny = writerReleases.some(item => item.released === true)
+    // Read-only preflight validates lock ownership, quiescence, and clean worktree WITHOUT releasing the lock yet.
+    const preflightReleases = await preflightArrangedWriterReleases({ releaseRequests, space, existing: updated, intakeStore, executionStore, worktreeStore, readNativeState, sessionController, exec, nowIso })
+    const willReleaseAny = preflightReleases.some(item => item.willRelease === true)
     const policyChanged = policy !== undefined && JSON.stringify(updated.policy) !== JSON.stringify(existing.policy)
-    if (added.length > 0 || policyChanged || releasedAny) {
+    if (added.length > 0 || policyChanged || willReleaseAny) {
+      const plannedReleases = preflightReleases.filter(item => item.willRelease === true).map(({ issueKey, worktreeId, path: wtPath, branch }) => ({ issueKey, worktreeId, path: wtPath, branch }))
       if (!updated.changed) {
-        updated = { ...updated, revision: existing.revision + 1, updatedAt: nowIso, decisions: [...(updated.decisions ?? []), { id: 'decision-added-' + existing.revision, type: releasedAny ? 'shared-writer-release' : 'owner-arrangement-update', actorSessionId: sessionId, note, added, ...(releasedAny ? { writerReleases } : {}), at: nowIso }] }
-      } else if (releasedAny) {
-        updated.decisions = [...(updated.decisions ?? []), { id: 'decision-writer-' + existing.revision, type: 'shared-writer-release', actorSessionId: sessionId, note, writerReleases, at: nowIso }]
+        updated = { ...updated, revision: existing.revision + 1, updatedAt: nowIso, decisions: [...(updated.decisions ?? []), { id: 'decision-added-' + existing.revision, type: willReleaseAny ? 'shared-writer-release' : 'owner-arrangement-update', actorSessionId: sessionId, note, added, ...(willReleaseAny ? { plannedReleases } : {}), at: nowIso }] }
+      } else if (willReleaseAny) {
+        updated.decisions = [...(updated.decisions ?? []), { id: 'decision-writer-' + existing.revision, type: 'shared-writer-release', actorSessionId: sessionId, note, plannedReleases, at: nowIso }]
       }
     }
     const beforeTickets = new Map(existing.tickets.map(ticket => [ticket.key, ticket]))
     const priorityChanged = updated.tickets.some(ticket => (beforeTickets.get(ticket.key)?.priority ?? ticket.priority) !== ticket.priority)
-    if (!updated.changed && added.length === 0 && !policyChanged && !priorityChanged && !releasedAny) {
+    if (!updated.changed && added.length === 0 && !policyChanged && !priorityChanged && !willReleaseAny) {
       const evaluated = evaluate({ arrangement: existing, intakeStore, executionStore, reworkStore, now: nowIso })
       const report = buildOwnerSummaryReport({ arrangement: existing, evaluation: evaluated, intakeStore, executionStore, reworkStore })
+      const writerReleases = preflightReleases.map(({ willRelease: _w, ...rest }) => rest)
       return { found: true, created: false, changed: false, reused: true, arrangement: evaluated, report, appliedPriority: [], ...(writerReleases.length ? { writerReleases } : {}) }
     }
     const { changed: _changed, ...toSave } = updated
     const candidate = { ...toSave, revision: existing.revision + 1, updatedAt: nowIso }
-    return commitAndSummarize({ candidate, beforeArrangement: existing, added, writerReleases, priorityChanged })
+    return commitAndSummarize({ candidate, beforeArrangement: existing, added, preflightReleases, deferredReleaseRequests: willReleaseAny ? releaseRequests : [], priorityChanged })
   })
 }
 
